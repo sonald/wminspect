@@ -1,3 +1,36 @@
+##  Unreleased
+
+#### Version 2 of the Rule Language
+
+*   Rules that start with `version 2;` can use the application behind a window, its declared type, recent events and the project at hand, name decisions of their own, and ask a model where declarations are not enough. See docs/dsl.md
+*   Unknown values stay unknown, with their reason, instead of counting as "no"
+*   `--explain` shows every fact with its source and why a window is kept or left out
+*   New presets: `semantic-clean`, `project-windows`, `focus-changes`, `brief-windows` and `resize-loops`
+*   `--project`, `--goal`, `--context` and `--bind` describe the task
+*   `--provider` chooses who answers questions: a service on this machine, a hosted one, or a script. The default is nobody
+*   `--record` and `replay` keep a session and run it again, with its own rules or with others
+*   `teach` saves corrections and turns repeated ones into conditions
+*   `wminspect apps` lists the desktop entries windows are matched against
+*   `--rules FILE` loads sheets of either version
+
+#### Bug Fixes
+
+*   Patterns keep their case, so `name=*Chrome*` matches again
+*   `pin` works: pinned windows are listed first and stay pinned
+*   `-d` highlights windows that changed, appeared or were restacked
+*   The monitor notices title changes and refreshes once per burst of events
+*   `--no-special` no longer takes `docker-compose.yml` in an editor for a dock
+*   `-C` works without an EWMH client list
+*   Quotes, comments, negative numbers and comparisons without a meaning in rules are handled or reported; some used to panic
+*   `[`, `{` and `\` in patterns stand for themselves, and `?` matches one character of any script
+*   A missing X server is an error message, not a panic
+
+#### Breaking Changes
+
+*   Rules that cannot be used end the program with status 2. They used to be ignored, which listed every window
+*   Patterns are case-sensitive, as documented
+*   Rust 1.91 or later is needed; the X11 development libraries are not
+
 ##  0.4.0 (2024-12-19)
 
 #### Continuous Integration & Release

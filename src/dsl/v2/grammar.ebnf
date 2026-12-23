@@ -1,0 +1,34 @@
+source    ::= 'version' '2' ';' item*
+item      ::= enum | decision | rule | block
+
+enum      ::= 'enum' NAME '{' NAME (',' NAME)* '}'
+decision  ::= 'decision' NAME ':' type ('requires' path (',' path)*)?
+              ( '=' question ';' | '{' branch* ('otherwise' question ';')? '}' )
+type      ::= 'Bool' | 'Score' | NAME
+branch    ::= 'when' condition '=>' value ';'
+question  ::= 'choose' '(' TEXT ',' inputs ',' options ')'
+            | ('decide' | 'score') '(' TEXT ',' inputs ')'
+inputs    ::= 'inputs' '=' '[' path (',' path)* ']'
+options   ::= 'options' '=' ( NAME | '[' NAME (',' NAME)* ']' )
+
+rule      ::= condition (':' action)? ';'
+            | 'rule' NAME? '{' 'match' condition ';'
+                               ('on_unknown' ('show' | 'hide') ';')?
+                               ('action' action ';')? '}'
+condition ::= ('all' | 'any') '(' condition (',' condition)* ')'
+            | 'not' '(' condition ')'
+            | 'has' '(' path ',' TEXT ')'
+            | path (('=' | '<>' | '<' | '<=' | '>' | '>=') value)?
+value     ::= TEXT | NUMBER | DURATION | 'true' | 'false' | path
+path      ::= NAME ('.' NAME ('(' value? ')')?)*
+
+block     ::= 'on' event '{' statement* '}'
+event     ::= 'create' | 'map' | 'unmap' | 'configure' | 'title_changed'
+            | 'property_changed' | 'active_window_changed' | 'destroy'
+statement ::= 'let' NAME '=' (path | question) ';'
+            | 'when' condition '{' statement* '}'
+            | action ';'
+action    ::= 'filter'
+            | ('pin' | 'highlight') ('(' path ')')?
+            | 'capture' '(' 'before' '=' DURATION ',' 'after' '=' DURATION ')'
+            | 'save_trace' ('(' ')')?

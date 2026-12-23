@@ -332,6 +332,20 @@ impl Compiled {
     }
 }
 
+/// The fields rules can name, one per line with their type.
+pub fn fields() -> String {
+    let fields = FieldId::ALL.iter().filter(|field| !field.is_internal());
+    fields
+        .map(|&field| {
+            let ty = match field.field_type() {
+                FieldType::Sym(names) => names.join(" | "),
+                _ => ValueType::of(field).describe(),
+            };
+            format!("{:<30}{ty}\n", field.name())
+        })
+        .collect()
+}
+
 /// Put several sources together. What two sources share word for word counts once; two
 /// different definitions of one name are left for the check to report.
 pub fn merge(programs: impl IntoIterator<Item = Program>) -> Program {

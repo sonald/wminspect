@@ -839,6 +839,8 @@ pub fn main() {
 
     if matches.get_flag("show-grammar") {
         println!("{}", dsl::filter_grammar());
+        println!("version 2, for rules that start with `version 2;`:\n");
+        println!("{}\nfields:\n{}", dsl::v2::GRAMMAR, dsl::v2::fields());
         return;
     }
 

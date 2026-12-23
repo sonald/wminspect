@@ -36,9 +36,37 @@ graph LR
 
 - **Event Loop**: Listens for X11 events and dispatches them asynchronously to avoid blocking the main thread.
 
-- **Worker Threads**: Used for rule processing, allowing parallel evaluation of window filters, ensuring responsive real-time monitoring.
+- **Worker Threads**: With version 2 rules, the collector and the questions to a model have threads of their own. One thread owns the state and receives everything over a channel.
 
 - **Synchronization**: Mutexes and channels are utilized to synchronize access to shared data among threads, maintaining consistency across window states and filters.
+
+## Version 2 Rules
+
+Rules that start with `version 2;`, and options like `--explain`, run on a second path. Version 1 rules take part in it through facts about their verdict.
+
+```mermaid
+graph LR
+    X11[X server] -->|notifications| Collector[platform/collector]
+    Entries[desktop entries] --> Index[desktop/index]
+    Collector -->|events with facts| Session[runtime/session]
+    Index -->|applications| Session
+    Context[project and goal] --> Session
+    Session <-->|inputs, effects| Engine[runtime/engine]
+    Session <-->|questions, answers| Provider[providers]
+    Session --> Terminal[terminal]
+    Session --> Recorder[runtime/record]
+    Recorder -->|session.jsonl| Replay[runtime/replay]
+    Replay <--> Engine
+```
+
+- **core/facts**: Typed fields of a window. Each value has its source and time, or a reason why it is missing.
+- **desktop**: The index of desktop entries and the rules that tie a window to one of them. Conflicting evidence gives `ambiguous`, never the first match.
+- **platform/collector**: One thread that turns X11 notifications into events with the facts they changed. Identity comes from the client window, not from its frame, and a reused window id starts a new generation.
+- **dsl/v2**: Lexer, parser and checker. The checker resolves all names and types and works out which decision reads what.
+- **runtime/engine**: A state machine without threads, clock or network. It is given events, answers and the time, and returns rows, questions and actions; that is what makes a recording replay exactly.
+- **runtime/ledger**: Which questions are under way and which answers are known. An answer only reaches a window through the question that window has now, so a late one ends up in the history.
+- **providers**: Whoever answers: a script for tests, or a decision service. They have a bounded queue and never block the engine.
+- **teach**: Corrections, the conditions they suggest, and their check against other sessions.
 
 ## Diagrams
 

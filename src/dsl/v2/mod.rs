@@ -11,9 +11,11 @@ pub mod parser;
 pub mod text;
 
 pub use ast::Program;
-pub use check::{Compiled, compile, merge};
+pub use check::{Compiled, compile, fields, merge};
 
 pub use parser::parse;
+
+pub const GRAMMAR: &str = include_str!("grammar.ebnf");
 
 /// Does this rule text declare a version? Comments and blank lines may come first.
 pub fn declares_version(source: &str) -> bool {
@@ -52,5 +54,36 @@ impl std::fmt::Display for Diagnostic {
             write!(f, "line {}:{}: ", self.at.line, self.at.column)?;
         }
         f.write_str(&self.message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reference_shows_this_grammar_and_every_field() {
+        let reference = include_str!("../../../docs/dsl.md");
+        assert!(reference.contains(&format!("```ebnf\n{GRAMMAR}```")));
+        for line in fields().lines() {
+            let field = line.split_whitespace().next().unwrap();
+            assert!(reference.contains(&format!("`{field}`")), "{field}");
+        }
+    }
+
+    /// Every example in the reference is a program that compiles.
+    #[test]
+    fn the_examples_of_the_reference_compile() {
+        let reference = include_str!("../../../docs/dsl.md");
+        let blocks = reference.split("```").skip(1).step_by(2);
+        let examples: Vec<&str> = blocks
+            .map(str::trim_start)
+            .filter(|block| block.starts_with("version 2;"))
+            .collect();
+        assert_eq!(examples.len(), 3);
+        for example in examples {
+            let program = parse(example).unwrap_or_else(|errors| panic!("{example}\n{errors:?}"));
+            compile(&program).unwrap_or_else(|errors| panic!("{example}\n{errors:?}"));
+        }
     }
 }

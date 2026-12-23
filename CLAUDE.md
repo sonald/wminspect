@@ -68,12 +68,15 @@ cargo bench
 # Test DSL filtering (note: use :filter action for inclusion)
 ./target/debug/wminspect -f "name=*Chrome*:filter"
 
-# Show DSL grammar
+# Show DSL grammar (both versions) and the fields of version 2
 ./target/debug/wminspect --show-grammar
+
+# Version 2 rules, with the reasons
+./target/debug/wminspect --preset semantic-clean --explain
 
 # Rule management
 ./target/debug/wminspect sheet --compile rules.rule compiled.json
-./target/debug/wminspect sheet --load rules.rule
+./target/debug/wminspect --rules rules.rule
 ```
 
 ## Architecture Overview
@@ -81,18 +84,26 @@ cargo bench
 ### Core Module Structure
 ```
 src/
-├── core/           # Core utilities and shared components
-│   ├── error.rs    # Error types and results (WmError, WmResult, CoreResult)
-│   ├── state.rs    # Global state management (GlobalState, StateRef)
-│   ├── types.rs    # Shared type definitions
+├── core/           # Shared components
+│   ├── facts.rs    # Version 2: typed fields with source, time, or reason for being unknown
+│   ├── types.rs    # Version 1: Window and its attributes
 │   ├── wildcard.rs # Pattern matching with caching (OptimizedWildcardMatcher)
-│   ├── stack_diff.rs # Window stacking change detection
-│   └── colorized_output.rs # Terminal output formatting
-├── dsl/            # Domain Specific Language implementation
-│   ├── filter.rs   # DSL parser, tokenizer, and rule engine
-│   └── sheets.rs   # Rule serialization (plain text, JSON, binary)
-├── platform/       # Platform-specific X11 integration
-│   └── x11.rs      # X11 event handling and window management
+│   └── ...         # errors, global state, stack diff, output, tracing
+├── dsl/            # Rule languages
+│   ├── filter.rs   # Version 1: tokenizer, parser and rule engine
+│   ├── v2/         # Version 2: lexer, parser, checker; grammar.ebnf
+│   ├── sheets.rs   # Sheet files of both versions (plain text, JSON, binary)
+│   └── presets.rs  # Built-in sheets, from sheets/*.rule
+├── platform/
+│   ├── x11.rs      # X11 access and the version 1 monitor
+│   └── collector.rs # Version 2: notifications to events with facts
+├── desktop/        # Desktop entry index, and which entry a window belongs to
+├── runtime/        # Version 2: engine (no threads, clock or network), requests,
+│                   # history, explanations, recording and replay
+├── providers/      # Who answers questions: scripted replies, System One services
+├── driver.rs       # Threads of a version 2 run
+├── terminal.rs     # Output of version 2 runs
+├── teach.rs        # Corrections and the rules they suggest
 └── ui/             # Future GUI components (placeholder)
 ```
 
@@ -100,15 +111,16 @@ src/
 
 **Event Flow**: X11 events → Context dispatch → Filter application → Rule processing → Output formatting
 
+**Two paths**: version 1 rules run in `platform/x11.rs`; any version 2 rule, or an option like `--explain`, selects `driver.rs` and `runtime/`, where version 1 rules take part through `legacy.*` facts.
+
 **Threading Model**: 
-- Main thread: CLI and initialization
-- Event loop: Asynchronous X11 event processing
-- Worker threads: Parallel rule evaluation with crossbeam channels
+- Version 1: one thread, a loop over X11 events
+- Version 2: the collector, the providers' workers and watchers send to one state thread over a channel; `runtime/engine.rs` itself only takes inputs and returns effects, which is what makes recordings replay exactly
 
 **State Management**: Centralized through `GlobalState` with thread-safe `StateRef` for shared access
 
 ### DSL Architecture
-The filtering DSL is implemented as a multi-stage pipeline:
+The version 1 DSL is implemented as a multi-stage pipeline:
 1. **Tokenization**: Input string → Token stream (`scan_tokens`)
 2. **Parsing**: Tokens → Abstract Syntax Tree (`parse_rule`, `parse_cond`)
 3. **Compilation**: AST → Executable filter predicates
@@ -120,11 +132,13 @@ Key types:
 - `FilterItem`: Complete rule with condition and action
 - `Op`: Comparison operators (=, <>, >, <, etc.)
 
+Version 2 sources start with `version 2;`. `v2::parse` gives a `Program`, `v2::compile` checks names, types and cycles and gives a `Compiled` for the engine. Values are three-valued: an unknown keeps its reason and is never treated as false.
+
 ### Pattern Matching System
 `OptimizedWildcardMatcher` provides:
 - Wildcard pattern caching with `GLOB_CACHE`
 - Direct string comparison for non-wildcard patterns
-- GlobSet integration for complex patterns
+- `*` and `?` only; every other character stands for itself
 - Performance optimization for repeated pattern matching
 
 ## Feature System
@@ -132,8 +146,9 @@ Key types:
 The codebase uses Rust features for conditional compilation:
 - `x11`: Core X11 functionality (default)
 - `gui`: Future GUI components
+- `models`: Decision services over HTTP; off at run time unless `--provider` chooses one
 - `platform-*`: Platform-specific code paths
-- Default features: `["x11", "gui"]`
+- Default features: `["x11", "gui", "models"]`
 
 ## Testing Architecture
 
@@ -173,6 +188,8 @@ The project uses a layered error handling approach:
 
 ### Common Development Tasks
 - DSL modifications require updating both parser (`filter.rs`) and grammar documentation
+- Version 2 syntax changes also go into `dsl/v2/grammar.ebnf` and docs/dsl.md, which tests compare; a new field is a line in the table of `core/facts.rs`, whatever fills it, and a row in docs/dsl.md
+- New built-in sheets need a file in `sheets/` and an entry in `dsl/presets.rs`
 - New predicates need enum updates and parsing logic in `parse_cond()`
 - Pattern matching changes should update cached glob handling
 - Cross-platform testing important due to X11 dependencies

@@ -1,4 +1,4 @@
-.TH WMINSPECT 1 "2024-01-01" "wminspect 0.3.0" "User Commands"
+.TH WMINSPECT 1 "2026-12-23" "wminspect 0.4.0" "User Commands"
 .SH NAME
 wminspect \- X11 window manager inspector and monitor
 .SH SYNOPSIS
@@ -22,6 +22,15 @@ wminspect \- X11 window manager inspector and monitor
 .br
 .B wminspect
 \fBsheet builtin show\fR \fINAME\fR
+.br
+.B wminspect
+\fBreplay\fR \fISESSION\fR [\fB\-\-explain\fR | \fB\-\-rejudge \-\-rules\fR \fIFILE\fR]
+.br
+.B wminspect
+\fBteach\fR [\fIXID\fR] [\fIDECISION\fR=\fIVALUE\fR]
+.br
+.B wminspect
+\fBapps\fR [\fB\-\-json\fR]
 .SH DESCRIPTION
 .B wminspect
 is a comprehensive tool for inspecting X11 window manager state and monitoring window events in real-time. It provides detailed information about windows, their properties, geometry, and attributes, with support for filtering and customizable output formats.
@@ -48,7 +57,10 @@ Run in monitor mode to watch for window events in real-time. Shows changes as th
 Apply filtering rules to the window collection. Use \fB\-\-show\-grammar\fR to see rule syntax.
 .TP
 \fB\-\-preset\fR \fINAME\fR
-Load a built-in troubleshooting preset before applying any additional \fB\-\-filter\fR expression.
+Load a built-in troubleshooting preset before applying any additional \fB\-\-filter\fR expression. Can be repeated.
+.TP
+\fB\-r\fR, \fB\-\-rules\fR \fIFILE\fR
+Load rules from a .rule, .json or .bin sheet of either version. Can be repeated.
 .TP
 \fB\-o\fR, \fB\-\-omit\-hidden\fR
 Omit hidden or iconified windows from the output.
@@ -69,18 +81,72 @@ Highlight differences between consecutive events in monitor mode.
 Trace only client windows that are managed by the window manager.
 .TP
 \fB\-\-show\-grammar\fR
-Show detailed grammar for filter rule syntax and exit.
+Show the grammar of both rule versions and the fields of version 2, and exit.
+.SS Semantic rules
+Rules that start with \fBversion 2;\fR can use applications, declared types, recent events and the current project.
+.TP
+\fB\-\-explain\fR
+Show where facts come from and why each window is kept or left out.
+.TP
+\fB\-\-include\-frames\fR
+List window manager frames next to the clients inside them.
+.TP
+\fB\-\-project\fR \fIDIR\fR, \fB\-\-goal\fR \fITEXT\fR
+The project you are working on and what you are trying to do. Only the name of the directory is used.
+.TP
+\fB\-\-context\fR \fIFILE\fR
+Read project name, aliases, goal and topics from a TOML file. Changes are picked up while monitoring.
+.TP
+\fB\-\-bind\fR \fIXID=PROJECT\fR, \fB\-\-pin\fR \fIXID\fR
+Tie one window to a project, or pin it. Can be repeated.
+.SS Decision models
+No model is asked unless one is chosen here. Rules cannot turn it on.
+.TP
+\fB\-\-provider\fR \fIPROVIDER\fR
+Who answers the questions of rules: \fBnone\fR (default), \fBlocal\fR, \fBjev\fR (hosted), or \fBmock:\fIFILE\fR for scripted replies.
+.TP
+\fB\-\-provider\-url\fR \fIURL\fR, \fB\-\-model\fR \fINAME\fR
+Address of the decision service, and the model to ask for.
+.TP
+\fB\-\-allow\-remote\fR \fIGROUPS\fR
+What a service on another machine may see: \fBbasic\fR, \fBtitle\fR, \fBproject\fR. Paths, process ids and host names never leave the machine.
+.TP
+\fB\-\-env\-file\fR \fIFILE\fR
+Read TYPESAFE_API_KEY from this file instead of the environment.
+.TP
+\fB\-\-model\-budget\fR \fIN\fR, \fB\-\-min\-confidence\fR \fIP\fR, \fB\-\-deadline\fR \fITIME\fR
+How many questions a session may put, below which confidence an answer counts as none, and how long a single query waits.
+.SS Files
+Nothing is written unless asked for here.
+.TP
+\fB\-\-record\fR \fIFILE\fR
+Keep the session in a new file for \fBwminspect replay\fR.
+.TP
+\fB\-\-trace\-dir\fR \fIDIR\fR
+Save the evidence that rules gather with capture and save_trace.
+.TP
+\fB\-\-record\-keep\fR \fIGROUPS\fR
+Texts these files may contain: \fBtitle\fR, \fBproject\fR, \fBlocal\fR. Others are replaced by tokens.
 .SH SUBCOMMANDS
 .TP
 \fBmonitor\fR
 Run in monitor mode (equivalent to \fB\-m\fR flag). Watches for window events in real-time.
+.TP
+\fBapps\fR
+List the desktop entries windows are matched against.
+.TP
+\fBreplay\fR
+Run a recorded session again, or compare other rules with what was recorded. Nobody is asked and nothing is done outside.
+.TP
+\fBteach\fR
+Save what a window is, and make rules from repeated corrections. See \fBwminspect teach \-\-help\fR.
 .TP
 \fBsheet\fR
 Manage filter rule sheets. Supports loading and compiling rule collections.
 .RS
 .TP
 \fB\-\-load\fR \fIPATH\fR
-Load filter rules from a sheet file. Supports .json, .bin, and .rule formats.
+Load filter rules from a sheet file. The same as \fB\-\-rules\fR.
 .TP
 \fB\-\-compile\fR \fIINPUT\fR \fIOUTPUT\fR
 Compile a human-readable .rule file into binary (.bin) or JSON (.json) format for faster loading.
@@ -103,7 +169,7 @@ List the available built-in troubleshooting presets.
 Print the raw .rule text for a built-in preset.
 .RE
 .SH FILTER RULES
-Filter rules allow you to select specific windows based on their properties. The rule syntax supports:
+Filter rules allow you to select specific windows based on their properties. This describes version 1; for version 2 see \fBwminspect \-\-show\-grammar\fR and docs/dsl.md. The rule syntax supports:
 .PP
 .B Predicates:
 .RS
@@ -142,9 +208,9 @@ Filter rules allow you to select specific windows based on their properties. The
 .B Actions:
 .RS
 .IP \(bu 2
-\fB:filter\fR - Filter out matching windows
+\fB:filter\fR - Keep only matching windows
 .IP \(bu 2
-\fB:pin\fR - Pin matching windows
+\fB:pin\fR - List matching windows first
 .RE
 .SH EXAMPLES
 .PP
@@ -165,7 +231,7 @@ Monitor window events with diffs:
 .PP
 Filter windows by name:
 .RS
-.B wminspect \-f "name = firefox"
+.B wminspect \-f "name = *Firefox*"
 .RE
 .PP
 Show large windows only:
@@ -180,12 +246,17 @@ Pin windows matching a pattern:
 .PP
 Load filter rules from a sheet:
 .RS
-.B wminspect sheet \-\-load rules.json
+.B wminspect \-\-rules rules.json
 .RE
 .PP
 Load a built-in preset:
 .RS
 .B wminspect \-\-preset clean-monitor
+.RE
+.PP
+Show work windows only, and why:
+.RS
+.B wminspect \-\-preset semantic\-clean \-\-explain
 .RE
 .PP
 List built-in presets:
@@ -204,8 +275,8 @@ Compile rules file:
 .RE
 .SH FILES
 .TP
-\fB~/.config/wminspect/\fR
-User configuration directory
+\fB$XDG_DATA_HOME/wminspect/corrections.jsonl\fR
+What \fBteach\fR was told
 .TP
 \fB*.rule\fR
 Human-readable rule files
@@ -220,12 +291,18 @@ Binary-formatted rule files
 \fBDISPLAY\fR
 X11 display to connect to
 .TP
+\fBXDG_DATA_HOME\fR, \fBXDG_DATA_DIRS\fR
+Where desktop entries are looked for
+.TP
+\fBTYPESAFE_API_KEY\fR
+Key for \fB\-\-provider jev\fR
+.TP
 \fBXDG_SESSION_TYPE\fR
 Session type detection (used for Wayland detection)
 .SH PLATFORM SUPPORT
 .TP
 \fBLinux\fR
-Native X11 support, requires X11 development libraries
+Native X11 support
 .TP
 \fBmacOS\fR
 Requires XQuartz for X11 support
@@ -241,10 +318,10 @@ Not supported - tool will exit gracefully with helpful message
 Success
 .TP
 \fB1\fR
-General error or missing X11 support
+General error, missing X11 support, or a replay that differs from its recording
 .TP
 \fB2\fR
-Invalid command line arguments
+Invalid command line arguments or rules
 .SH BUGS
 Report bugs at: https://github.com/your-org/wminspect/issues
 .SH AUTHOR

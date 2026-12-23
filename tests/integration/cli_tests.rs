@@ -40,7 +40,9 @@ mod cli_integration_tests {
         cmd.arg("--show-grammar")
             .assert()
             .success()
-            .stdout(predicate::str::contains("grammar:"));
+            .stdout(predicate::str::contains("grammar:"))
+            .stdout(predicate::str::contains("otherwise"))
+            .stdout(predicate::str::contains("app.categories"));
     }
 
     #[test]

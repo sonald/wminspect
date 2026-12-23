@@ -4,7 +4,11 @@
 
 The wminspect DSL provides a powerful and flexible way to define window filtering rules. It supports complex logical expressions, wildcard matching, and various window properties for precise window management.
 
+There are two versions of the language. Rules without a version line are version 1, which judges windows by title, geometry and attributes and is described first. Rules that start with `version 2;` can also use what clients declare about themselves, desktop entries, recent events, and questions to a decision model. See [Version 2](#version-2). Sheets of both versions can be used together.
+
 ## Formal Grammar (EBNF)
+
+This is version 1.
 
 ```ebnf
 (* Top-level rule definition *)
@@ -82,6 +86,8 @@ boolean ::= 'true' | 'false' | '0' | '1'
 |-----------|-------------|---------|
 | `clients` | Matches only WM-managed client windows | `clients` |
 
+A window is listed when it passes every `filter` rule. Several `filter` rules narrow the list; put alternatives into one rule with `any(...)`.
+
 ## Operators
 
 ### Comparison Operators
@@ -107,8 +113,8 @@ boolean ::= 'true' | 'false' | '0' | '1'
 
 | Action | Description | Example |
 |--------|-------------|---------|
-| `filter` | Include window in monitoring (default) | `name=*browser*: filter` |
-| `pin` | Pin window for persistent highlighting | `name=*important*: pin` |
+| `filter` | Keep only windows that match (default) | `name=*browser*: filter` |
+| `pin` | List matching windows first; filters still apply to them | `name=*important*: pin` |
 
 ## Operator Precedence
 
@@ -262,17 +268,15 @@ wminspect sheet --compile complex.rule output.json 2>errors.log
 # Load a built-in preset by name
 wminspect --preset clean-monitor
 
-# Load plain text rules
-wminspect sheet --load rules.rule
-
-# Load JSON rules
-wminspect sheet --load compiled.json
-
-# Load binary rules
-wminspect sheet --load compiled.bin
+# Load rules in any of the three formats; can be repeated
+wminspect --rules rules.rule
+wminspect --rules compiled.json --rules compiled.bin
 
 # Load rules and start monitoring
-wminspect sheet --load rules.rule monitor
+wminspect --monitor --rules rules.rule
+
+# The older spelling of --rules
+wminspect sheet --load rules.rule
 ```
 
 ### Built-in Presets
@@ -288,7 +292,7 @@ wminspect sheet builtin show clean-monitor
 wminspect --preset mapped-clients --filter "geom.width>=400"
 
 # The same presets are also tracked as editable files in ./sheets
-wminspect sheet --load ./sheets/special-windows.rule
+wminspect --rules ./sheets/special-windows.rule
 ```
 
 ### Rule Validation
@@ -349,18 +353,19 @@ geom.x>-100
 Common parsing errors and solutions:
 
 ```
-# Invalid syntax
-name=*browser  # Missing closing quote or wildcard
-# Solution: name=*browser*
+# There is no such operator
+name~=browser
+# Use a pattern: name=*browser*
 
-# Invalid operator
-name~=browser  # Invalid operator
-# Solution: name=*browser*
+# Not an error, but not what was meant: without a colon this looks for the title "browser filter"
+name=browser filter
+# Write the action after a colon: name=browser: filter
 
-# Missing action separator
-name=browser filter  # Missing colon
-# Solution: name=browser: filter
+# A quoted value that is not closed is reported
+name="browser
 ```
+
+Rules that cannot be used end the program with exit status 2, with the reason on standard error.
 
 ## Performance Considerations
 
@@ -369,24 +374,222 @@ name=browser filter  # Missing colon
 - **Nesting**: Deeply nested logical expressions may impact performance
 - **Caching**: Compiled rules are cached for subsequent uses
 
-## Migration Guide
-
-### From 0.2.x to 0.3.x
+## Version 2
 
 ```
-# Old format
-window.name=*browser*
-
-# New format
-name=*browser*
+version 2;
+all(
+    attrs.map_state=Viewable,
+    any(has(app.categories, "TextEditor"),
+        has(app.categories, "WebBrowser"))
+): filter;
 ```
 
-### Adding New Features
+What is different from version 1:
 
-When extending the DSL:
+- Text is written in quotes and keeps its case. `*` and `?` are wildcards; `\*`, `\?`, `\"` and `\\` stand for the characters themselves.
+- The title is `window.title`, the id `window.id`.
+- A value can be unknown, for instance because a client does not say what its window is. The reason is kept, and an unknown is never taken for "no". See [Unknown values](#unknown-values).
+- `sheet verify` finds unknown names, wrong types, circular definitions and missing options without a display or a model.
+- `--no-special` does not go with version 2 rules, because it would drop windows by a guess before the rules see them. Use `wm.type` instead.
 
-1. Update the grammar in `src/wm/filter.rs`
+### Grammar
+
+```ebnf
+source    ::= 'version' '2' ';' item*
+item      ::= enum | decision | rule | block
+
+enum      ::= 'enum' NAME '{' NAME (',' NAME)* '}'
+decision  ::= 'decision' NAME ':' type ('requires' path (',' path)*)?
+              ( '=' question ';' | '{' branch* ('otherwise' question ';')? '}' )
+type      ::= 'Bool' | 'Score' | NAME
+branch    ::= 'when' condition '=>' value ';'
+question  ::= 'choose' '(' TEXT ',' inputs ',' options ')'
+            | ('decide' | 'score') '(' TEXT ',' inputs ')'
+inputs    ::= 'inputs' '=' '[' path (',' path)* ']'
+options   ::= 'options' '=' ( NAME | '[' NAME (',' NAME)* ']' )
+
+rule      ::= condition (':' action)? ';'
+            | 'rule' NAME? '{' 'match' condition ';'
+                               ('on_unknown' ('show' | 'hide') ';')?
+                               ('action' action ';')? '}'
+condition ::= ('all' | 'any') '(' condition (',' condition)* ')'
+            | 'not' '(' condition ')'
+            | 'has' '(' path ',' TEXT ')'
+            | path (('=' | '<>' | '<' | '<=' | '>' | '>=') value)?
+value     ::= TEXT | NUMBER | DURATION | 'true' | 'false' | path
+path      ::= NAME ('.' NAME ('(' value? ')')?)*
+
+block     ::= 'on' event '{' statement* '}'
+event     ::= 'create' | 'map' | 'unmap' | 'configure' | 'title_changed'
+            | 'property_changed' | 'active_window_changed' | 'destroy'
+statement ::= 'let' NAME '=' (path | question) ';'
+            | 'when' condition '{' statement* '}'
+            | action ';'
+action    ::= 'filter'
+            | ('pin' | 'highlight') ('(' path ')')?
+            | 'capture' '(' 'before' '=' DURATION ',' 'after' '=' DURATION ')'
+            | 'save_trace' ('(' ')')?
+```
+
+Durations are written `300ms`, `2s` or `1m`. Comments start with `#`.
+
+### Fields
+
+`wminspect --explain` shows every field of every window with its source, or the reason why it is missing.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `window.title`, `window.id` | text, id | As in version 1 |
+| `window.kind` | `client`, `frame`, `unmanaged` | Frames are only listed with `--include-frames` |
+| `window.frame` | id | The window manager's frame around a client |
+| `geom.x`, `geom.y`, `geom.width`, `geom.height` | number | Position on the screen, and size |
+| `attrs.map_state` | `Unmapped`, `Viewable`, `Unviewable` | |
+| `attrs.override_redirect` | yes/no | |
+| `wm.instance`, `wm.class` | text | The two parts of `WM_CLASS` |
+| `wm.type` | `NORMAL`, `DIALOG`, `DOCK`, ... | The window type without `_NET_WM_WINDOW_TYPE_`; what EWMH prescribes when a client does not say |
+| `wm.type_source` | `explicit`, `inferred` | Whether the client said so |
+| `wm.types`, `wm.state` | set | All declared types; states such as `HIDDEN` |
+| `wm.modal`, `wm.managed` | yes/no | `clients` is another name for `wm.managed` |
+| `wm.transient_for` | id | The window a dialog belongs to |
+| `wm.size_hints` | text | Limits a client puts on its size: `min 80x24, step 8x16` |
+| `wm.gtk_id`, `wm.kde_file` | text | Application ids declared for GTK and KDE |
+| `wm.pid`, `wm.host` | number, text | May be wrong for remote clients and containers |
+| `app.status` | `matched`, `ambiguous`, `unresolved`, `entry_missing`, `not_applicable` | How the search for a desktop entry ended |
+| `app.id`, `app.name`, `app.generic_name`, `app.comment`, `app.icon`, `app.path` | text | From the desktop entry |
+| `app.categories`, `app.keywords` | set | From the desktop entry |
+| `app.source`, `app.observed`, `app.alternatives` | text, text, set | What matched, and which other entries would have |
+| `session.mapped_for` | duration | Since the window appeared; unknown when wminspect did not see that |
+| `session.observed_for` | duration | Since wminspect first saw the window |
+| `session.active.id`, `session.active.title`, `session.active.app` | id, text, text | The active window |
+| `session.previous_active.id`, `session.previous_active.title`, `session.previous_active.app` | id, text, text | The one before, as it was when it lost the focus |
+| `session.user_time_hint` | duration | How long before it became active the active window last saw input, as its client claims |
+| `context.project.name`, `context.project.goal` | text | From `--project`, `--goal` or `--context` |
+| `context.project.aliases`, `context.project.topics` | set | From `--context` |
+| `binding.project` | text | From `--bind` |
+
+Sets are tested with `has(app.categories, "WebBrowser")`, which compares whole entries. Fields with yes or no can stand alone: `wm.modal: pin;`.
+
+### Decisions
+
+A decision gives a name to something worth knowing about a window. Its branches are tried in order, and the first one that holds decides. `otherwise` asks a model.
+
+```
+version 2;
+enum Role { application, dialog, notification, other }
+
+decision role: Role {
+    when wm.type=DIALOG => dialog;
+    when wm.type=NOTIFICATION => notification;
+    when all(wm.type=NORMAL, wm.type_source=explicit) => application;
+    otherwise choose("What role does this window play on the desktop?",
+        inputs=[window.title, wm.class, app.categories],
+        options=Role);
+}
+
+rule ordinary { match role=application; on_unknown show; action filter; }
+```
+
+- `choose` picks one of the options, `decide` answers yes or no (type `Bool`), and `score` gives a number from 0 to 1 (type `Score`).
+- `inputs` lists all that a model gets to see. Decisions can be inputs of other decisions.
+- `requires context.project` makes the result unknown, without a question, as long as no project is given.
+- A question is only put when a rule cannot be settled without the answer: not for a window that a filter has already dropped, nor for a decision that no rule uses.
+- An answer is reused while the inputs stay the same. Moving a window changes nothing for a decision that does not read its position.
+
+Models are off unless `--provider` chooses one, and rules cannot turn them on. Without a model the branches still work, and the rest stays unknown.
+
+### Unknown values
+
+`not(x)` of an unknown is unknown, `all(...)` is false as soon as one part is false, and `any(...)` is true as soon as one part is true.
+
+| Action | The condition holds | The condition is unknown |
+|---|---|---|
+| `filter` | Keeps the window | Keeps it and marks it as undecided; `on_unknown hide` drops it |
+| `pin` | Lists the window first while the condition holds | Nothing |
+| `highlight` | Highlights the line | Nothing |
+| `capture(before=2s, after=1s)`, `save_trace` | Prints the events around the moment the condition came true; `--trace-dir` also saves them | Nothing |
+
+`save_trace` is short for `capture(before=1s, after=0s)`. Evidence covers all windows, including those the filters drop.
+
+### Events
+
+A block runs whenever its event happens. It sees the window as it was at that moment, even when an answer takes longer than the window lives.
+
+```
+version 2;
+on destroy {
+    when lifetime<300ms {
+        let kind = choose("What was this short-lived window?",
+            inputs=[last_snapshot, events.of(window).last(1s)],
+            options=[tooltip, menu, notification, error_dialog, other]);
+        when kind=error_dialog { save_trace(); }
+    }
+}
+```
+
+- The events are `create`, `map`, `unmap`, `configure`, `title_changed`, `property_changed`, `active_window_changed` and `destroy`.
+- `window` is the window the event is about. `last_snapshot` is the same in `on destroy`; `current` and `previous` are the two windows in `on active_window_changed`. As inputs they stand for the title, class, type, state, size and application; `current.title` names a single field.
+- `lifetime` is known when the creation was observed.
+- `events.last(2s)` are the events of the last two seconds, of all windows. `.of(window)` and `.kind(configure)` select, and `.count()`, `.distinct_sizes()` and `.size_reversals()` give numbers to compare. Rules outside of blocks can use `events.of(window)` too.
+- A `when` on such numbers acts once per burst, not once per event.
+
+### Built-in Sheets
+
+| Preset | Purpose |
+|---|---|
+| `semantic-clean` | Work windows, recognised by what clients declare |
+| `project-windows` | Marks windows that belong to, or distract from, the task given with `--project` and `--goal` |
+| `focus-changes` | Explains focus switches and keeps evidence when a window seems to have taken the focus by itself |
+| `brief-windows` | Identifies windows that vanish within 300 ms |
+| `resize-loops` | Finds windows whose size keeps jumping between a few values |
+
+```bash
+wminspect --preset semantic-clean --explain
+wminspect -m --preset project-windows --project ~/src/tidepool --goal "find the lost wake-up" --provider local
+wminspect -m --preset focus-changes --preset brief-windows --provider local --trace-dir ./traces
+```
+
+Definitions that several sheets share word for word count once, so presets can be combined with each other and with sheets of your own.
+
+### Asking a Model
+
+| Option | Meaning |
+|---|---|
+| `--provider none` | The default: nobody is asked |
+| `--provider local` | A System One service on this machine, by default at port 8093; `--provider-url` changes the address |
+| `--provider jev` | The hosted service. The key comes from `TYPESAFE_API_KEY` or from `--env-file FILE` |
+| `--provider mock:FILE` | Scripted answers, for tests |
+| `--allow-remote basic,title,project` | What a service on another machine may see. Required for one, and nothing else is sent. Paths, process ids and host names never are |
+| `--model-budget`, `--min-confidence`, `--deadline` | How many questions a session may put, from which confidence on an answer counts, and how long a single query waits |
+
+Titles and desktop entries are written by other programs, and a window can claim to be anything. Do not let answers decide about anything that matters for security.
+
+### Recording and Correcting
+
+```bash
+wminspect -m --preset semantic-clean --record session.jsonl
+wminspect replay session.jsonl --explain
+wminspect replay session.jsonl --rules candidate.rule --rejudge
+wminspect teach 0x3400021 role=overlay
+wminspect teach --suggest
+```
+
+A recording leaves out titles, project texts and paths unless `--record-keep title,project,local` names them. In their place it has tokens, and which patterns of the rules matched, so that the same rules decide the same way when it is replayed. Replaying asks nobody and does nothing outside.
+
+`teach` saves what a window looked like together with the right result. Once several corrections have something in common, `--suggest` shows a condition with the number of windows it gets right and wrong in other sessions, `--apply 1 --to my.rule` adds it to a sheet, and `--undo my.rule` takes it back.
+
+### Sheet Files
+
+`sheet --compile` and `sheet verify` work for both versions. JSON of version 2 has a `version` field, and binary files start with `WMI2`; files compiled from version 1 are unchanged.
+
+## Extending the DSL
+
+For version 1:
+
+1. Update the grammar in `src/dsl/filter.rs`
 2. Add new predicates to the `Predicate` enum
 3. Implement parsing logic in `parse_cond()`
 4. Update serialization support
 5. Add tests and documentation
+
+For version 2, a new field is a line in the table of `src/core/facts.rs` and the place in `src/platform/collector.rs` or `src/desktop/` that fills it. Syntax belongs in `src/dsl/v2/parser.rs`, its meaning in `check.rs`, and its evaluation in `src/runtime/`.

@@ -12,6 +12,9 @@ wminspect is designed to provide deep insights into X11 window manager behavior 
 - **Serialize and load filtering rules** for reusable monitoring configurations
 - **Highlight changes** across events for better visibility
 - **Pin specific windows** for persistent monitoring
+- **Recognise windows by what they declare**: application, type and role instead of names
+- **Ask a decision model**, on this machine or hosted, where declarations are not enough
+- **Record, replay and correct** sessions to find out why a rule decided as it did
 
 ## Installation
 
@@ -89,8 +92,8 @@ wminspect -f "any(name=*browser*, all(geom.x>100, geom.width>500))"
 # Show the complete DSL grammar
 wminspect --show-grammar
 
-# Load rules from a file
-wminspect sheet --load rules.rule
+# Load rules from a file; can be repeated and combined with --monitor
+wminspect --rules rules.rule
 
 # Load a built-in troubleshooting preset
 wminspect --preset clean-monitor
@@ -115,6 +118,43 @@ wminspect sheet verify ./sheets --json
 ```
 
 Built-in presets are also stored as editable `.rule` files under [`sheets/`](sheets).
+
+### Semantic Rules
+
+Rules that start with `version 2;` can use the application behind a window, its declared type, recent events and the project you are working on. See [Version 2](docs/dsl.md#version-2) for the language.
+
+```bash
+# Work windows only, recognised by what clients declare
+wminspect --preset semantic-clean
+
+# Why is a window listed, and where does each fact come from?
+wminspect --preset semantic-clean --explain
+
+# Which desktop entries are windows matched against?
+wminspect apps
+
+# Mark windows that belong to a task, with a decision service on this machine
+wminspect -m --preset project-windows --project ~/src/tidepool \
+    --goal "find the lost wake-up" --provider local
+
+# Keep evidence of dialogs that vanish before they can be read
+wminspect -m --preset brief-windows --provider local --trace-dir ./traces
+```
+
+No model is asked unless `--provider` names one, and a service on another machine only sees the groups given with `--allow-remote`. Without a model, everything that declarations settle still works; the rest is marked as undecided and stays visible.
+
+```bash
+# Record a session, look at it again, and try other rules on it
+wminspect -m --preset semantic-clean --record session.jsonl
+wminspect replay session.jsonl --explain
+wminspect replay session.jsonl --rules candidate.rule --rejudge
+
+# Correct a decision, and turn repeated corrections into a rule
+wminspect teach 0x3400021 role=overlay
+wminspect teach --suggest
+```
+
+Recordings are only readable by you and leave out titles, project texts and paths unless `--record-keep` asks for them.
 
 ## Advanced Examples
 
@@ -144,23 +184,21 @@ wminspect -m -f "
 
 Create a `monitoring.rule` file:
 ```
-# Monitor development environment
-any(name=*vscode*, name=*terminal*, name=*browser*): filter;
+# Keep the windows of a development environment and of chat programs.
+# A window has to pass every filter, so alternatives go into one rule.
+any(name=*vscode*, name=*terminal*, name=*browser*,
+    name=*slack*, name=*discord*, name=*signal*): filter;
 
-# Pin system dialogs
+# Leave out small windows
+not(all(geom.width<200, geom.height<200)): filter;
+
+# List popups first
 attrs.override_redirect=true: pin;
-
-# Filter out small windows
-all(geom.width<200, geom.height<200): filter;
-
-# Monitor specific applications
-any(name=*slack*, name=*discord*, name=*signal*): filter;
 ```
 
 Load and use:
 ```bash
-wminspect sheet --load monitoring.rule
-wminspect -m
+wminspect --monitor --rules monitoring.rule
 ```
 
 ### Serialization Formats
@@ -173,8 +211,8 @@ wminspect sheet --compile monitoring.rule rules.json
 wminspect sheet --compile monitoring.rule rules.bin
 
 # Load compiled rules
-wminspect sheet --load rules.json
-wminspect sheet --load rules.bin
+wminspect --rules rules.json
+wminspect --rules rules.bin
 
 # Verify compiled or source sheets
 wminspect sheet verify monitoring.rule --detail
@@ -197,7 +235,7 @@ wminspect sheet builtin list
 wminspect sheet builtin show clean-monitor
 
 # Load the same preset through the tracked file in sheets/
-wminspect sheet --load ./sheets/clean-monitor.rule
+wminspect --rules ./sheets/clean-monitor.rule
 ```
 
 ### Sheet Verification
@@ -217,6 +255,7 @@ wminspect consists of several key components:
 - **Filter**: DSL parser and rule engine for window filtering
 - **Sheets**: Rule serialization and compilation system
 - **WM Core**: X11 event handling and window management integration
+- **Runtime**: Evaluates version 2 rules over facts, events and answers
 
 For detailed architecture information, see [docs/architecture.md](docs/architecture.md).
 
@@ -292,5 +331,4 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - GUI interface for rule management
 - Real-time rule injection/removal
 - Support for Wayland compositors
-- Event timestamp tracking
 - Rule databases with version control

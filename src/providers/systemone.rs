@@ -25,8 +25,9 @@ const LEVELS: [&str; 5] = [
     "completely",
 ];
 
-/// Requests that wait at most, across all workers.
-const CAPACITY: usize = 64;
+/// Requests that wait at most, across all workers. A crowded desktop raises more than a hundred
+/// questions at once when it is listed; what a window no longer needs leaves the queue early.
+const CAPACITY: usize = 256;
 
 /// Longest error message passed on.
 const MAX_MESSAGE: usize = 160;
