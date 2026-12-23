@@ -72,6 +72,8 @@ pub struct Settled {
     pub state: State,
     pub confidence: Option<f64>,
     pub model: Option<String>,
+    /// Whether the record of the model lets this answer hide windows.
+    pub proven: bool,
     pub took: Micros,
 }
 
@@ -114,6 +116,14 @@ impl Ledger {
 
     pub fn entry(&self, key: &Key) -> Option<&Entry> {
         self.entries.get(key)
+    }
+
+    /// Whether an answer may hide windows. True as long as there is none.
+    pub fn is_proven(&self, key: &Key) -> bool {
+        match self.entries.get(key) {
+            Some(Entry::Settled(settled)) => settled.proven,
+            _ => true,
+        }
     }
 
     /// Requests that may still be answered in time.
@@ -265,11 +275,13 @@ impl Ledger {
             Ok((state, answer)) => {
                 let took = now.saturating_sub(asked.submitted);
                 self.waits.push(took);
+                let proven = self.is_backed(&asked.query, &answer);
                 let entry = Entry::Settled(Settled {
                     request: id,
                     state,
                     confidence: answer.confidence,
                     model: answer.model,
+                    proven,
                     took,
                 });
                 self.entries.insert(asked.key.clone(), entry);
@@ -316,6 +328,19 @@ impl Ledger {
                 retry_at,
             },
         );
+    }
+
+    /// Whether what is known about the model backs an answer of this confidence.
+    fn is_backed(&self, query: &CompiledQuery, answer: &Answer) -> bool {
+        let Some(policy) = &self.model else {
+            return true;
+        };
+        let Some(profile) = &policy.profile else {
+            return true;
+        };
+        let model = answer.model.as_ref().unwrap_or(&policy.model);
+        let limit = profile.of(model, query).and_then(|it| it.hides_from);
+        matches!((answer.confidence, limit), (Some(sure), Some(limit)) if sure >= limit)
     }
 
     /// Only an answer to the question that was asked counts.
@@ -440,6 +465,7 @@ mod tests {
             model: "m".into(),
             allowed: [Sensitivity::Basic].into(),
             min_confidence: 0.5,
+            profile: None,
         }
     }
 

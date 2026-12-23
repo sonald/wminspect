@@ -202,11 +202,13 @@ fn service(
     };
     let budget = matches.get_one::<u32>("model-budget").unwrap();
     eprintln!("at most {budget} questions in this session");
+    let profile = profile(matches)?;
     let policy = ModelPolicy {
         provider: if jev { "jev" } else { "local" }.to_string(),
         model: model.clone(),
         allowed,
         min_confidence,
+        profile,
     };
     let service = Service {
         url,
@@ -217,6 +219,29 @@ fn service(
         workers: if remote { 4 } else { 1 },
     };
     Ok((service, policy))
+}
+
+/// What is known about the models that may answer; `None` when the user trusts them anyway.
+#[cfg(all(feature = "x11", feature = "models"))]
+fn profile(matches: &clap::ArgMatches) -> Result<Option<wminspect::runtime::Profile>, String> {
+    use wminspect::runtime::Profile;
+
+    if matches.get_flag("trust-answers") {
+        return Ok(None);
+    }
+    let given = matches.get_one::<String>("model-profile");
+    let path = given
+        .map(std::path::PathBuf::from)
+        .or_else(|| wminspect::teach::user_file("models.json"));
+    let found = path.as_deref().map(Profile::load).transpose()?.flatten();
+    if let (None, Some(path)) = (&found, &path) {
+        let path = path.display();
+        if given.is_some() {
+            return Err(format!("{path}: no such file"));
+        }
+        eprintln!("no record of how good models are in {path}: answers mark windows but hide none");
+    }
+    Ok(Some(found.unwrap_or_default()))
 }
 
 /// A key from the environment or from a file of `NAME=value` lines, never from the command
@@ -284,6 +309,8 @@ fn semantic_options(
                 // The script is a local file; nothing leaves this process.
                 allowed: [Basic, Title, Project, Local].into(),
                 min_confidence,
+                // Its answers are the user's own.
+                profile: None,
             };
             (ProviderChoice::Mock(script), Some(policy))
         }
@@ -296,7 +323,14 @@ fn semantic_options(
             }
         )),
     };
-    let service_options = ["provider-url", "model", "env-file", "allow-remote"];
+    let service_options = [
+        "provider-url",
+        "model",
+        "env-file",
+        "allow-remote",
+        "model-profile",
+        "trust-answers",
+    ];
     if let ProviderChoice::None | ProviderChoice::Mock(_) = &provider
         && let Some(option) = service_options.iter().find(|option| given(matches, option))
     {
@@ -739,6 +773,11 @@ pub fn main() {
                 .help("Requests this session may make").value_parser(clap::value_parser!(u32)),
             Arg::new("min-confidence").long("min-confidence").value_name("P").default_value("0.5")
                 .help("Take choices below this confidence as no answer; scores are taken as they are").value_parser(parse_share),
+            Arg::new("model-profile").long("model-profile").value_name("FILE")
+                .help("How good models are at which questions, from evals/cases.py profile\n(default: wminspect/models.json in the user's data directory)"),
+            Arg::new("trust-answers").long("trust-answers")
+                .help("Let answers hide windows even if nobody has measured the model")
+                .conflicts_with("model-profile").action(clap::ArgAction::SetTrue),
             Arg::new("deadline").long("deadline").value_name("TIME").default_value("10s")
                 .help("When a single query stops waiting for answers").value_parser(parse_time),
         ])

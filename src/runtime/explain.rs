@@ -5,7 +5,7 @@ use std::fmt::{self, Display};
 
 use serde::Serialize;
 
-use super::engine::{Engine, Window};
+use super::engine::{Engine, Window, weigh};
 use super::ledger::Entry;
 use super::logic::{Cause, Truth};
 use super::scene::{Reads, Scene, Standing};
@@ -130,7 +130,7 @@ impl Engine {
                 .rules
                 .iter()
                 .map(|rule| {
-                    let truth = scene.eval(&rule.condition, &mut Reads::default());
+                    let truth = weigh(&scene, rule, &mut Reads::default());
                     RuleLine {
                         name: rule.name.clone(),
                         action: describe_action(&rule.action, rule.on_unknown),
@@ -205,6 +205,9 @@ impl Engine {
             }
             if let Some(confidence) = settled.confidence {
                 text += &format!(", confidence {confidence:.2}");
+            }
+            if !settled.proven {
+                text += ", unproven";
             }
             text += &format!(", took {}", format_duration(settled.took));
         }

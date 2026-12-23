@@ -65,6 +65,7 @@ graph LR
 - **dsl/v2**: Lexer, parser and checker. The checker resolves all names and types and works out which decision reads what.
 - **runtime/engine**: A state machine without threads, clock or network. It is given events, answers and the time, and returns rows, questions and actions; that is what makes a recording replay exactly.
 - **runtime/ledger**: Which questions are under way and which answers are known. An answer only reaches a window through the question that window has now, so a late one ends up in the history.
+- **runtime/profile**: What was measured about models, by name and question. An answer without a record can mark a window but not hide it.
 - **providers**: Whoever answers: a script for tests, or a decision service. They have a bounded queue and never block the engine.
 - **teach**: Corrections, the conditions they suggest, and their check against other sessions.
 

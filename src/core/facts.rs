@@ -350,6 +350,8 @@ pub enum Reason {
     Abstained,
     /// The answer is less certain than required, in percent.
     LowConfidence(u8),
+    /// The model gave this answer, but how far it can be trusted is not known.
+    Unproven(String),
     /// No model provider is enabled.
     ModelDisabled,
     /// The provider may not see any of the inputs.
@@ -383,6 +385,7 @@ impl Reason {
             Reason::NoBranch => "no_branch",
             Reason::Abstained => "abstained",
             Reason::LowConfidence(_) => "low_confidence",
+            Reason::Unproven(_) => "unproven",
             Reason::ModelDisabled => "model_disabled",
             Reason::NotAuthorized => "not_authorized",
             Reason::BudgetExhausted => "budget_exhausted",
@@ -398,6 +401,7 @@ impl Display for Reason {
         match self {
             Reason::Unreadable(detail)
             | Reason::MissingContext(detail)
+            | Reason::Unproven(detail)
             | Reason::Upstream(detail) => {
                 write!(f, "{}({detail})", self.code())
             }

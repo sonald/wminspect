@@ -68,6 +68,7 @@ impl Run {
                 now: self.at,
                 upto: self.event.id,
             },
+            strict: false,
         }
     }
 

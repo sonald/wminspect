@@ -29,6 +29,7 @@ fn policy(allowed: &[Sensitivity]) -> ModelPolicy {
         model: "test".into(),
         allowed: allowed.iter().copied().collect(),
         min_confidence: 0.0,
+        profile: None,
     }
 }
 
@@ -192,6 +193,95 @@ impl Sim {
 const INTENT: &str = "enum Intent { save_changes, progress, other }
     decision intent: Intent = choose(\"what is it for\", inputs=[window.title], options=Intent);
     intent=save_changes: highlight;";
+
+const KINDS: &str = "enum Kind { work, overlay }
+    decision kind: Kind {
+        when window.title=\"Fact\" => overlay;
+        otherwise choose(\"what is it\", inputs=[window.title], options=Kind);
+    }
+    decision wanted: Bool { when kind=work => true; when kind=overlay => false; }";
+
+/// A model that may answer, and from which confidence its answers may hide windows.
+fn measured(hides_from: Option<f64>) -> ModelPolicy {
+    let record = profile::Record {
+        ask: wminspect::dsl::v2::ast::Ask::Choose,
+        question: "what is it".into(),
+        options: ["overlay", "work"].map(String::from).into(),
+        inputs: ["window.title".to_string()].into(),
+        hides_from,
+    };
+    ModelPolicy {
+        profile: Some(Profile {
+            models: [("known".to_string(), vec![record])].into(),
+        }),
+        ..everything()
+    }
+}
+
+/// However sure a model is, a window only goes when something backs its word.
+#[test]
+fn an_answer_that_nothing_backs_hides_no_window() {
+    let run = |filter: &str, policy: ModelPolicy, model: &str, confidence: f64| {
+        let config = Config {
+            model: Some(policy),
+            ..Default::default()
+        };
+        let mark = "kind=overlay: highlight;";
+        let mut sim = Sim::new(&format!("{KINDS} {filter} {mark}"), config);
+        let key = window(1, 1);
+        sim.happens(0, EventKind::Create, key, &ordinary("tide.rs"));
+        let outcome = Outcome::Answer(Answer {
+            verdict: Verdict::Choice("overlay".into()),
+            confidence: Some(confidence),
+            model: Some(model.into()),
+        });
+        let request = sim.requests()[0].id;
+        sim.reply(SECOND, request, outcome);
+        (sim.row(key), sim.engine.explain(key).unwrap().to_string())
+    };
+    let hidden = |policy, model, confidence| run("kind=work: filter;", policy, model, confidence);
+
+    let (row, why) = hidden(measured(Some(0.8)), "stranger", 0.99);
+    let row = row.expect("the window is still there");
+    assert_eq!(row.undecided[0].causes, ["kind unproven(overlay)"]);
+    assert!(!row.undecided[0].open);
+    // It is good enough for a mark.
+    assert!(row.highlighted_by.is_some());
+    assert!(why.contains("confidence 0.99, unproven"), "{why}");
+    assert!(why.contains("filter: undecided"), "{why}");
+
+    // With a record it depends on what the record says.
+    assert!(hidden(measured(Some(0.8)), "known", 0.9).0.is_none());
+    assert!(hidden(measured(Some(0.8)), "known", 0.7).0.is_some());
+    assert!(hidden(measured(None), "known", 0.99).0.is_some());
+    // The user may trust it all the same, in general or in one rule.
+    assert!(hidden(everything(), "stranger", 0.99).0.is_none());
+    let bold = "rule bold { match kind=work; on_unknown hide; action filter; }";
+    assert!(run(bold, measured(None), "stranger", 0.99).0.is_none());
+
+    // What a decision makes of such an answer is no better than the answer.
+    let (row, _) = run("wanted: filter;", measured(None), "stranger", 0.99);
+    assert_eq!(row.unwrap().undecided[0].causes, ["wanted unproven(false)"]);
+    assert!(
+        run("wanted: filter;", measured(Some(0.8)), "known", 0.9)
+            .0
+            .is_none()
+    );
+}
+
+/// Facts need no record, also in decisions that could have asked.
+#[test]
+fn facts_hide_windows_whoever_would_answer() {
+    let config = Config {
+        model: Some(measured(None)),
+        ..Default::default()
+    };
+    let mut sim = Sim::new(&format!("{KINDS} wanted: filter;"), config);
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Create, key, &ordinary("Fact"));
+    assert_eq!(sim.requests(), []);
+    assert!(sim.row(key).is_none());
+}
 
 /// The experiment in section 11 of the design.
 #[test]

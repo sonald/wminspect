@@ -72,6 +72,9 @@ impl Reads {
 #[derive(Debug, Clone)]
 pub struct Standing {
     pub state: State,
+    /// Whether it may hide windows: it follows from facts, or from answers of a model with a
+    /// record that backs them.
+    pub proven: bool,
     pub reads: Reads,
     /// When idle: the decisions to ask next, possibly itself.
     pub wants: Vec<NodeId>,
@@ -94,6 +97,7 @@ impl Standing {
     pub fn new(state: State) -> Self {
         Self {
             state,
+            proven: true,
             reads: Reads::default(),
             wants: Vec::new(),
             retry: None,
@@ -122,6 +126,7 @@ enum Got {
     Not(Why),
 }
 
+#[derive(Clone, Copy)]
 pub struct Scene<'a> {
     /// The time by which questions are put and answered. Differs from the moment looked
     /// at when that lies in the past.
@@ -136,6 +141,8 @@ pub struct Scene<'a> {
     pub lets: &'a [Standing],
     pub history: &'a History,
     pub reach: Reach,
+    /// Take decisions that are not proven for unknown.
+    pub strict: bool,
 }
 
 impl Scene<'_> {
@@ -205,6 +212,9 @@ impl Scene<'_> {
     fn standing(&self, standing: &Standing, reads: &mut Reads) -> Got {
         reads.groups.extend(&standing.reads.groups);
         match (&standing.state, Why::of(&standing.state, &standing.wants)) {
+            (State::Ready(value), _) if self.strict && !standing.proven => {
+                Got::Not(Why::Missing(Reason::Unproven(value.to_string())))
+            }
             (State::Ready(value), _) => Got::Value(value.clone()),
             (_, why) => Got::Not(why.unwrap()),
         }
@@ -288,6 +298,16 @@ impl Scene<'_> {
         }
     }
 
+    /// The same condition without the answers that are not proven. It is unknown where they
+    /// make the difference.
+    pub fn eval_proven(&self, cond: &Cond) -> Truth {
+        let strict = Scene {
+            strict: true,
+            ..*self
+        };
+        strict.eval(cond, &mut Reads::default())
+    }
+
     /// Work out one decision. The ones it uses must be up to date.
     pub fn decide(&self, node: &Node, id: NodeId, ledger: &Ledger) -> Standing {
         let mut result = Standing::new(State::Unknown(Reason::NoBranch));
@@ -299,7 +319,14 @@ impl Scene<'_> {
         }
         for (number, branch) in node.branches.iter().enumerate() {
             let number = number + 1;
-            match self.eval(&branch.when, &mut result.reads) {
+            let truth = self.eval(&branch.when, &mut result.reads);
+            let differs = |other| std::mem::discriminant(&truth) != std::mem::discriminant(&other);
+            if result.reads.nodes.iter().any(|id| !self.nodes[*id].proven)
+                && differs(self.eval_proven(&branch.when))
+            {
+                result.proven = false;
+            }
+            match truth {
                 Truth::True => {
                     result.state = State::Ready(branch.value.clone());
                     result.via = Via::Branch(number);
@@ -373,6 +400,7 @@ impl Scene<'_> {
                     result.wants = id.into_iter().collect();
                 }
                 result.state = state;
+                result.proven &= ledger.is_proven(&question.key);
                 result.via = ledger.via(&question.key, None);
                 result.retry = retry;
                 result.question = Some(question);

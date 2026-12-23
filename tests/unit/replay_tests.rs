@@ -53,6 +53,7 @@ fn record(rules: &str, kept: BTreeSet<Sensitivity>) -> String {
             model: "m".into(),
             allowed: [Sensitivity::Basic, Sensitivity::Title].into(),
             min_confidence: 0.5,
+            profile: None,
         }),
         ..Default::default()
     };

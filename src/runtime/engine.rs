@@ -16,7 +16,7 @@ use super::scene::{Mapped, Reads, Scene, Standing, Times, text_of};
 use super::*;
 use crate::core::facts::{FieldId, FieldSet, MILLISECOND, Observation, Stacking, merge_facts};
 use crate::dsl::v2::ast::OnUnknown;
-use crate::dsl::v2::check::{Compiled, CompiledAction, NodeId};
+use crate::dsl::v2::check::{Compiled, CompiledAction, CompiledRule, NodeId};
 
 /// A window that exists.
 pub(super) struct Window {
@@ -642,6 +642,7 @@ impl Engine {
                 now: self.now,
                 upto: self.event,
             },
+            strict: false,
         }
     }
 
@@ -807,7 +808,10 @@ impl Engine {
                 }));
             }
         }
-        new.state != old.state || new.wants != old.wants || new.reads.groups != old.reads.groups
+        new.state != old.state
+            || new.proven != old.proven
+            || new.wants != old.wants
+            || new.reads.groups != old.reads.groups
     }
 
     /// Put the question of a decision, or find out that this is no longer possible.
@@ -878,7 +882,7 @@ impl Engine {
                 }
                 _ if !listed => {}
                 CompiledAction::Filter => {
-                    let truth = scene.eval(&rule.condition, &mut reads);
+                    let truth = weigh(&scene, rule, &mut reads);
                     match &truth {
                         Truth::True => {}
                         Truth::False => {
@@ -1090,6 +1094,16 @@ impl Via {
     }
 }
 
+/// What a rule makes of a window. A model that nobody has measured may be wrong however sure
+/// it is. A wrong mark does little harm, but nobody misses a window that is not there: a
+/// filter that needs such an answer to hide one is undecided.
+pub(super) fn weigh(scene: &Scene, rule: &CompiledRule, reads: &mut Reads) -> Truth {
+    match scene.eval(&rule.condition, reads) {
+        Truth::False if rule.action == CompiledAction::Filter => scene.eval_proven(&rule.condition),
+        truth => truth,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1116,6 +1130,8 @@ mod tests {
             inputs=[purpose, session.previous_active.title]);
         attrs.map_state=Viewable: filter;
         rule kept { match not(role=other); on_unknown hide; action filter; }
+        decision idle: Bool { when purpose=play => true; when purpose=work => false; }
+        any(role=dialog, not(idle)): filter;
         all(role=dialog, related=true): pin;
         any(distraction>0.5, session.mapped_for>300ms): highlight;
         events.of(window).last(200ms).count()>2: pin;
@@ -1239,11 +1255,13 @@ mod tests {
                 }
                 let position = random.below(world.open.len() as u64) as usize;
                 let request = world.open.remove(position);
+                let sure = [0.4, 0.6, 0.8, 0.9][random.below(4) as usize];
+                let model = ["m", "stranger"][usize::from(random.below(3) == 0)];
                 let answer = |verdict| {
                     Outcome::Answer(Answer {
                         verdict,
-                        confidence: Some(0.9),
-                        model: None,
+                        confidence: Some(sure),
+                        model: Some(model.to_string()),
                     })
                 };
                 let outcome = match (random.below(10), request.ask) {
@@ -1280,13 +1298,39 @@ mod tests {
         Arc::new(program.unwrap_or_else(|errors| panic!("{errors:#?}")))
     }
 
-    fn config() -> Config {
+    /// Half of the runs know something about one of the two models that answer.
+    fn config(seed: u64) -> Config {
+        let record = |ask, question: &str, options: &[&str], inputs: &[&str]| profile::Record {
+            ask,
+            question: question.into(),
+            options: options.iter().map(|name| name.to_string()).collect(),
+            inputs: inputs.iter().map(|name| name.to_string()).collect(),
+            hides_from: Some(0.7),
+        };
+        let records = vec![
+            record(
+                Ask::Choose,
+                "role",
+                &["application", "dialog", "other"],
+                &["window.title", "wm.class"],
+            ),
+            record(
+                Ask::Choose,
+                "purpose",
+                &["work", "play"],
+                &["role", "window.title"],
+            ),
+        ];
+        let profile = Profile {
+            models: [("m".to_string(), records)].into(),
+        };
         Config {
             model: Some(ModelPolicy {
                 provider: "mock".into(),
                 model: "m".into(),
                 allowed: [Sensitivity::Basic, Sensitivity::Title, Sensitivity::Project].into(),
                 min_confidence: 0.5,
+                profile: seed.is_multiple_of(2).then_some(profile),
             }),
             budget: 150,
             request_timeout: 2 * SECOND,
@@ -1298,9 +1342,11 @@ mod tests {
     /// would, and the same inputs must give the same effects.
     #[test]
     fn incremental_evaluation_misses_nothing() {
-        let (program, config) = (program(RULES), config());
+        let program = program(RULES);
         let mut seen = Stats::default();
+        let (mut unproven, mut hidden) = (0, 0);
         for seed in 0..12 {
+            let config = config(seed);
             let mut random = Random(seed);
             let mut world = World::default();
             let mut engine = Engine::new(program.clone(), config.clone());
@@ -1330,6 +1376,15 @@ mod tests {
                         world.open.push(request.clone());
                     }
                 }
+                let row = |effect: &Effect| match effect {
+                    Effect::Show(row) => format!("{:?}", row.undecided).contains("unproven"),
+                    _ => false,
+                };
+                unproven += effects.iter().filter(|effect| row(effect)).count();
+                hidden += effects
+                    .iter()
+                    .filter(|e| matches!(e, Effect::Hide(_)))
+                    .count();
                 let before = engine.stats();
                 for window in engine.windows.values_mut().filter(|window| !window.asleep) {
                     window.redo = true;
@@ -1349,6 +1404,7 @@ mod tests {
         // The runs have to reach the interesting corners to mean anything.
         let corners = [seen.late, seen.cache_hits, seen.cancelled, seen.overloaded];
         assert!(corners.iter().all(|&count| count > 5), "{seen:?}");
+        assert!(unproven > 5 && hidden > 5, "{unproven} {hidden}");
     }
 
     #[derive(Clone, Default)]
@@ -1389,7 +1445,7 @@ mod tests {
                     kept: kept.clone(),
                     rules: saved.save(),
                     fingerprint: program.fingerprint.clone(),
-                    config: config(),
+                    config: config(seed),
                     context: String::new(),
                 };
                 let redactor = Arc::new(Redactor::new(program.clone(), kept));
@@ -1397,7 +1453,7 @@ mod tests {
                     Recorder::new(file.clone(), redactor, header, &Facts::new()).unwrap();
                 let mut random = Random(seed);
                 let mut world = World::default();
-                let mut engine = Engine::new(program, config());
+                let mut engine = Engine::new(program, config(seed));
                 let (mut now, mut effects) = (0, 0);
                 for step in 0..300 {
                     now += random.below(800) * MILLISECOND;

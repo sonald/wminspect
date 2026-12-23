@@ -25,7 +25,7 @@ use crate::platform::x11::XServer;
 use crate::providers::mock::{MockProvider, Script};
 use crate::providers::{DecisionProvider, Deliver};
 use crate::runtime::record::{FORMAT, Header, Recorder, Redactor, Traces, create_private};
-use crate::runtime::{ActionKind, Completion, Config, Effect, Input, News, Session};
+use crate::runtime::{ActionKind, Completion, Config, Effect, Input, News, Session, session};
 use crate::terminal::Printer;
 
 /// Who answers questions.
@@ -121,6 +121,15 @@ pub fn run(mut options: Options) -> Result<(), String> {
     let linker = AppLinker::new(index.clone(), host.nodename().to_string_lossy());
     let provider = start_provider(&options.provider, &sender);
     let rules = options.rules.save();
+    if let Some(profile) = options
+        .config
+        .model
+        .as_mut()
+        .and_then(|it| it.profile.as_mut())
+    {
+        let program = session::compile(&options.rules).map_err(|error| error.to_string())?;
+        profile.retain(&program);
+    }
     let mut state = Session::new(options.rules, options.config.clone(), linker, provider)
         .map_err(|error| error.to_string())?;
 

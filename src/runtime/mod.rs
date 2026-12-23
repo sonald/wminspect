@@ -23,12 +23,14 @@ pub mod ledger;
 pub mod legacy;
 pub mod logic;
 pub mod mention;
+pub mod profile;
 pub mod record;
 pub mod replay;
 pub mod scene;
 pub mod session;
 
 pub use engine::Engine;
+pub use profile::Profile;
 pub use session::{News, Session};
 
 pub type RequestId = u64;
@@ -394,6 +396,10 @@ pub struct ModelPolicy {
     pub allowed: BTreeSet<Sensitivity>,
     /// Answers below this confidence count as no answer.
     pub min_confidence: f64,
+    /// What is known about the models that may answer. Without a record an answer can mark
+    /// a window but not hide it. `None` takes answers as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Profile>,
 }
 
 /// The command-line view options, which come before any rule.

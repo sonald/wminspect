@@ -100,6 +100,17 @@ impl Correction {
     }
 }
 
+/// Where a file of the user's own is kept.
+pub fn user_file(name: &str) -> Option<PathBuf> {
+    let absolute = |path: &PathBuf| path.is_absolute();
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let data = data.filter(absolute).or_else(|| {
+        let home = std::env::var_os("HOME").map(PathBuf::from)?;
+        Some(home.join(".local/share"))
+    })?;
+    Some(data.join("wminspect").join(name))
+}
+
 /// The corrections made so far, in a file only the user can read.
 pub struct Store {
     path: PathBuf,
@@ -108,17 +119,8 @@ pub struct Store {
 impl Store {
     /// `given`, or `corrections.jsonl` in the user's data directory.
     pub fn at(given: Option<PathBuf>) -> Result<Self, String> {
-        let own = || {
-            let absolute = |path: &PathBuf| path.is_absolute();
-            let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
-            let data = data.filter(absolute).or_else(|| {
-                let home = std::env::var_os("HOME").map(PathBuf::from)?;
-                Some(home.join(".local/share"))
-            })?;
-            Some(data.join("wminspect/corrections.jsonl"))
-        };
         let path = given
-            .or_else(own)
+            .or_else(|| user_file("corrections.jsonl"))
             .ok_or("there is no home directory; use --store")?;
         Ok(Self { path })
     }
