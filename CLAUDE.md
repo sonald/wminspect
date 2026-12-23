@@ -104,6 +104,7 @@ src/
 ├── driver.rs       # Threads of a version 2 run
 ├── terminal.rs     # Output of version 2 runs
 ├── teach.rs        # Corrections and the rules they suggest
+├── cases.rs        # Questions and answers of a recording, as cases for a dataset
 └── ui/             # Future GUI components (placeholder)
 ```
 

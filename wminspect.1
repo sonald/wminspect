@@ -24,7 +24,7 @@ wminspect \- X11 window manager inspector and monitor
 \fBsheet builtin show\fR \fINAME\fR
 .br
 .B wminspect
-\fBreplay\fR \fISESSION\fR [\fB\-\-explain\fR | \fB\-\-rejudge \-\-rules\fR \fIFILE\fR]
+\fBreplay\fR \fISESSION\fR [\fB\-\-explain\fR | \fB\-\-questions\fR | \fB\-\-rejudge \-\-rules\fR \fIFILE\fR]
 .br
 .B wminspect
 \fBteach\fR [\fIXID\fR] \fIDECISION\fR=\fIVALUE\fR
@@ -137,6 +137,7 @@ List the desktop entries windows are matched against.
 .TP
 \fBreplay\fR
 Run a recorded session again, or compare other rules with what was recorded. Nobody is asked and nothing is done outside.
+\fB\-\-questions\fR prints what a model was asked and said, for a dataset.
 .TP
 \fBteach\fR
 Save what a window is, and make rules from repeated corrections. See \fBwminspect teach \-\-help\fR.

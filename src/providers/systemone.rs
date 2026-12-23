@@ -182,13 +182,16 @@ fn brief(message: &str, body: &Json) -> String {
     message.chars().take(MAX_MESSAGE).collect()
 }
 
+/// What the model is shown.
+pub fn state(request: &Request) -> Json {
+    let inputs = request.inputs.iter();
+    let inputs = inputs.map(|input| (input.name.clone(), describe(&input.content)));
+    Json::Object(inputs.collect())
+}
+
 fn encode(model: &str, batch: &[Request]) -> Json {
     // A batch shares its inputs.
-    let state: Map<String, Json> = batch[0]
-        .inputs
-        .iter()
-        .map(|input| (input.name.clone(), describe(&input.content)))
-        .collect();
+    let state = state(&batch[0]);
     let questions: Map<String, Json> = batch
         .iter()
         .enumerate()
@@ -197,7 +200,8 @@ fn encode(model: &str, batch: &[Request]) -> Json {
     json!({ "model": model, "state": state, "questions": questions })
 }
 
-fn question(request: &Request) -> Json {
+/// What it is asked about that, and the answers it can give.
+pub fn question(request: &Request) -> Json {
     let mut criteria: Map<String, Json> = match request.ask {
         Ask::Score => {
             return json!({
@@ -256,6 +260,17 @@ fn plain(value: &Value) -> Json {
         Value::Set(items) => items.clone().into(),
         Value::Id(_) | Value::Duration(_) => value.to_string().into(),
         Value::Redacted(_) => json!({ "unknown": "redacted" }),
+    }
+}
+
+/// An answer in the words, or on the scale, that the service uses.
+pub fn spoken(verdict: &Verdict) -> Json {
+    match verdict {
+        Verdict::Choice(choice) => choice.clone().into(),
+        Verdict::Bool(true) => "yes".into(),
+        Verdict::Bool(false) => "no".into(),
+        Verdict::Score(score) => json!(score * (LEVELS.len() - 1) as f64),
+        Verdict::Abstain => INSUFFICIENT.into(),
     }
 }
 

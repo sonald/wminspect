@@ -1,3 +1,5 @@
+#[cfg(feature = "models")]
+pub mod cases;
 pub mod context;
 pub mod core;
 pub mod desktop;

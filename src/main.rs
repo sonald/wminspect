@@ -386,6 +386,13 @@ fn replay(matches: &clap::ArgMatches, formatter: ColorizedFormatter) -> Result<b
         return Ok(true);
     }
 
+    #[cfg(feature = "models")]
+    if matches.get_flag("questions") {
+        let store = matches.get_one::<String>("store");
+        questions(&recording, store.map(std::path::PathBuf::from))?;
+        return Ok(true);
+    }
+
     let mut printer =
         wminspect::terminal::Printer::new(formatter, matches.get_flag("explain"), false);
     if recording.header.monitor {
@@ -428,6 +435,38 @@ fn confirmed(matches: &clap::ArgMatches, question: &str) -> bool {
     let mut answer = String::new();
     let _ = std::io::stdin().read_line(&mut answer);
     matches!(answer.trim(), "y" | "Y" | "yes")
+}
+
+/// The questions of a recording with their answers, one JSON object per line.
+#[cfg(feature = "models")]
+fn questions(
+    recording: &wminspect::runtime::replay::Recording,
+    store: Option<std::path::PathBuf>,
+) -> Result<(), String> {
+    let corrections = wminspect::teach::Store::at(store)?.load()?;
+    let found = wminspect::cases::collect(recording, &corrections)?;
+    for case in &found.cases {
+        emit(serde_json::to_string(case).map_err(|err| err.to_string())?);
+    }
+    let judged = found.cases.iter().filter(|case| case.expected.is_some());
+    eprintln!(
+        "{} questions with answers, {} of them corrected or confirmed",
+        found.cases.len(),
+        judged.count()
+    );
+    if found.unanswered > 0 {
+        eprintln!("{} questions got no answer", found.unanswered);
+    }
+    if found.redacted > 0 {
+        eprintln!(
+            "{} left out: the recording does not have their texts (--record-keep title,project,local keeps them)",
+            found.redacted
+        );
+    }
+    for statement in found.unfit {
+        eprintln!("{statement} is no answer to its question");
+    }
+    Ok(())
 }
 
 /// Take a correction, or turn the corrections so far into a rule.
@@ -738,6 +777,13 @@ pub fn main() {
                     Arg::new("explain").long("explain")
                         .help("Show the reasons along with every window")
                         .action(clap::ArgAction::SetTrue),
+                    #[cfg(feature = "models")]
+                    Arg::new("questions").long("questions").conflicts_with_all(["explain", "rejudge"])
+                        .help("Print what the model was asked and what it said, as JSON lines for a\ndataset, along with the right answers given with `teach --session`")
+                        .action(clap::ArgAction::SetTrue),
+                    #[cfg(feature = "models")]
+                    Arg::new("store").long("store").value_name("FILE").requires("questions")
+                        .help("Where corrections are kept\n(default: wminspect/corrections.jsonl in the user's data directory)"),
                     Arg::new("rejudge").long("rejudge").requires("rules")
                         .help("Compare with what the rules given with --rules would have done")
                         .action(clap::ArgAction::SetTrue),

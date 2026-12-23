@@ -585,6 +585,17 @@ A recording leaves out titles, project texts and paths unless `--record-keep tit
 
 `teach` saves what a window looked like together with the right result. Once several corrections have something in common, `--suggest` shows a condition with the number of windows it gets right and wrong in other sessions, `teach role=overlay --apply 1 --to my.rule` adds it to a sheet, and `teach --undo my.rule` takes it back.
 
+### Collecting Cases
+
+```bash
+wminspect -m --preset project-windows --project ~/src/tidepool --provider local \
+    --record session.jsonl --record-keep title,project,local
+wminspect teach 0x3400021 related=true --session session.jsonl
+wminspect replay session.jsonl --questions > cases.jsonl
+```
+
+`replay --questions` prints every question that got an answer as one JSON object: what the model was shown and asked, in the words of the wire, what it said and how sure it was, and what is right according to `teach`. With `teach`, `unknown` says that nobody could have known, and `distraction=0.8` corrects a score. This is material to measure a model with, or to train one on; it has the titles of your windows in it.
+
 ### Sheet Files
 
 `sheet --compile` and `sheet verify` work for both versions. JSON of version 2 has a `version` field, and binary files start with `WMI2`; files compiled from version 1 are unchanged.

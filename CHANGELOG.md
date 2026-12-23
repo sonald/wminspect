@@ -10,6 +10,7 @@
 *   `--provider` chooses who answers questions: a service on this machine, a hosted one, or a script. The default is nobody
 *   `--record` and `replay` keep a session and run it again, with its own rules or with others
 *   `teach` saves corrections and turns repeated ones into conditions
+*   `replay --questions` gives what a model was asked and said, for a dataset
 *   `wminspect apps` lists the desktop entries windows are matched against
 *   `--rules FILE` loads sheets of either version
 
@@ -24,8 +25,8 @@
 *   Quotes, comments, negative numbers and comparisons without a meaning in rules are handled or reported; some used to panic
 *   `[`, `{` and `\` in patterns stand for themselves, and `?` matches one character of any script
 *   A missing X server is an error message, not a panic
-*   `WM_CLASS` is read when a client leaves out the NUL at its end, as fcitx does
 *   Chrome windows are matched although it installs two desktop entries: one that menus do not show gives way
+*   `WM_CLASS` is read when a client leaves out the NUL at its end, as fcitx does
 
 #### Breaking Changes
 

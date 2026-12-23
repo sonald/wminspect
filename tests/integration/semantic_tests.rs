@@ -696,6 +696,80 @@ fn a_title_that_names_the_project_answers_the_question() {
     monitor.read_until("the alias", |line| line.contains("Save reef.rs?"));
 }
 
+#[cfg(feature = "models")]
+#[test]
+fn questions_of_a_recording_become_cases() {
+    let Some(display) = TestDisplay::start() else {
+        return;
+    };
+    let files = Files::new();
+    let window = display.client.open(&dialog("Quit?"));
+    display.client.open(&dialog("tide.rs"));
+    let rules = files.rules("role=application: highlight;");
+    let mock = files.mock(
+        r#"{"replies": [{"contains": "Quit?", "answer": "other", "confidence": 0.7},
+                        {"answer": "application"}]}"#,
+    );
+    let record = |name: &str, keep: &[&str]| {
+        let path = files.path(name).display().to_string();
+        let args = ["--rules", &rules, "--provider", &mock, "--record", &path];
+        run(&display, &files, &[&args[..], keep].concat());
+        path
+    };
+    let recording = record("kept.jsonl", &["--record-keep", "title"]);
+    let store = files.path("corrections.jsonl").display().to_string();
+    let id = format!("0x{window:x}");
+    let teach = |value| {
+        let args = ["teach", &id, value, "--session", &recording, "--yes"];
+        let (ok, _, errors) = offline(&files, &[&args[..], &["--store", &store]].concat());
+        assert!(ok, "{errors}");
+    };
+    let cases = |recording: &str| {
+        let args = ["replay", recording, "--questions", "--store", &store];
+        let (ok, text, errors) = offline(&files, &args);
+        assert!(ok, "{errors}");
+        let lines = text.lines().map(|line| serde_json::from_str(line).unwrap());
+        (lines.collect::<Vec<serde_json::Value>>(), errors)
+    };
+
+    teach("role=dialog");
+    let (found, errors) = cases(&recording);
+    assert!(errors.contains("2 questions with answers, 1 of them corrected"));
+    let case = found.iter().find(|case| case["windows"][0] == id.as_str());
+    let case = case.unwrap();
+    assert_eq!(case["decision"], "role");
+    // As it goes over the wire, with the way out that every question gets.
+    assert_eq!(case["state"]["window.title"], "Quit?");
+    assert_eq!(case["state"]["wm.class"]["unknown"], "not_set");
+    assert_eq!(case["question"]["instructions"], "which role");
+    let options = case["question"]["criteria"].as_object().unwrap();
+    assert!(options.contains_key("insufficient_evidence"));
+    assert_eq!(
+        (&case["said"], &case["confidence"]),
+        (&"other".into(), &0.7.into())
+    );
+    assert_eq!(case["expected"], "dialog");
+    assert!(found.iter().any(|case| case["expected"].is_null()));
+
+    // The last word counts, and it can be that nobody could know.
+    teach("role=unknown");
+    let (found, _) = cases(&recording);
+    let expected = found.iter().map(|case| &case["expected"]);
+    assert!(
+        expected
+            .into_iter()
+            .any(|right| right == "insufficient_evidence")
+    );
+    teach("role=sidebar");
+    let (_, errors) = cases(&recording);
+    assert!(errors.contains("role=sidebar is no answer to its question"));
+
+    // Without the titles nobody could tell what was asked.
+    let (found, errors) = cases(&record("tokens.jsonl", &[]));
+    assert_eq!(found.len(), 0);
+    assert!(errors.contains("2 left out"), "{errors}");
+}
+
 #[test]
 fn corrections_become_a_rule_the_user_can_take_back() {
     let Some(display) = TestDisplay::start() else {
