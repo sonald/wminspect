@@ -6,7 +6,7 @@ use std::fmt::{self, Display};
 use serde::Serialize;
 
 use super::engine::{Engine, Window, weigh};
-use super::ledger::Entry;
+use super::ledger::{Entry, Question};
 use super::logic::{Cause, Truth};
 use super::scene::{Reads, Scene, Standing};
 use super::*;
@@ -203,8 +203,16 @@ impl Engine {
             {
                 text += &format!(" (answered by {model})");
             }
-            if let Some(confidence) = settled.confidence {
+            let scored = |question: &Question| question.query.ask == Ask::Score;
+            if let Some((score, _)) = settled.meaning
+                && standing.question.as_ref().is_some_and(scored)
+            {
+                text += &format!(", score {score:.2}");
+            } else if let Some(confidence) = settled.confidence {
                 text += &format!(", confidence {confidence:.2}");
+            }
+            if let Some((_, meaning)) = settled.meaning {
+                text += &format!(" taken for {meaning:.2}");
             }
             if !settled.proven {
                 text += ", unproven";

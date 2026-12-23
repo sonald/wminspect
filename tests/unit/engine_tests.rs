@@ -208,6 +208,7 @@ fn measured(hides_from: Option<f64>) -> ModelPolicy {
         question: "what is it".into(),
         options: ["overlay", "work"].map(String::from).into(),
         inputs: ["window.title".to_string()].into(),
+        scale: Vec::new(),
         hides_from,
     };
     ModelPolicy {
@@ -267,6 +268,94 @@ fn an_answer_that_nothing_backs_hides_no_window() {
             .0
             .is_none()
     );
+}
+
+/// One rule, and models that mean different things by the same number.
+#[test]
+fn numbers_mean_what_the_record_of_a_model_says() {
+    use wminspect::dsl::v2::ast::Ask;
+    let record = |ask, scale: &[(f64, f64)]| profile::Record {
+        ask,
+        question: "how much".into(),
+        options: [].into(),
+        inputs: ["window.title".to_string()].into(),
+        scale: scale.to_vec(),
+        hides_from: None,
+    };
+    let of = |ask| Profile {
+        models: [
+            (
+                "low".to_string(),
+                vec![record(ask, &[(0.2, 0.0), (0.4, 1.0)])],
+            ),
+            (
+                "high".to_string(),
+                vec![record(ask, &[(0.6, 0.0), (0.8, 1.0)])],
+            ),
+        ]
+        .into(),
+    };
+    let marked = |rules: &str, verdict: Verdict, confidence, model: &str, profile| {
+        let config = Config {
+            model: Some(ModelPolicy {
+                profile,
+                min_confidence: 0.5,
+                ..everything()
+            }),
+            ..Default::default()
+        };
+        let mut sim = Sim::new(rules, config);
+        let key = window(1, 1);
+        sim.happens(0, EventKind::Create, key, &ordinary("Puddle Racer"));
+        let outcome = Outcome::Answer(Answer {
+            verdict,
+            confidence: Some(confidence),
+            model: Some(model.into()),
+        });
+        let request = sim.requests()[0].id;
+        sim.reply(SECOND, request, outcome);
+        let why = sim.engine.explain(key).unwrap().to_string();
+        (sim.row(key).unwrap().highlighted_by.is_some(), why)
+    };
+
+    let score = |number, model: &str, profile| {
+        let rules = "decision much: Score = score(\"how much\", inputs=[window.title]);
+            much>0.5: highlight;";
+        marked(rules, Verdict::Score(number), 0.1, model, profile)
+    };
+    let known = || Some(of(Ask::Score));
+    let (yes, why) = score(0.35, "low", known());
+    assert!(yes && why.contains("score 0.35 taken for 0.75"), "{why}");
+    assert!(!score(0.25, "low", known()).0);
+    assert!(score(0.75, "high", known()).0);
+    // More than half, but not for this one.
+    assert!(!score(0.65, "high", known()).0);
+    // Nobody knows what it means by that, so the rule does not hold, nor does its opposite.
+    let (yes, why) = score(0.9, "stranger", known());
+    assert!(!yes && why.contains("unproven(0.90)"), "{why}");
+    assert!(why.contains("highlight: undecided"), "{why}");
+    assert!(score(0.9, "stranger", None).0);
+
+    let sure = |confidence, model: &str| {
+        let rules = "decision much: Bool = decide(\"how much\", inputs=[window.title]);
+            much: highlight;";
+        marked(
+            rules,
+            Verdict::Bool(true),
+            confidence,
+            model,
+            Some(of(Ask::Decide)),
+        )
+    };
+    let (yes, why) = sure(0.35, "low");
+    assert!(
+        yes && why.contains("confidence 0.35 taken for 0.75"),
+        "{why}"
+    );
+    let (yes, why) = sure(0.65, "high");
+    assert!(!yes && why.contains("low_confidence(25%)"), "{why}");
+    // Without a record its own word has to do for a mark.
+    assert!(sure(0.65, "stranger").0 && !sure(0.35, "stranger").0);
 }
 
 /// Facts need no record, also in decisions that could have asked.

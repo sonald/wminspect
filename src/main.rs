@@ -239,7 +239,9 @@ fn profile(matches: &clap::ArgMatches) -> Result<Option<wminspect::runtime::Prof
         if given.is_some() {
             return Err(format!("{path}: no such file"));
         }
-        eprintln!("no record of how good models are in {path}: answers mark windows but hide none");
+        eprintln!(
+            "no record of how good models are in {path}: answers mark windows but hide none, and scores do not count"
+        );
     }
     Ok(Some(found.unwrap_or_default()))
 }
@@ -772,11 +774,11 @@ pub fn main() {
             Arg::new("model-budget").long("model-budget").value_name("N").default_value("200")
                 .help("Requests this session may make").value_parser(clap::value_parser!(u32)),
             Arg::new("min-confidence").long("min-confidence").value_name("P").default_value("0.5")
-                .help("Take choices below this confidence as no answer; scores are taken as they are").value_parser(parse_share),
+                .help("Take choices that are less likely right than this as no answer\n(by the model's record or, without one, by its own word)").value_parser(parse_share),
             Arg::new("model-profile").long("model-profile").value_name("FILE")
                 .help("How good models are at which questions, from evals/cases.py profile\n(default: wminspect/models.json in the user's data directory)"),
             Arg::new("trust-answers").long("trust-answers")
-                .help("Let answers hide windows even if nobody has measured the model")
+                .help("Take answers and scores as they are, even if nobody has measured the model")
                 .conflicts_with("model-profile").action(clap::ArgAction::SetTrue),
             Arg::new("deadline").long("deadline").value_name("TIME").default_value("10s")
                 .help("When a single query stops waiting for answers").value_parser(parse_time),

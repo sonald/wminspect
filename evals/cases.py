@@ -5,6 +5,7 @@
     cases.py label DATASET                say what is right, one question after the other
     cases.py ask DATASET --url URL --model NAME     put the questions to a service again
     cases.py report DATASET               how good the answers were
+    cases.py profile DATASET... --out FILE          what the numbers of each model mean
     cases.py train DATASET                requests with the right answers, for fine-tuning
 
 A dataset has one question per line, in the words of the wire, and every answer it ever got.
@@ -15,13 +16,21 @@ The same question from another session is the same case. Recordings need their t
 `add` finds the right answers in the corrections made with `wminspect teach --session` and,
 for made-up desktops, next to the recording. Cases of a real desktop hold window titles, so
 they belong into a file of their own outside the repository; `ask` only sends them to services
-on this machine."""
+on this machine.
+
+No model is the standard here. The numbers of two models do not mean the same, and those of one
+model change when it is trained again, so scores are judged by their order, and `profile` works
+out for each model what its numbers mean and how sure it has to be before it may hide a window.
+wminspect reads that from ~/.local/share/wminspect/models.json."""
 
 import argparse
 import collections
 import datetime
 import hashlib
+import itertools
 import json
+import math
+import operator
 import os
 import subprocess
 import sys
@@ -33,8 +42,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target')) / 'release'
 UNCLEAR = 'insufficient_evidence'
-# The end of the scale of a score and how far off an answer may be.
-HIGHEST, TOLERANCE = 4, 1
+# The end of the scale of a score.
+HIGHEST = 4
+# With fewer answers nothing is said about a model.
+ENOUGH = 10
 MADE_UP = 'made-up'
 
 
@@ -166,6 +177,10 @@ def ask(options):
              or all(answer['model'] != name for answer in case['answers'])]
     with ThreadPoolExecutor(options.workers) as pool:
         replies = list(pool.map(put, asked))
+    itself = {reply.get('model', name) for reply in replies if isinstance(reply, dict)}
+    if itself - {options.model}:
+        print(f'the service calls itself {", ".join(sorted(itself))}; wminspect looks for what is '
+              'known about a model under that name')
     for case, reply in zip(asked, replies):
         if isinstance(reply, OSError):
             print(f'{case["decision"]} {case["id"]}: no answer, {reply}')
@@ -184,10 +199,13 @@ def ask(options):
 OUTCOMES = ['right', 'unsure', 'declined', 'made up', 'wrong']
 
 
-def outcome(case, answer, confident):
+def outcome(case, answer, confident, others):
+    """`others`: right answers to the same question about other windows, and what was said."""
     right, said = case['expected'], answer['said']
     if case['question']['type'] == 'score':
-        return 'right' if abs(said - right) <= TOLERANCE else 'wrong'
+        # What a score is worth shows in its order, not in the number.
+        return 'right' if all((said < score) == (right < more) and said != score
+                              for more, score in others if more != right) else 'wrong'
     declined = said == UNCLEAR
     if right == UNCLEAR:
         return 'right' if declined or answer['confidence'] < confident else 'made up'
@@ -198,13 +216,30 @@ def outcome(case, answer, confident):
     return 'right' if said == right else 'wrong'
 
 
-def judged(cases, confident):
-    """The latest answer of every model to every question that has a right one."""
+def wording(case):
+    """The question itself, whatever window it is about: kind, text, options and inputs."""
+    question = case['question']
+    options = () if question['type'] == 'score' else \
+        tuple(sorted(set(question['criteria']) - {UNCLEAR}))
+    return question['type'], question['instructions'], options, tuple(sorted(case['state']))
+
+
+def latest(cases):
+    """The last answer of every model to every question that has a right one."""
     for case in cases.values():
-        latest = {answer['model']: answer for answer in case['answers']}
-        for model, answer in latest.items():
-            if case['expected'] is not None:
-                yield case, answer, outcome(case, answer, confident)
+        if case['expected'] is not None:
+            for answer in {answer['model']: answer for answer in case['answers']}.values():
+                yield case, answer
+
+
+def judged(cases, confident):
+    scores = collections.defaultdict(list)
+    for case, answer in latest(cases):
+        if case['question']['type'] == 'score':
+            scores[wording(case), answer['model']].append((case['expected'], answer['said']))
+    for case, answer in latest(cases):
+        others = scores[wording(case), answer['model']]
+        yield case, answer, outcome(case, answer, confident, others)
 
 
 def report(options):
@@ -217,18 +252,6 @@ def report(options):
     for (decision, model), counts in sorted(tables.items()):
         print(f'{decision:<12} {model:<30} {counts.total():>5}'
               + ''.join(f' {counts[name]:>9}' for name in OUTCOMES))
-    scores = collections.defaultdict(list)
-    for case, answer, _ in judged(cases, options.min_confidence):
-        if case['question']['type'] == 'score':
-            scores[case['decision'], answer['model']].append((case['expected'], answer['said']))
-    for (decision, model), pairs in sorted(scores.items()):
-        # A threshold can only work when what should score higher does.
-        ordered = [b > a for right, a in pairs for more, b in pairs if more > right]
-        if ordered:
-            low = max(said for right, said in pairs if right <= TOLERANCE)
-            high = min(said for right, said in pairs if right >= HIGHEST - TOLERANCE)
-            print(f'{decision} by {model}: {sum(ordered)} of {len(ordered)} pairs in the right '
-                  f'order; low ones up to {low / HIGHEST:.2f}, high ones from {high / HIGHEST:.2f}')
     unlabelled = sum(case['expected'] is None for case in cases.values())
     changed = sum(len({str(answer['said']) for answer in case['answers']
                        if answer['model'] == model}) > 1
@@ -244,6 +267,95 @@ def report(options):
                 print(f'{result}: {case["decision"]} {case["id"]} {answer["model"]} said '
                       f'{answer["said"]} ({answer["confidence"]}), not {case["expected"]}: '
                       f'{json.dumps(shown, ensure_ascii=False)[:options.width]}')
+
+
+# ---- what the numbers of a model mean
+
+def rising(points):
+    """The rising steps closest to the points: (from, to, height)."""
+    steps = []
+    for number, values in sorted(points.items()):
+        steps.append([number, number, sum(values), len(values)])
+        while len(steps) > 1 and steps[-2][2] * steps[-1][3] >= steps[-1][2] * steps[-2][3]:
+            _, end, total, count = steps.pop()
+            steps[-1][1:] = [end, steps[-1][2] + total, steps[-1][3] + count]
+    return [(start, end, total / count) for start, end, total, count in steps]
+
+
+def is_shown(right, wrong, options):
+    """Whether so many mistakes would be a rare piece of luck for a model that makes more than
+    it may."""
+    count = right + wrong
+    luck = sum(math.comb(count, k) * options.wrong ** k * (1 - options.wrong) ** (count - k)
+               for k in range(wrong + 1))
+    return luck <= 1 - options.certainty
+
+
+def profile(options):
+    cases = {}
+    for dataset in options.datasets:
+        for id, case in load(dataset).items():
+            known = cases.setdefault(id, case)
+            if known is not case:
+                known['answers'] = known['answers'] + case['answers']
+    answers = collections.defaultdict(list)
+    for case, answer in latest(cases):
+        answers[answer['model'], wording(case)].append((case['expected'], answer))
+    names = {wording(case): case['decision'] for case in cases.values()}
+    models = {}
+    for (model, words), given in sorted(answers.items()):
+        kind, text, choices, inputs = words
+        # Declining is always allowed and never counts.
+        given = [(right, answer['said'], answer['confidence']) for right, answer in given
+                 if answer['said'] != UNCLEAR]
+        points, record, note = collections.defaultdict(list), {}, ''
+        if kind == 'score':
+            pairs = [said < more for right, said, _ in given for higher, more, _ in given
+                     if right < higher]
+            low, high = (sum(side(right, HIGHEST / 2) for right, _, _ in given)
+                         for side in (operator.lt, operator.gt))
+            for right, said, _ in given:
+                points[round(said / HIGHEST, 4)].append(right / HIGHEST)
+            usable = min(low, high) >= 3 and sum(pairs) >= 0.9 * len(pairs)
+            note = f'{sum(pairs)} of {len(pairs)} pairs in the right order'
+        else:
+            usable = True
+            for right, said, sure in given:
+                points[sure].append(said == right)
+            # From the surest answer down. Mistakes far below do not speak against the top.
+            hides, missing = None, []
+            for level in sorted(points, reverse=True):
+                results = [ok for sure, oks in points.items() if sure >= level for ok in oks]
+                right, wrong = sum(results), len(results) - sum(results)
+                if is_shown(right, wrong, options):
+                    hides = level
+                missing.append(next(more for more in itertools.count()
+                                    if is_shown(right + more, wrong, options)))
+            if hides is not None:
+                record['hides_from'] = hides
+                note = f'may hide windows from {hides:.2f} on'
+            else:
+                note = f'may not hide windows; {min(missing, default="?")} more right answers needed'
+        if len(given) < ENOUGH:
+            usable, note = False, f'fewer than {ENOUGH} answers, nothing said'
+            record = {}
+        if usable:
+            scale = []
+            for start, end, height in rising(points):
+                scale += [[start, round(height, 3)]] + [[end, round(height, 3)]] * (end > start)
+            record['scale'] = scale
+        print(f'{names[words]:<12} {model:<30} {len(given):>4} answers: {note}')
+        if record:
+            ask = 'score' if kind == 'score' else 'decide' if choices == ('no', 'yes') else 'choose'
+            options_given = {'options': choices} if ask == 'choose' else {}
+            models.setdefault(model, []).append({
+                'ask': ask, 'question': text, **options_given, 'inputs': inputs,
+                'cases': len(given), **record})
+    if options.out:
+        text = json.dumps({'models': models}, ensure_ascii=False, indent=1)
+        options.out.parent.mkdir(parents=True, exist_ok=True)
+        options.out.write_text(text + '\n')
+        print(f'written to {options.out}')
 
 
 def train(options):
@@ -293,12 +405,20 @@ def main():
     reporting = command(report, 'how good the answers were')
     reporting.add_argument('--failures', action='store_true', help='list them')
     reporting.add_argument('--width', type=int, default=160)
+    profiling = commands.add_parser('profile', help='what the numbers of each model mean')
+    profiling.set_defaults(run=profile)
+    profiling.add_argument('datasets', type=Path, nargs='+')
+    profiling.add_argument('--out', type=Path, help='for wminspect; an old one is replaced')
+    profiling.add_argument('--wrong', type=float, default=0.1,
+                           help='the share of wrong answers a model may give and still hide')
+    profiling.add_argument('--certainty', type=float, default=0.9,
+                           help='how sure the cases have to make us of that')
     training = command(train, 'write requests with the right answers')
     training.add_argument('--failures', action='store_true', help='only what went wrong')
     training.add_argument('--model', help='only what this model got wrong')
     for judging in (asking, reporting, training):
         judging.add_argument('--min-confidence', type=float, default=0.5,
-                             help='as given to wminspect')
+                             help='below it an answer is unsure, by the own word of the model')
     options = parser.parse_args()
     options.run(options)
 

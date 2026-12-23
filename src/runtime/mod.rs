@@ -394,10 +394,11 @@ pub struct ModelPolicy {
     pub model: String,
     /// Groups of fields the provider may see.
     pub allowed: BTreeSet<Sensitivity>,
-    /// Answers below this confidence count as no answer.
+    /// Choices that are right with less than this probability count as no answer. How probable
+    /// that is says the record of the model or, without one, the model itself.
     pub min_confidence: f64,
     /// What is known about the models that may answer. Without a record an answer can mark
-    /// a window but not hide it. `None` takes answers as they are.
+    /// a window but not hide it, and a score says nothing. `None` takes answers as they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
 }

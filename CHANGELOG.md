@@ -8,7 +8,7 @@
 *   New presets: `semantic-clean`, `project-windows`, `focus-changes`, `brief-windows` and `resize-loops`
 *   `--project`, `--goal`, `--context` and `--bind` describe the task
 *   `--provider` chooses who answers questions: a service on this machine, a hosted one, or a script. The default is nobody
-*   Answers of a model hide windows only if a record in `--model-profile` backs them, or with `--trust-answers`; otherwise the window stays, marked as undecided
+*   Answers of a model hide windows only if a record in `--model-profile` backs them, or with `--trust-answers`; otherwise the window stays, marked as undecided. The record also says what the numbers of a model mean, so that limits in rules do not depend on who answers
 *   `--record` and `replay` keep a session and run it again, with its own rules or with others
 *   `teach` saves corrections and turns repeated ones into conditions
 *   `replay --questions` gives what a model was asked and said, for a dataset; `evals/` has the first ones with the tools for them

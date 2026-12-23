@@ -99,7 +99,7 @@ src/
 │   └── collector.rs # Version 2: notifications to events with facts
 ├── desktop/        # Desktop entry index, and which entry a window belongs to
 ├── runtime/        # Version 2: engine (no threads, clock or network), requests,
-│                   # history, explanations, recording and replay
+│                   # history, explanations, recording and replay, records of models
 ├── providers/      # Who answers questions: scripted replies, System One services
 ├── driver.rs       # Threads of a version 2 run
 ├── terminal.rs     # Output of version 2 runs
@@ -191,6 +191,7 @@ The project uses a layered error handling approach:
 - DSL modifications require updating both parser (`filter.rs`) and grammar documentation
 - Version 2 syntax changes also go into `dsl/v2/grammar.ebnf` and docs/dsl.md, which tests compare; a new field is a line in the table of `core/facts.rs`, whatever fills it, and a row in docs/dsl.md
 - New built-in sheets need a file in `sheets/` and an entry in `dsl/presets.rs`
+- No model is the standard: numbers of a model (scores, confidence) mean something only through its record (`runtime/profile.rs`, written by `evals/cases.py profile`). Built-in sheets name kinds instead of comparing scores, and nothing is tuned to the model at hand
 - Answers of a model that turn out wrong go into a dataset: `evals/cases.py add`, for the made-up desktop of `evals/desk.py` into `evals/made-up.jsonl`, for real applications (`evals/apps.py`) into `evals/apps.jsonl`. Cases of a real desktop hold window titles and never go into the repository or to a hosted service
 - New predicates need enum updates and parsing logic in `parse_cond()`
 - Pattern matching changes should update cached glob handling

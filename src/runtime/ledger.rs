@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
+use super::profile::Record;
 use super::*;
 use crate::core::facts::SECOND;
 use crate::dsl::v2::check::CompiledQuery;
@@ -72,10 +73,15 @@ pub struct Settled {
     pub state: State,
     pub confidence: Option<f64>,
     pub model: Option<String>,
+    /// The number that decided about it, on the scale of the model, and what it means.
+    pub meaning: Option<(f64, f64)>,
     /// Whether the record of the model lets this answer hide windows.
     pub proven: bool,
     pub took: Micros,
 }
+
+/// What an answer comes to, the answer, and what the number that decided about it means.
+type Judged = (State, Answer, Option<(f64, f64)>);
 
 pub struct Ledger {
     model: Option<ModelPolicy>,
@@ -268,11 +274,11 @@ impl Ledger {
                     confidence: None,
                     model: None,
                 };
-                Ok((State::Unknown(Reason::NotRecorded), answer))
+                Ok((State::Unknown(Reason::NotRecorded), answer, None))
             }
         };
         match outcome {
-            Ok((state, answer)) => {
+            Ok((state, answer, meaning)) => {
                 let took = now.saturating_sub(asked.submitted);
                 self.waits.push(took);
                 let proven = self.is_backed(&asked.query, &answer);
@@ -281,6 +287,7 @@ impl Ledger {
                     state,
                     confidence: answer.confidence,
                     model: answer.model,
+                    meaning,
                     proven,
                     took,
                 });
@@ -330,21 +337,25 @@ impl Ledger {
         );
     }
 
+    /// The profile, if answers are not taken as they are, and in it the record of whoever
+    /// gave this one.
+    fn known(&self, query: &CompiledQuery, answer: &Answer) -> Option<Option<&Record>> {
+        let policy = self.model.as_ref()?;
+        let model = answer.model.as_ref().unwrap_or(&policy.model);
+        Some(policy.profile.as_ref()?.of(model, query))
+    }
+
     /// Whether what is known about the model backs an answer of this confidence.
     fn is_backed(&self, query: &CompiledQuery, answer: &Answer) -> bool {
-        let Some(policy) = &self.model else {
+        let Some(record) = self.known(query, answer) else {
             return true;
         };
-        let Some(profile) = &policy.profile else {
-            return true;
-        };
-        let model = answer.model.as_ref().unwrap_or(&policy.model);
-        let limit = profile.of(model, query).and_then(|it| it.hides_from);
+        let limit = record.and_then(|record| record.hides_from);
         matches!((answer.confidence, limit), (Some(sure), Some(limit)) if sure >= limit)
     }
 
     /// Only an answer to the question that was asked counts.
-    fn judge(&self, asked: &Asked, answer: Answer) -> Result<(State, Answer), ProviderError> {
+    fn judge(&self, asked: &Asked, answer: Answer) -> Result<Judged, ProviderError> {
         let protocol = |message: String| Err(ProviderError::Protocol(message));
         let in_range = |value: f64| (0.0..=1.0).contains(&value);
         if let Some(confidence) = answer.confidence.filter(|value| !in_range(*value)) {
@@ -352,7 +363,7 @@ impl Ledger {
         }
         let value = match (&answer.verdict, asked.query.ask) {
             (Verdict::Abstain, _) => {
-                return Ok((State::Unknown(Reason::Abstained), answer));
+                return Ok((State::Unknown(Reason::Abstained), answer, None));
             }
             (Verdict::Choice(name), Ask::Choose) => {
                 if !asked.query.options.contains(name) {
@@ -369,19 +380,35 @@ impl Ledger {
             }
             (_, ask) => return protocol(format!("not an answer to {}()", ask.name())),
         };
-        // The confidence of a score tells how narrow it is, which is another scale than how
-        // sure a choice is. A vague score needs no limit: it lies near the middle by itself.
-        let required = match (&self.model, asked.query.ask) {
-            (Some(model), Ask::Choose | Ask::Decide) => model.min_confidence,
-            _ => 0.0,
+        // Rules compare with numbers that have to mean the same whoever answers.
+        let known = self.known(&asked.query, &answer);
+        let meaning = |number: f64| {
+            let record = known.flatten()?;
+            Some((number, record.meaning(number)?))
         };
-        let state = match answer.confidence {
+        if let Value::Num(score) = value {
+            // The confidence of a score tells how narrow it is, which is another scale than
+            // how sure a choice is. A vague score lies near the middle by itself.
+            let meaning = meaning(score);
+            let state = match (meaning, known) {
+                (Some((_, score)), _) => State::Ready(Value::Num(score)),
+                (None, Some(_)) => State::Unknown(Reason::Unproven(format!("{score:.2}"))),
+                (None, None) => State::Ready(value),
+            };
+            return Ok((state, answer, meaning));
+        }
+        let required = self
+            .model
+            .as_ref()
+            .map_or(0.0, |model| model.min_confidence);
+        let meaning = answer.confidence.and_then(meaning);
+        let state = match meaning.map(|(_, share)| share).or(answer.confidence) {
             Some(confidence) if confidence < required => {
                 State::Unknown(Reason::LowConfidence((confidence * 100.0) as u8))
             }
             _ => State::Ready(value),
         };
-        Ok((state, answer))
+        Ok((state, answer, meaning))
     }
 
     /// Give up on requests that took too long. Returns their questions.

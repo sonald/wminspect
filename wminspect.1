@@ -115,13 +115,13 @@ What a service on another machine may see: \fBbasic\fR, \fBtitle\fR, \fBproject\
 Read TYPESAFE_API_KEY from this file instead of the environment.
 .TP
 \fB\-\-model\-budget\fR \fIN\fR, \fB\-\-min\-confidence\fR \fIP\fR, \fB\-\-deadline\fR \fITIME\fR
-How many questions a session may put, below which confidence a choice counts as no answer, and how long a single query waits.
+How many questions a session may put, how likely right a choice has to be to count, and how long a single query waits.
 .TP
 \fB\-\-model\-profile\fR \fIFILE\fR
-How good models are at which questions (default: \fIwminspect/models.json\fR in the user's data directory). Answers of a model without a record mark windows but hide none.
+How good models are at which questions, and what their numbers mean (default: \fIwminspect/models.json\fR in the user's data directory). Answers of a model without a record mark windows but hide none, and its scores do not count.
 .TP
 \fB\-\-trust\-answers\fR
-Let answers hide windows whatever is known about the model.
+Take answers and scores as they are, whatever is known about the model.
 .SS Files
 Nothing is written unless asked for here.
 .TP

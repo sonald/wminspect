@@ -282,6 +282,89 @@ fn nothing_leaves_the_machine_without_permission() {
     assert!(!ok && errors.contains("needs --provider"), "{errors}");
 }
 
+/// A decision service that is very sure that everything is an overlay. Returns its address.
+#[cfg(feature = "models")]
+fn sure_of_overlays() -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let (mut line, mut length) = (String::new(), 0);
+            while stream.read_line(&mut line).unwrap_or(0) > 2 {
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            let asked: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let answers = asked["questions"].as_object().unwrap().keys().map(|id| {
+                let answer =
+                    serde_json::json!({"type": "choice", "choice": "overlay", "confidence": 0.95});
+                (id.clone(), answer)
+            });
+            let answers: serde_json::Map<_, _> = answers.collect();
+            let reply = serde_json::json!({"model": "m", "answers": answers}).to_string();
+            let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length:";
+            let _ = write!(stream.get_mut(), "{head} {}\r\n\r\n{reply}", reply.len());
+        }
+    });
+    url
+}
+
+#[cfg(feature = "models")]
+#[test]
+fn a_service_nobody_has_measured_hides_no_window() {
+    let files = Files::new();
+    let rules = files.write(
+        "kinds.rule",
+        "version 2; enum Kind { work, overlay }
+         decision kind: Kind = choose(\"what is it\", inputs=[window.title], options=Kind);
+         all(attrs.map_state=Viewable, kind=work): filter;",
+    );
+    let bad = files.write("bad.json", r#"{"models": {"m": [{"ask": "choose"}]}}"#);
+    for (file, message) in [("/nonexistent.json", "no such file"), (&bad, "bad.json")] {
+        let args = ["-r", &rules, "--provider", "local", "--model-profile", file];
+        let (ok, _, errors) = offline(&files, &args);
+        assert!(!ok && errors.contains(message), "{errors}");
+    }
+
+    let Some(display) = TestDisplay::start() else {
+        return;
+    };
+    display.client.open(&dialog("tide.rs"));
+    let url = sure_of_overlays();
+    let service = ["-r", &rules, "--provider", "local", "--provider-url", &url];
+    let ran = run(&display, &files, &service);
+    assert!(ran.errors.contains("no record of how good models are"));
+    assert_eq!(ran.lines.len(), 1, "{:?}", ran.lines);
+    assert!(
+        ran.lines[0].contains("kind unproven(overlay)"),
+        "{:?}",
+        ran.lines
+    );
+    let ran = run(
+        &display,
+        &files,
+        &[&service[..], &["--trust-answers"]].concat(),
+    );
+    assert_eq!(ran.lines, [""; 0]);
+
+    // Now somebody has, and left the record where it is looked for.
+    fs::create_dir(files.path("wminspect")).unwrap();
+    files.write(
+        "wminspect/models.json",
+        r#"{"models": {"m": [{"ask": "choose", "question": "what is it", "cases": 40,
+            "options": ["overlay", "work"], "inputs": ["window.title"], "hides_from": 0.9}]}}"#,
+    );
+    let ran = run(&display, &files, &service);
+    assert!(!ran.errors.contains("no record"), "{}", ran.errors);
+    assert_eq!(ran.lines, [""; 0]);
+}
+
 #[test]
 fn a_monitor_shows_facts_first_and_answers_when_they_come() {
     let Some(display) = TestDisplay::start() else {

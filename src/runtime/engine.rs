@@ -1305,6 +1305,7 @@ mod tests {
             question: question.into(),
             options: options.iter().map(|name| name.to_string()).collect(),
             inputs: inputs.iter().map(|name| name.to_string()).collect(),
+            scale: vec![(0.3, 0.1), (0.5, 0.6), (0.9, 0.8)],
             hides_from: Some(0.7),
         };
         let records = vec![
@@ -1319,6 +1320,12 @@ mod tests {
                 "purpose",
                 &["work", "play"],
                 &["role", "window.title"],
+            ),
+            record(
+                Ask::Score,
+                "distraction",
+                &[],
+                &["purpose", "session.previous_active.title"],
             ),
         ];
         let profile = Profile {
