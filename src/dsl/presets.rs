@@ -40,7 +40,7 @@ const BUILTIN_PRESETS: [BuiltinSheetPreset; 10] = [
     },
     BuiltinSheetPreset {
         name: "project-windows",
-        summary: "Mark windows that belong to, or distract from, the current task (version 2)",
+        summary: "Mark windows that belong to the current task, and entertainment (version 2)",
         rule_text: include_str!("../../sheets/project-windows.rule"),
     },
     BuiltinSheetPreset {

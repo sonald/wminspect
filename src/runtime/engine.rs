@@ -1306,6 +1306,14 @@ mod tests {
             options: options.iter().map(|name| name.to_string()).collect(),
             inputs: inputs.iter().map(|name| name.to_string()).collect(),
             scale: vec![(0.3, 0.1), (0.5, 0.6), (0.9, 0.8)],
+            shares: [(0.2, 0.4, 0.5, 0.9), (0.6, 0.8, 0.5, 1.0)]
+                .map(|(from, to, least, most)| profile::Share {
+                    from,
+                    to,
+                    least,
+                    most,
+                })
+                .into(),
             hides_from: Some(0.7),
         };
         let records = vec![

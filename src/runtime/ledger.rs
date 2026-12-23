@@ -73,7 +73,8 @@ pub struct Settled {
     pub state: State,
     pub confidence: Option<f64>,
     pub model: Option<String>,
-    /// The number that decided about it, on the scale of the model, and what it means.
+    /// The number of the model that decided about it and what its record makes of that, if
+    /// it is something else.
     pub meaning: Option<(f64, f64)>,
     /// Whether the record of the model lets this answer hide windows.
     pub proven: bool,
@@ -382,14 +383,11 @@ impl Ledger {
         };
         // Rules compare with numbers that have to mean the same whoever answers.
         let known = self.known(&asked.query, &answer);
-        let meaning = |number: f64| {
-            let record = known.flatten()?;
-            Some((number, record.meaning(number)?))
-        };
+        let record = known.flatten();
         if let Value::Num(score) = value {
             // The confidence of a score tells how narrow it is, which is another scale than
             // how sure a choice is. A vague score lies near the middle by itself.
-            let meaning = meaning(score);
+            let meaning = record.and_then(|record| Some((score, record.meaning(score)?)));
             let state = match (meaning, known) {
                 (Some((_, score)), _) => State::Ready(Value::Num(score)),
                 (None, Some(_)) => State::Unknown(Reason::Unproven(format!("{score:.2}"))),
@@ -401,8 +399,11 @@ impl Ledger {
             .model
             .as_ref()
             .map_or(0.0, |model| model.min_confidence);
-        let meaning = answer.confidence.and_then(meaning);
-        let state = match meaning.map(|(_, share)| share).or(answer.confidence) {
+        let share = answer
+            .confidence
+            .map(|sure| record.map_or(sure, |record| record.share(sure)));
+        let meaning = answer.confidence.zip(share).filter(|(sure, it)| sure != it);
+        let state = match share {
             Some(confidence) if confidence < required => {
                 State::Unknown(Reason::LowConfidence((confidence * 100.0) as u8))
             }

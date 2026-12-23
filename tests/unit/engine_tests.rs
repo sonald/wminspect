@@ -209,6 +209,7 @@ fn measured(hides_from: Option<f64>) -> ModelPolicy {
         options: ["overlay", "work"].map(String::from).into(),
         inputs: ["window.title".to_string()].into(),
         scale: Vec::new(),
+        shares: Vec::new(),
         hides_from,
     };
     ModelPolicy {
@@ -274,24 +275,26 @@ fn an_answer_that_nothing_backs_hides_no_window() {
 #[test]
 fn numbers_mean_what_the_record_of_a_model_says() {
     use wminspect::dsl::v2::ast::Ask;
-    let record = |ask, scale: &[(f64, f64)]| profile::Record {
+    // Scores from 0 to 1 within a small range. Answers are right as often as these limits say.
+    let record = |ask, from: f64, least, most| profile::Record {
         ask,
         question: "how much".into(),
         options: [].into(),
         inputs: ["window.title".to_string()].into(),
-        scale: scale.to_vec(),
+        scale: vec![(from, 0.0), (from + 0.2, 1.0)],
+        shares: vec![profile::Share {
+            from,
+            to: from + 0.2,
+            least,
+            most,
+        }],
         hides_from: None,
     };
     let of = |ask| Profile {
         models: [
-            (
-                "low".to_string(),
-                vec![record(ask, &[(0.2, 0.0), (0.4, 1.0)])],
-            ),
-            (
-                "high".to_string(),
-                vec![record(ask, &[(0.6, 0.0), (0.8, 1.0)])],
-            ),
+            ("low".to_string(), vec![record(ask, 0.2, 0.75, 1.0)]),
+            ("high".to_string(), vec![record(ask, 0.6, 0.0, 0.25)]),
+            ("thin".to_string(), vec![record(ask, 0.4, 0.1, 0.9)]),
         ]
         .into(),
     };
@@ -354,6 +357,11 @@ fn numbers_mean_what_the_record_of_a_model_says() {
     );
     let (yes, why) = sure(0.65, "high");
     assert!(!yes && why.contains("low_confidence(25%)"), "{why}");
+    // A few answers say too little to correct it, one way or the other.
+    let (yes, why) = sure(0.45, "thin");
+    assert!(!yes && why.contains("low_confidence(45%)"), "{why}");
+    let (yes, why) = sure(0.55, "thin");
+    assert!(yes && !why.contains("taken for"), "{why}");
     // Without a record its own word has to do for a mark.
     assert!(sure(0.65, "stranger").0 && !sure(0.35, "stranger").0);
 }

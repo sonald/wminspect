@@ -211,8 +211,11 @@ impl Engine {
             } else if let Some(confidence) = settled.confidence {
                 text += &format!(", confidence {confidence:.2}");
             }
-            if let Some((_, meaning)) = settled.meaning {
-                text += &format!(" taken for {meaning:.2}");
+            if let Some((number, meaning)) = settled.meaning {
+                let [number, meaning] = [number, meaning].map(|it| format!("{it:.2}"));
+                if number != meaning {
+                    text += &format!(" taken for {meaning}");
+                }
             }
             if !settled.proven {
                 text += ", unproven";

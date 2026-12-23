@@ -291,6 +291,35 @@ def is_shown(right, wrong, options):
     return luck <= 1 - options.certainty
 
 
+def least(right, count, certainty):
+    """The smallest share of right answers that would not make so many of them a rare piece of
+    luck."""
+    low, high = 0.0, 1.0
+    for _ in range(30):
+        share = (low + high) / 2
+        luck = sum(math.comb(count, k) * share ** k * (1 - share) ** (count - k)
+                   for k in range(right, count + 1))
+        low, high = (share, high) if luck <= 1 - certainty else (low, share)
+    return low
+
+
+def shares(points, certainty):
+    """Between which limits the share of right answers lies, by confidence. wminspect corrects
+    the word of a model only where it is outside, so a few answers do not change it."""
+    found = []
+    for start, end, height in rising(points):
+        count = sum(len(values) for sure, values in points.items() if start <= sure <= end)
+        right = round(height * count)
+        found.append({'from': start, 'to': end, 'least': least(right, count, certainty),
+                      'most': 1 - least(count - right, count, certainty)})
+    # What holds for an answer holds for a surer one, and the other way round.
+    for before, step in zip(found, found[1:]):
+        step['least'] = max(step['least'], before['least'])
+    for step, after in reversed(list(zip(found, found[1:]))):
+        step['most'] = min(step['most'], after['most'])
+    return [{name: round(value, 3) for name, value in step.items()} for step in found]
+
+
 def profile(options):
     cases = {}
     for dataset in options.datasets:
@@ -339,7 +368,9 @@ def profile(options):
         if len(given) < ENOUGH:
             usable, note = False, f'fewer than {ENOUGH} answers, nothing said'
             record = {}
-        if usable:
+        if usable and kind != 'score':
+            record['shares'] = shares(points, options.certainty)
+        elif usable:
             scale = []
             for start, end, height in rising(points):
                 scale += [[start, round(height, 3)]] + [[end, round(height, 3)]] * (end > start)
@@ -412,7 +443,7 @@ def main():
     profiling.add_argument('--wrong', type=float, default=0.1,
                            help='the share of wrong answers a model may give and still hide')
     profiling.add_argument('--certainty', type=float, default=0.9,
-                           help='how sure the cases have to make us of that')
+                           help='how sure the cases have to make us of what they show')
     training = command(train, 'write requests with the right answers')
     training.add_argument('--failures', action='store_true', help='only what went wrong')
     training.add_argument('--model', help='only what this model got wrong')

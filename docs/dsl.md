@@ -571,7 +571,7 @@ Definitions that several sheets share word for word count once, so presets can b
 
 Any model can be wrong and sure of it. A wrong mark does little harm, but nobody misses a window that is not there. So an answer can always pin and highlight, but a filter only drops a window because of facts, or because of a model with a record of enough right answers to this very question. Without one the window stays and is marked, for example `[undecided ordinary: role unproven(overlay)]`; a rule with `on_unknown hide` drops it. The answers of a script count as your own.
 
-The numbers of two models do not mean the same, and those of one model change when it is trained again. A record therefore says what they turned out to mean: a confidence stands for the share of answers that were right, a score for the score people gave. Rules and `--min-confidence` compare with that, so `distraction>0.5` is the same rule whoever answers. `--explain` shows both, as in `score 0.51 taken for 0.67`. Without a record a model's own word has to do for the confidence, and a score stays unknown. Scores never hide a window. Where a question can be put in words, as in `purpose=entertainment`, prefer that to a score.
+The numbers of two models do not mean the same, and those of one model change when it is trained again. A record therefore says what they turned out to mean. A score stands for the score people gave, so `distraction>0.5` is the same rule whoever answers; without a record it stays unknown. A confidence is the model's own word for how likely it is right, and `--min-confidence` corrects it only as far as the cases contradict it: a few answers change nothing, many can show that a model is right more or less often than it says. `--explain` shows both numbers, as in `score 0.51 taken for 0.67`. Scores never hide a window. Where a question can be put in words, as in `purpose=entertainment`, prefer that to a score.
 
 Every listed window can raise several questions. Adding `--preset semantic-clean` keeps their number small.
 
@@ -612,7 +612,7 @@ python3 evals/cases.py profile evals/made-up.jsonl ~/.local/share/wminspect/case
     --out ~/.local/share/wminspect/models.json
 ```
 
-A record belongs to one question in its exact words, with its options and inputs. It needs ten answers. To hide windows, a model needs so many right ones that more than one mistake in ten is unlikely, which takes 22 without a mistake or 38 with one.
+A record belongs to one question in its exact words, with its options and inputs. It needs ten answers. To hide windows, a model needs so many right ones that more than one mistake in ten is unlikely, which takes 22 without a mistake or 38 with one; `--wrong` and `--certainty` change that. Cases of your own desktop count for more than made-up ones: a model can be good at the windows of `evals/` and bad at yours.
 
 ### Sheet Files
 
