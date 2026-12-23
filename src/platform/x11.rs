@@ -171,7 +171,8 @@ impl XServer {
     }
 
     /// The instance and class of a `WM_CLASS` property: exactly two strings, each ended by
-    /// a NUL. The error says what was there instead.
+    /// a NUL, which some clients leave out after the second. The error says what was there
+    /// instead.
     pub fn decode_class(&self, reply: &GetPropertyReply) -> Result<(String, String), String> {
         if reply.format != 8 {
             return Err("not a text property".to_string());
@@ -182,7 +183,9 @@ impl XServer {
             Err(_) => bytes.iter().map(|&byte| byte as char).collect(),
         };
         match parts.as_slice() {
-            [instance, class, b""] => Ok((decode(instance), decode(class))),
+            [instance, class, b""] | [instance, class @ [_, ..]] => {
+                Ok((decode(instance), decode(class)))
+            }
             _ => Err(format!("{:?}", String::from_utf8_lossy(&reply.value))),
         }
     }

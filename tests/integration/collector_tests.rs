@@ -179,16 +179,14 @@ fn properties_that_are_missing_or_broken_say_so() {
     let client = &display.client;
     let plain = client.open(&WindowSpec::default());
     let broken = client.open(&WindowSpec::default());
-    client
-        .conn
-        .change_property8(
-            PropMode::REPLACE,
-            broken,
-            AtomEnum::WM_CLASS,
-            AtomEnum::STRING,
-            b"only one",
-        )
-        .unwrap();
+    let unended = client.open(&WindowSpec::default());
+    for (window, class) in [(broken, &b"only one"[..]), (unended, b"fcitx\0Fcitx")] {
+        let (name, string) = (AtomEnum::WM_CLASS, AtomEnum::STRING);
+        client
+            .conn
+            .change_property8(PropMode::REPLACE, window, name, string, class)
+            .unwrap();
+    }
     client.set_text(broken, "_NET_WM_WINDOW_TYPE", "TEXT");
     let transient = client.open(&WindowSpec {
         transient_for: Some(plain),
@@ -221,6 +219,9 @@ fn properties_that_are_missing_or_broken_say_so() {
     let seen = Session::start(&display).seen;
     let class = seen.value(broken, FieldId::WmClass);
     assert!(class.starts_with("?unreadable(") && class.contains("only one"));
+    // fcitx leaves the last NUL out.
+    assert_eq!(seen.value(unended, FieldId::WmInstance), "\"fcitx\"");
+    assert_eq!(seen.value(unended, FieldId::WmClass), "\"Fcitx\"");
     assert_eq!(seen.value(plain, FieldId::WmClass), "?not_set");
     assert_eq!(seen.value(plain, FieldId::WindowTitle), "?not_set");
     let declared = |id| {

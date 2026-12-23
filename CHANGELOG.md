@@ -24,6 +24,7 @@
 *   Quotes, comments, negative numbers and comparisons without a meaning in rules are handled or reported; some used to panic
 *   `[`, `{` and `\` in patterns stand for themselves, and `?` matches one character of any script
 *   A missing X server is an error message, not a panic
+*   `WM_CLASS` is read when a client leaves out the NUL at its end, as fcitx does
 
 #### Breaking Changes
 
