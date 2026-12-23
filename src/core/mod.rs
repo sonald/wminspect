@@ -1,5 +1,6 @@
 pub mod colorized_output;
 pub mod error;
+pub mod facts;
 pub mod macros;
 pub mod output;
 pub mod stack_diff;

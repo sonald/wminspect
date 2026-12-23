@@ -380,3 +380,42 @@ mod cli_integration_tests {
         .success();
     }
 }
+
+#[test]
+fn apps_lists_the_index_and_reports_unusable_files() {
+    let home = tempfile::tempdir().unwrap();
+    let applications = home.path().join("applications");
+    fs::create_dir(&applications).unwrap();
+    let entry = |body: &str| format!("[Desktop Entry]\n{body}\n");
+    fs::write(
+        applications.join("org.example.Editor.desktop"),
+        entry("Type=Application\nName=Editor\nName[de]=Bearbeiter\nStartupWMClass=editor\nCategories=Utility;TextEditor;"),
+    )
+    .unwrap();
+    fs::write(applications.join("broken.desktop"), entry("Name=No type")).unwrap();
+
+    let apps = |args: &[&str]| {
+        Command::cargo_bin("wminspect")
+            .unwrap()
+            .env("XDG_DATA_HOME", home.path())
+            .env("XDG_DATA_DIRS", "/nonexistent")
+            .env("LC_ALL", "de_DE.UTF-8")
+            .env_remove("LANGUAGE")
+            .arg("apps")
+            .args(args)
+            .assert()
+            .success()
+    };
+    apps(&[])
+        .stdout(predicate::str::contains(
+            "org.example.Editor.desktop\teditor\tUtility;TextEditor\n",
+        ))
+        .stdout(predicate::str::contains(
+            "1 applications, 1 with StartupWMClass, 1 with categories",
+        ))
+        .stderr(predicate::str::contains("broken.desktop: no Type key"));
+    let output = apps(&["--json"]).get_output().stdout.clone();
+    let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["entries"][0]["name"], "Bearbeiter");
+    assert_eq!(report["problems"].as_array().unwrap().len(), 1);
+}

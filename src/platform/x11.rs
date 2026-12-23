@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use x11rb::connection::Connection as _;
+use x11rb::cookie::Cookie;
+use x11rb::errors::ConnectionError;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     self, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, GetGeometryReply,
@@ -44,6 +46,8 @@ x11rb::atom_manager! {
         _KDE_NET_WM_DESKTOP_FILE,
     }
 }
+
+type PropertyCookie<'a> = Cookie<'a, RustConnection, GetPropertyReply>;
 
 /// How deep below a root child a client may sit. Reparenting window managers
 /// use one or two levels (KWin: frame, wrapper, client).
@@ -119,16 +123,24 @@ impl XServer {
         Some(reply.children)
     }
 
+    /// Ask for a property without waiting for the answer.
+    pub fn request_property(
+        &self,
+        window: u32,
+        property: u32,
+    ) -> Result<PropertyCookie<'_>, ConnectionError> {
+        self.conn.get_property(
+            false,
+            window,
+            property,
+            xproto::AtomEnum::ANY,
+            0,
+            MAX_PROPERTY_LEN,
+        )
+    }
+
     pub fn property(&self, window: u32, property: u32) -> Option<GetPropertyReply> {
-        self.conn
-            .get_property(
-                false,
-                window,
-                property,
-                xproto::AtomEnum::ANY,
-                0,
-                MAX_PROPERTY_LEN,
-            )
+        self.request_property(window, property)
             .ok()?
             .reply()
             .ok()
@@ -153,6 +165,38 @@ impl XServer {
             });
         }
         Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    /// The instance and class of a `WM_CLASS` property: exactly two strings, each ended by
+    /// a NUL. The error says what was there instead.
+    pub fn decode_class(&self, reply: &GetPropertyReply) -> Result<(String, String), String> {
+        if reply.format != 8 {
+            return Err("not a text property".to_string());
+        }
+        let parts: Vec<&[u8]> = reply.value.split(|&byte| byte == 0).collect();
+        let decode = |bytes: &[u8]| match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_string(),
+            Err(_) => bytes.iter().map(|&byte| byte as char).collect(),
+        };
+        match parts.as_slice() {
+            [instance, class, b""] => Ok((decode(instance), decode(class))),
+            _ => Err(format!("{:?}", String::from_utf8_lossy(&reply.value))),
+        }
+    }
+
+    /// Names of the atoms in a property, without `prefix` where they have it.
+    pub fn atom_names(&self, reply: &GetPropertyReply, prefix: &str) -> Vec<String> {
+        reply
+            .value32()
+            .into_iter()
+            .flatten()
+            .filter_map(|atom| self.atom_name(atom))
+            .map(|name| {
+                name.strip_prefix(prefix)
+                    .map(str::to_string)
+                    .unwrap_or(name)
+            })
+            .collect()
     }
 
     pub fn text(&self, window: u32, property: u32) -> Option<String> {

@@ -17,7 +17,7 @@ wminspect is designed to provide deep insights into X11 window manager behavior 
 
 ### Prerequisites
 
-- Rust 1.88 or later
+- Rust 1.91 or later
 - An X11 session to inspect. No X11 development libraries are needed: the X11
   protocol code is pure Rust.
 - `Xvfb` and `openbox`, only for the integration tests (they are skipped when missing)

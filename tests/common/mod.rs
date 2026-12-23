@@ -204,6 +204,8 @@ pub struct WindowSpec<'a> {
     pub gtk_id: Option<&'a str>,
     pub kde_file: Option<&'a str>,
     pub unmapped: bool,
+    /// Use this id again, as a client may after destroying a window.
+    pub id: Option<u32>,
 }
 
 impl TestClient {
@@ -266,7 +268,7 @@ impl TestClient {
     }
 
     pub fn create(&self, spec: &WindowSpec) -> u32 {
-        let id = self.conn.generate_id().unwrap();
+        let id = spec.id.unwrap_or_else(|| self.conn.generate_id().unwrap());
         let (x, y, width, height) = spec.geometry.unwrap_or((50, 60, 400, 300));
         self.conn
             .create_window(

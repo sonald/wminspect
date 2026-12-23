@@ -1,6 +1,8 @@
 use clap::{Arg, Command};
 use tracing::info;
+use wminspect::core::output::emit;
 use wminspect::core::tracing::init_tracing;
+use wminspect::desktop::{DesktopEntry, DesktopIndex};
 use wminspect::dsl;
 
 /// Stop on rules that cannot be used. Carrying on would list every window and look like a
@@ -12,6 +14,45 @@ fn or_exit<T>(what: &str, result: Result<T, dsl::SheetDecodeError>) -> T {
         }
         std::process::exit(2);
     })
+}
+
+fn list_apps(json: bool) {
+    let index = DesktopIndex::from_env();
+    let mut entries: Vec<&DesktopEntry> = index.entries().iter().map(|entry| &**entry).collect();
+    entries.sort_by(|a, b| (&a.id, &a.path).cmp(&(&b.id, &b.path)));
+    if json {
+        let report = serde_json::json!({
+            "version": index.version(),
+            "directories": index.dirs(),
+            "entries": entries,
+            "problems": index.problems(),
+        });
+        emit(serde_json::to_string_pretty(&report).unwrap());
+        return;
+    }
+    for entry in &entries {
+        emit(format!(
+            "{}\t{}\t{}",
+            entry.id,
+            entry.startup_wm_class.as_deref().unwrap_or("-"),
+            entry.categories.join(";")
+        ));
+    }
+    emit(format!(
+        "{} applications, {} with StartupWMClass, {} with categories",
+        entries.len(),
+        entries
+            .iter()
+            .filter(|entry| entry.startup_wm_class.is_some())
+            .count(),
+        entries
+            .iter()
+            .filter(|entry| !entry.categories.is_empty())
+            .count(),
+    ));
+    for problem in index.problems() {
+        eprintln!("{}: {}", problem.path.display(), problem.message);
+    }
 }
 
 pub fn main() {
@@ -56,6 +97,15 @@ pub fn main() {
             Command::new("monitor")
                 .about("Run in monitor mode (equivalent to -m flag)")
                 .long_about("Monitor mode watches for window events in real-time,\nshowing changes as they occur.")
+        )
+        .subcommand(
+            Command::new("apps")
+                .about("List the desktop entries windows are matched against")
+                .long_about("Shows the desktop entry index wminspect builds from XDG_DATA_HOME and XDG_DATA_DIRS:\nid, StartupWMClass and categories of every application, and the files it could not use.")
+                .arg(
+                    Arg::new("json").long("json")
+                        .help("Emit every indexed field as JSON").action(clap::ArgAction::SetTrue),
+                ),
         )
         .subcommand(
             Command::new("sheet")
@@ -114,6 +164,11 @@ pub fn main() {
 
     if matches.get_flag("show-grammar") {
         println!("{}", dsl::filter_grammar());
+        return;
+    }
+
+    if let Some(sub) = matches.subcommand_matches("apps") {
+        list_apps(sub.get_flag("json"));
         return;
     }
 
@@ -251,13 +306,11 @@ pub fn main() {
     #[cfg(not(feature = "x11"))]
     {
         // Check if we're running on Wayland
-        if let Ok(session_type) = std::env::var("XDG_SESSION_TYPE") {
-            if session_type == "wayland" {
-                println!("Running on Wayland session - X11 window inspection is not supported.");
-                println!("This tool requires X11 to inspect window manager state.");
-                println!("Consider running in an X11 session or using XWayland.");
-                std::process::exit(0); // Graceful exit for Wayland
-            }
+        if std::env::var("XDG_SESSION_TYPE").is_ok_and(|session| session == "wayland") {
+            println!("Running on Wayland session - X11 window inspection is not supported.");
+            println!("This tool requires X11 to inspect window manager state.");
+            println!("Consider running in an X11 session or using XWayland.");
+            std::process::exit(0); // Graceful exit for Wayland
         }
 
         // Check if we're on macOS
