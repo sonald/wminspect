@@ -21,7 +21,7 @@ impl<'a, T: Debug + LowerHex> Debug for HexedVec<'a, T> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Geometry {
     pub x: i16,
     pub y: i16,
@@ -35,17 +35,11 @@ impl Display for Geometry {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Copy, Clone, Eq)]
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
 pub enum MapState {
     Unmapped,
     Viewable,
     Unviewable,
-}
-
-impl PartialEq for MapState {
-    fn eq(&self, other: &Self) -> bool {
-        (*self as i32) == (*other as i32)
-    }
 }
 
 impl Display for MapState {
@@ -62,7 +56,7 @@ impl Display for MapState {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Attributes {
     pub override_redirect: bool,
     pub map_state: MapState,

@@ -1,9 +1,9 @@
+use crate::core::stack_diff::{CachedStackDiff, restacked};
 use crate::core::types::*;
+use crate::dsl::Filter;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
-// use crate::core::error::WmError; // TODO: Remove if not needed
-use crate::core::stack_diff::CachedStackDiff;
-use crate::dsl::Filter;
+
 /// Contains cached windows data, synchronized with the server
 #[derive(Debug)]
 pub struct WindowsLayout {
@@ -13,8 +13,10 @@ pub struct WindowsLayout {
     pub stack_view: WindowStackView,
     /// Filtered view based on current rules
     pub filtered_view: WindowStackView,
-    /// Set of pinned windows
+    /// Windows pinned by hand. They stay pinned until unpinned or destroyed.
     pub pinned_windows: WindowListView,
+    /// Windows pinned by a rule. Recomputed on every refresh.
+    pub rule_pins: WindowListView,
 }
 
 impl Default for WindowsLayout {
@@ -30,6 +32,7 @@ impl WindowsLayout {
             stack_view: WindowStackView::new(),
             filtered_view: WindowStackView::new(),
             pinned_windows: WindowListView::new(),
+            rule_pins: WindowListView::new(),
         }
     }
 
@@ -38,6 +41,32 @@ impl WindowsLayout {
         self.stack_view.clear();
         self.filtered_view.clear();
         self.pinned_windows.clear();
+        self.rule_pins.clear();
+    }
+
+    /// Replace the snapshot (bottom to top) and return the windows that differ from the
+    /// previous one: new, changed, or moved in the stack. Manual pins are kept for
+    /// windows that still exist.
+    pub fn replace_windows(&mut self, windows: Vec<Window>) -> WindowListView {
+        let stack: WindowStackView = windows.iter().map(|w| w.id).collect();
+        let mut changed: WindowListView = restacked(&self.stack_view, &stack).into_iter().collect();
+        changed.extend(windows.iter().filter_map(|w| {
+            let same = self.windows.get(&w.id).is_some_and(|old| {
+                old.name == w.name && old.geom == w.geom && old.attrs == w.attrs
+            });
+            (!same).then_some(w.id)
+        }));
+
+        self.windows = windows.into_iter().map(|w| (w.id, w)).collect();
+        self.stack_view = stack;
+        self.filtered_view.clear();
+        self.rule_pins.clear();
+        changed
+    }
+
+    /// Forget manual pins of windows that no longer exist.
+    pub fn retain_pins(&mut self, exists: impl Fn(WindowId) -> bool) {
+        self.pinned_windows.retain(|&id| exists(id));
     }
 
     pub fn get_window(&self, id: WindowId) -> Option<&Window> {
@@ -56,7 +85,8 @@ impl WindowsLayout {
         self.windows.remove(&id);
         self.stack_view.retain(|&w| w != id);
         self.filtered_view.retain(|&w| w != id);
-        self.pinned_windows.retain(|&w| w != id);
+        self.pinned_windows.remove(&id);
+        self.rule_pins.remove(&id);
     }
 
     pub fn window_count(&self) -> usize {
@@ -77,19 +107,19 @@ impl WindowsLayout {
         self.pinned_windows.remove(&id);
     }
 
-    /// Check if a window is pinned
+    /// Check if a window is pinned, by hand or by a rule
     pub fn is_window_pinned(&self, id: WindowId) -> bool {
-        self.pinned_windows.contains(&id)
+        self.pinned_windows.contains(&id) || self.rule_pins.contains(&id)
     }
 
-    /// Get all pinned windows
+    /// Get all windows pinned by hand
     pub fn get_pinned_windows(&self) -> &WindowListView {
         &self.pinned_windows
     }
 
     /// Toggle pin state of a window
     pub fn toggle_pin(&mut self, id: WindowId) {
-        if self.is_window_pinned(id) {
+        if self.pinned_windows.contains(&id) {
             self.unpin_window(id);
         } else {
             self.pin_window(id);
@@ -209,6 +239,7 @@ impl GlobalState {
             stack_view: layout.stack_view.clone(),
             filtered_view: layout.filtered_view.clone(),
             pinned_windows: layout.pinned_windows.clone(),
+            rule_pins: layout.rule_pins.clone(),
         }
     }
 
@@ -274,4 +305,60 @@ pub type StateRef = Arc<GlobalState>;
 /// Create a new shared state reference
 pub fn create_state_ref(filter: Filter) -> StateRef {
     Arc::new(GlobalState::new(filter))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(id: WindowId, name: &str) -> Window {
+        Window {
+            id,
+            name: name.to_string(),
+            attrs: Attributes {
+                override_redirect: false,
+                map_state: MapState::Viewable,
+            },
+            geom: Geometry {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+            valid: true,
+        }
+    }
+
+    #[test]
+    fn a_refresh_keeps_manual_pins_and_drops_rule_pins() {
+        let mut layout = WindowsLayout::new();
+        layout.replace_windows(vec![window(1, "a"), window(2, "b"), window(3, "c")]);
+        layout.pin_window(1);
+        layout.pin_window(3);
+        layout.rule_pins.insert(2);
+        assert!(layout.is_window_pinned(2));
+
+        layout.replace_windows(vec![window(1, "a"), window(2, "b")]);
+        layout.retain_pins(|id| id != 3);
+        assert!(layout.is_window_pinned(1));
+        assert!(!layout.is_window_pinned(2));
+        assert!(!layout.is_window_pinned(3));
+    }
+
+    #[test]
+    fn a_refresh_reports_what_changed() {
+        let mut layout = WindowsLayout::new();
+        layout.replace_windows(vec![window(1, "a"), window(2, "b"), window(3, "c")]);
+        let changed = layout.replace_windows(vec![window(1, "a"), window(2, "b"), window(3, "c")]);
+        assert!(changed.is_empty());
+
+        // 1 is raised, 3 is renamed, 4 is new; 2 only shifts because 1 left.
+        let changed = layout.replace_windows(vec![
+            window(2, "b"),
+            window(3, "renamed"),
+            window(1, "a"),
+            window(4, "d"),
+        ]);
+        assert_eq!(changed, WindowListView::from([1, 3, 4]));
+    }
 }

@@ -1,12 +1,11 @@
 use std::convert::AsRef;
-use std::fs::{self, File, create_dir_all};
-use std::io::Write;
+use std::fs::{self, create_dir_all};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use super::filter::{Action, ActionFuncPair, Filter, FilterItem, parse_rule_text_with_diagnostics};
-use crate::{wm_error, wm_trace};
+use crate::wm_trace;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SheetFormat {
@@ -24,6 +23,14 @@ pub enum SheetFormat {
 pub struct SheetDecodeError {
     pub errors: Vec<String>,
 }
+
+impl std::fmt::Display for SheetDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.errors.join("; "))
+    }
+}
+
+impl std::error::Error for SheetDecodeError {}
 
 impl SheetDecodeError {
     fn new<S: Into<String>>(message: S) -> Self {
@@ -172,12 +179,18 @@ fn decode_sheet_bytes(
     data: &[u8],
     format: SheetFormat,
 ) -> Result<Vec<FilterItem>, SheetDecodeError> {
-    match format {
-        SheetFormat::Plain | SheetFormat::Json => decode_text_sheet(data, format),
-        SheetFormat::Binary => bincode::deserialize::<Vec<FilterItem>>(data)
-            .map_err(|err| SheetDecodeError::new(format!("failed to parse binary sheet: {}", err))),
-        SheetFormat::Invalid => Err(SheetDecodeError::new("invalid sheet format")),
+    let items = match format {
+        SheetFormat::Plain | SheetFormat::Json => decode_text_sheet(data, format)?,
+        SheetFormat::Binary => bincode::deserialize::<Vec<FilterItem>>(data).map_err(|err| {
+            SheetDecodeError::new(format!("failed to parse binary sheet: {}", err))
+        })?,
+        SheetFormat::Invalid => return Err(SheetDecodeError::new("invalid sheet format")),
+    };
+    // JSON and binary sheets skip the parser, so check what it would have checked.
+    for item in &items {
+        item.rule.validate().map_err(SheetDecodeError::new)?;
     }
+    Ok(items)
 }
 
 pub fn decode_sheet<P: AsRef<Path>>(path: P) -> Result<Vec<FilterItem>, SheetDecodeError> {
@@ -413,110 +426,63 @@ impl Filter {
         self
     }
 
-    /// Extend filter with rules from `data` which can belong to any kind of `SheetFormat`
-    pub fn extend_with<B: AsRef<[u8]>>(&mut self, data: B, format: SheetFormat) -> &mut Self {
-        match decode_sheet_bytes(data.as_ref(), format) {
-            Ok(items) => self.extend_with_items(items),
-            Err(err) => {
-                for error in err.errors {
-                    wm_error!("{}", error);
-                }
-                self
-            }
-        }
+    /// Extend filter with rules from `data` which can belong to any kind of `SheetFormat`.
+    /// Nothing is added when any rule is invalid.
+    pub fn extend_with<B: AsRef<[u8]>>(
+        &mut self,
+        data: B,
+        format: SheetFormat,
+    ) -> Result<&mut Self, SheetDecodeError> {
+        let items = decode_sheet_bytes(data.as_ref(), format)?;
+        Ok(self.extend_with_items(items))
     }
 
     /// Load sheets from disk at `path`
     /// sheet may be in any of three forms: unparsed form with ext .rule,
     /// two serialized forms: .json and .bin
-    pub fn load_sheet<P: AsRef<Path>>(&mut self, path: P) -> &mut Self {
-        let path = path.as_ref();
-
-        if !path.exists() {
-            wm_error!("{:?} does not exists", path);
-            return self;
-        }
-
-        match decode_sheet(path) {
-            Ok(items) => {
-                self.extend_with_items(items);
-            }
-            Err(err) => {
-                for error in err.errors {
-                    wm_error!("{}", error);
-                }
-            }
-        }
-
-        self
+    pub fn load_sheet<P: AsRef<Path>>(&mut self, path: P) -> Result<&mut Self, SheetDecodeError> {
+        let items = decode_sheet(path)?;
+        Ok(self.extend_with_items(items))
     }
 
     /// Compile rule from disk file into json or bincode format
-    pub fn compile<S: AsRef<Path>, P: AsRef<Path>>(rule: S, out: P) {
+    pub fn compile<S: AsRef<Path>, P: AsRef<Path>>(
+        rule: S,
+        out: P,
+    ) -> Result<(), SheetDecodeError> {
         let rule = rule.as_ref();
         let out = out.as_ref();
         wm_trace!("compile {:?} to {:?}", rule, out);
 
-        if !rule.exists() {
-            wm_error!("{:?} does not exists", rule);
-            return;
+        let output_format = detect_sheet_format(out)
+            .filter(|format| *format != SheetFormat::Plain)
+            .ok_or_else(|| {
+                SheetDecodeError::new(format!(
+                    "cannot compile to {}; expected .json or .bin",
+                    display_path(out)
+                ))
+            })?;
+        // Any other extension is read as rule text.
+        let input_format = detect_sheet_format(rule).unwrap_or(SheetFormat::Plain);
+        let data = fs::read(rule).map_err(|err| {
+            SheetDecodeError::new(format!("failed to read {}: {}", display_path(rule), err))
+        })?;
+        let items = decode_sheet_bytes(&data, input_format)?;
+        let bytes = match output_format {
+            SheetFormat::Json => serde_json::to_vec(&items).map_err(|err| err.to_string()),
+            _ => bincode::serialize(&items).map_err(|err| err.to_string()),
         }
+        .map_err(SheetDecodeError::new)?;
 
-        if let Some(dir) = out.parent()
-            && !dir.exists()
-            && create_dir_all(dir).is_err()
-        {
-            wm_error!("create {:?} failed", dir);
-            return;
-        }
-
-        let Some(output_format) = detect_sheet_format(out) else {
-            wm_error!("compile failed: invalid extension");
-            return;
-        };
-
-        let data = match fs::read(rule) {
-            Ok(data) => data,
-            Err(err) => {
-                wm_error!("read {:?} failed: {}", rule, err);
-                return;
+        let write = || {
+            if let Some(dir) = out.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                create_dir_all(dir)?;
             }
+            fs::write(out, bytes)
         };
-
-        let items = match decode_sheet_bytes(&data, SheetFormat::Plain) {
-            Ok(items) => items,
-            Err(err) => {
-                wm_error!("compile failed: {}", err.errors.join("; "));
-                return;
-            }
-        };
-
-        let mut dest = match File::create(out) {
-            Err(err) => {
-                wm_error!("create {:?} failed: {}", out, err);
-                return;
-            }
-            Ok(file) => file,
-        };
-
-        let result = match output_format {
-            SheetFormat::Json => {
-                serde_json::to_writer(&mut dest, &items).map_err(|err| format!("json: {}", err))
-            }
-            SheetFormat::Binary => bincode::serialize(&items)
-                .map_err(|err| format!("bin: {}", err))
-                .and_then(|bytes| {
-                    dest.write_all(&bytes)
-                        .map_err(|err| format!("write: {}", err))
-                }),
-            _ => Err("invalid extension".to_string()),
-        };
-
-        if let Err(err) = result {
-            wm_error!("compile failed: {}", err);
-        } else {
-            wm_trace!("compile done");
-        }
+        write().map_err(|err| {
+            SheetDecodeError::new(format!("failed to write {}: {}", display_path(out), err))
+        })
     }
 }
 
@@ -542,7 +508,7 @@ mod tests {
         let encoded = bincode::serialize(&items).unwrap();
 
         let mut filter = Filter::new();
-        filter.extend_with(&encoded, SheetFormat::Binary);
+        filter.extend_with(&encoded, SheetFormat::Binary).unwrap();
 
         assert_eq!(filter.rule_count(), 1);
         assert_eq!(filter.pinned_rule_count(), 1);

@@ -1,0 +1,15 @@
+# every v1 predicate, operator, matcher and action
+clients: filter;
+name=*term*: pin;
+name<>dde-osd: filter;
+id=0x8a000??: pin;
+id=0x1000001: filter;
+attrs.map_state<>Unmapped: filter;
+attrs.map_state=Unviewable: pin;
+attrs.override_redirect=true: pin;
+attrs.override_redirect<>1: filter;
+geom.x>-100: filter;
+geom.y>=0: filter;
+geom.width<4000: filter;
+geom.height<=3000: filter;
+any(all(geom.x=0, geom.y<>10), not(name='quoted, value')): filter

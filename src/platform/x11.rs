@@ -3,7 +3,8 @@
 //! wminspect only observes. It selects the non-exclusive event masks and never
 //! asks for `SubstructureRedirect`, which belongs to the window manager.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use x11rb::connection::Connection as _;
@@ -16,9 +17,10 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::core::colorized_output::ColorizedFormatter;
 use crate::core::error::{WmError, WmResult};
+use crate::core::output::emit;
 use crate::core::state::{StateRef, create_state_ref};
 use crate::core::types::{
-    Attributes, Condition, Geometry, MapState, Window as CoreWindow, WindowListView,
+    Attributes, Condition, Geometry, MapState, Window as CoreWindow, WindowId, WindowListView,
 };
 use crate::dsl::Filter;
 use crate::{wm_info, wm_trace};
@@ -303,8 +305,16 @@ const SPECIAL_TYPES: [&str; 6] = [
     "_NET_WM_WINDOW_TYPE_MENU",
 ];
 
-/// Detect special windows (docks, panels, tooltips, etc.) without type metadata.
-fn is_special_window(window: &CoreWindow) -> bool {
+/// Types of ordinary windows. A window that declares one is taken at its word.
+const ORDINARY_TYPES: [&str; 3] = [
+    "_NET_WM_WINDOW_TYPE_NORMAL",
+    "_NET_WM_WINDOW_TYPE_DIALOG",
+    "_NET_WM_WINDOW_TYPE_UTILITY",
+];
+
+/// Detect special windows (docks, panels, tooltips, etc.) from the declared types, and
+/// from size and title when the window declares none.
+fn is_special_window(window: &CoreWindow, types: &[String]) -> bool {
     // Override-redirect windows are typically special (tooltips, popups, etc.)
     if window.attrs.override_redirect {
         return true;
@@ -313,6 +323,15 @@ fn is_special_window(window: &CoreWindow) -> bool {
     // Very small windows are often special (1x1 tracking windows, etc.)
     if window.geom.width <= 1 || window.geom.height <= 1 {
         return true;
+    }
+
+    let declares = |known: &[&str]| types.iter().any(|name| known.contains(&name.as_str()));
+    if declares(&SPECIAL_TYPES) {
+        return true;
+    }
+    // An editor showing docker-compose.yml is not a dock.
+    if declares(&ORDINARY_TYPES) {
+        return false;
     }
 
     // Windows with certain name patterns are often special
@@ -346,12 +365,7 @@ fn passes_conditions(
     {
         return false;
     }
-    if has(Condition::NoSpecial)
-        && (is_special_window(window)
-            || types()
-                .iter()
-                .any(|name| SPECIAL_TYPES.contains(&name.as_str())))
-    {
+    if has(Condition::NoSpecial) && is_special_window(window, &types()) {
         return false;
     }
 
@@ -364,6 +378,8 @@ pub struct Context {
     x: Arc<XServer>,
     state: StateRef,
     formatter: ColorizedFormatter,
+    /// Windows whose properties are watched; `None` outside monitor mode.
+    watched: RefCell<Option<HashSet<WindowId>>>,
 }
 
 impl Context {
@@ -372,6 +388,7 @@ impl Context {
             x,
             state: create_state_ref(filter),
             formatter,
+            watched: RefCell::new(None),
         }
     }
 
@@ -391,91 +408,95 @@ impl Context {
         })
     }
 
-    pub fn refresh_windows(&self) {
+    /// Take a new snapshot and return the windows that changed since the last one.
+    pub fn refresh_windows(&self) -> WindowListView {
         wm_info!("Refreshing windows...");
 
-        let Some(children) = self.x.children(self.x.root) else {
+        let Some(mut ids) = self.x.children(self.x.root) else {
             wm_trace!("Failed to query window tree");
-            return;
+            return WindowListView::new();
         };
-
-        let windows: Vec<CoreWindow> = children
-            .into_iter()
-            .filter_map(|id| self.x.window(id))
-            .collect();
-
-        {
-            let mut layout = self.state.write_layout();
-            layout.clear();
-            layout.stack_view = windows.iter().map(|w| w.id).collect();
-            for window in windows {
-                layout.insert_window(window);
+        if self.state.has_option(&Condition::ClientsOnly) {
+            // Show clients in the window manager's order; frames are of no interest.
+            ids = self.x.clients().0;
+        }
+        // The root's property mask covers the root only; titles need one per window,
+        // selected before the title is read so that no change falls in between.
+        if let Some(watched) = self.watched.borrow_mut().as_mut() {
+            watched.retain(|id| ids.contains(id));
+            for &id in &ids {
+                if watched.insert(id) {
+                    self.x.select(id, EventMask::PROPERTY_CHANGE);
+                }
             }
         }
+        let windows: Vec<CoreWindow> = ids.iter().filter_map(|&id| self.x.window(id)).collect();
 
-        self.apply_filter();
+        let mut layout = self.state.write_layout();
+        let changed = layout.replace_windows(windows);
+        layout.retain_pins(|id| ids.contains(&id) || self.x.window(id).is_some());
 
-        let layout = self.state.read_layout();
+        let filter = self.state.read_filter();
+        let (mut view, mut pins) = (Vec::new(), WindowListView::new());
+        for id in &layout.stack_view {
+            let window = &layout.windows[id];
+            if self.passes(window) && filter.apply_to(window) {
+                view.push(*id);
+                if filter.pins(window) {
+                    pins.insert(*id);
+                }
+            }
+        }
+        layout.filtered_view = view;
+        layout.rule_pins = pins;
+
         wm_info!(
             "Refreshed {} windows, {} passed filter",
             layout.window_count(),
             layout.filtered_view.len()
         );
+        changed
     }
 
-    fn apply_filter(&self) {
-        let filter = self.state.read_filter();
-        let clients_only = self.state.has_option(&Condition::ClientsOnly);
-
-        let filtered_view = {
-            let layout = self.state.read_layout();
-            let candidates = if clients_only {
-                self.x.clients().0
-            } else {
-                layout.stack_view.clone()
-            };
-
-            candidates
-                .into_iter()
-                .filter(|id| {
-                    let window = layout
-                        .windows
-                        .get(id)
-                        .cloned()
-                        .or_else(|| self.x.window(*id));
-                    window.is_some_and(|w| self.passes(&w) && filter.apply_to(&w))
-                })
-                .collect()
-        };
-
-        self.state.write_layout().filtered_view = filtered_view;
-    }
-
+    /// Print the view. Pinned windows come first in a section of their own.
     pub fn dump_windows(&self, changes: Option<WindowListView>) {
         let layout = self.state.read_layout();
         let show_diff = self.state.has_option(&Condition::ShowDiff);
 
-        for (i, wid) in layout.filtered_view.iter().enumerate() {
-            let window = layout
-                .windows
-                .get(wid)
-                .cloned()
-                .or_else(|| self.x.window(*wid));
+        let entry = |i: usize, id: &WindowId| {
+            let w = &layout.windows[id];
+            let is_diff = show_diff && changes.as_ref().is_some_and(|c| c.contains(id));
+            self.formatter.format_window_entry(
+                i,
+                w.id,
+                &w.name,
+                &w.geom.to_string(),
+                &w.attrs.to_string(),
+                is_diff,
+            )
+        };
 
-            if let Some(w) = window {
-                let is_diff = show_diff && changes.as_ref().is_some_and(|c| c.contains(wid));
-                println!(
-                    "{}",
-                    self.formatter.format_window_entry(
-                        i,
-                        w.id,
-                        &w.name,
-                        &w.geom.to_string(),
-                        &w.attrs.to_string(),
-                        is_diff
-                    )
-                );
+        let pinned: Vec<_> = layout
+            .filtered_view
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| layout.is_window_pinned(**id))
+            .collect();
+        if !pinned.is_empty() {
+            emit(
+                self.formatter
+                    .format_header(&format!("Pinned ({})", pinned.len())),
+            );
+            for (i, id) in pinned {
+                emit(entry(i, id));
             }
+            emit(
+                self.formatter
+                    .format_header(&format!("Windows ({})", layout.filtered_view.len())),
+            );
+        }
+        for (i, id) in layout.filtered_view.iter().enumerate() {
+            emit(entry(i, id));
         }
     }
 }
@@ -496,14 +517,36 @@ fn describe_event(event: &Event) -> Option<String> {
     })
 }
 
+/// Does this event change anything the v1 view shows? Clients update properties such as
+/// `_NET_WM_USER_TIME` on every key press; only their titles matter here.
+fn is_relevant(x: &XServer, event: &Event) -> bool {
+    match event {
+        Event::PropertyNotify(e) if e.window != x.root => {
+            e.atom == x.atoms._NET_WM_NAME || e.atom == u32::from(xproto::AtomEnum::WM_NAME)
+        }
+        _ => true,
+    }
+}
+
 pub fn monitor(ctx: &Context) {
     wm_info!("Starting monitor mode...");
     let show_sequence = ctx.state.has_option(&Condition::ShowSequenceNumbers);
     let run_once = std::env::var_os("WMINSPECT_MONITOR_ONCE").is_some();
     let mut event_count = 0u32;
 
+    // Select first, read second: whatever changes in between arrives as an event.
+    if !run_once {
+        let event_mask = EventMask::STRUCTURE_NOTIFY
+            | EventMask::PROPERTY_CHANGE
+            | EventMask::SUBSTRUCTURE_NOTIFY;
+        if !ctx.x.select(ctx.x.root, event_mask) {
+            eprintln!("cannot watch the root window for events");
+            return;
+        }
+        ctx.watched.replace(Some(HashSet::new()));
+    }
     if show_sequence {
-        println!("Event #{}: Initial window state", event_count);
+        emit(format!("Event #{event_count}: Initial window state"));
     }
     ctx.refresh_windows();
     ctx.dump_windows(None);
@@ -512,32 +555,35 @@ pub fn monitor(ctx: &Context) {
         return;
     }
 
-    let event_mask =
-        EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE | EventMask::SUBSTRUCTURE_NOTIFY;
-    if !ctx.x.select(ctx.x.root, event_mask) {
-        wm_info!("Failed to set event mask");
-        return;
-    }
-
     wm_info!("Monitor mode active - watching for window events...");
 
     loop {
-        match ctx.x.conn.wait_for_event() {
-            Ok(event) => {
-                if let Some(description) = describe_event(&event) {
-                    event_count += 1;
-                    wm_trace!("event received: {}", description);
-                    if show_sequence {
-                        println!("Event #{}: {}", event_count, description);
-                    }
-                    ctx.refresh_windows();
-                    ctx.dump_windows(None);
-                }
-            }
+        let first = match ctx.x.conn.wait_for_event() {
+            Ok(event) => event,
             Err(err) => {
-                wm_info!("X11 connection lost ({}), exiting monitor mode", err);
+                eprintln!("X11 connection lost: {err}");
                 break;
             }
+        };
+        // One refresh covers every event that is already here.
+        let mut relevant = false;
+        let mut next = Some(first);
+        while let Some(event) = next {
+            if let Some(description) =
+                describe_event(&event).filter(|_| is_relevant(&ctx.x, &event))
+            {
+                relevant = true;
+                event_count += 1;
+                wm_trace!("event received: {}", description);
+                if show_sequence {
+                    emit(format!("Event #{event_count}: {description}"));
+                }
+            }
+            next = ctx.x.conn.poll_for_event().ok().flatten();
+        }
+        if relevant {
+            let changed = ctx.refresh_windows();
+            ctx.dump_windows(Some(changed));
         }
     }
     wm_info!("Monitor mode ended");
@@ -701,13 +747,31 @@ mod tests {
 
         for (name, map_state, or, width, height, should_be_special) in test_cases {
             let window = create_test_window(name, map_state, or, width, height);
-            let is_special = is_special_window(&window);
+            let is_special = is_special_window(&window, &[]);
             assert_eq!(
                 is_special, should_be_special,
                 "Window '{}' special detection failed: expected {}, got {}",
                 name, should_be_special, is_special
             );
         }
+    }
+
+    #[test]
+    fn test_declared_type_beats_the_title() {
+        let types = |name: &str| vec![format!("_NET_WM_WINDOW_TYPE_{name}")];
+        let editor = create_test_window(
+            "docker-compose.yml — wminspect",
+            MapState::Viewable,
+            false,
+            800,
+            600,
+        );
+        assert!(is_special_window(&editor, &[]));
+        assert!(!is_special_window(&editor, &types("NORMAL")));
+
+        let plain = create_test_window("plank", MapState::Viewable, false, 800, 60);
+        assert!(!is_special_window(&plain, &[]));
+        assert!(is_special_window(&plain, &types("DOCK")));
     }
 
     #[test]

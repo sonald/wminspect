@@ -3,7 +3,8 @@
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use x11rb::COPY_DEPTH_FROM_PARENT;
@@ -90,6 +91,12 @@ impl TestDisplay {
         cmd
     }
 
+    pub fn monitor(&self, args: &[&str]) -> Monitor {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wminspect"));
+        cmd.env("DISPLAY", &self.name).args(args);
+        Monitor::spawn(cmd)
+    }
+
     /// Stop the window manager (or the server when there is none).
     pub fn stop_last(&mut self) {
         if let Some(mut child) = self.children.pop() {
@@ -104,6 +111,77 @@ impl Drop for TestDisplay {
         while !self.children.is_empty() {
             self.stop_last();
         }
+    }
+}
+
+/// A running wminspect whose output is read with a deadline and which never outlives
+/// the test.
+pub struct Monitor {
+    child: Child,
+    lines: Option<Receiver<String>>,
+}
+
+impl Monitor {
+    pub fn spawn(mut cmd: Command) -> Self {
+        let mut child = cmd.stdout(Stdio::piped()).spawn().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (sender, lines) = channel();
+        // Ends, closing the pipe, at the first line nobody receives any more.
+        std::thread::spawn(move || {
+            for line in stdout.lines() {
+                if line
+                    .map(|line| sender.send(line))
+                    .is_ok_and(|sent| sent.is_ok())
+                {
+                    continue;
+                }
+                break;
+            }
+        });
+        Self {
+            child,
+            lines: Some(lines),
+        }
+    }
+
+    /// Read up to and including the first line that satisfies `found`.
+    pub fn read_until(&self, what: &str, found: impl Fn(&str) -> bool) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.as_ref().unwrap().recv_timeout(left) {
+                Ok(line) => {
+                    let done = found(&line);
+                    seen.push(line);
+                    if done {
+                        return seen;
+                    }
+                }
+                Err(err) => panic!("no {what} ({err}) in: {seen:#?}"),
+            }
+        }
+    }
+
+    /// Stop reading and wait for the process to notice, poking it with `nudge`.
+    pub fn close_output(mut self, nudge: impl Fn()) -> ExitStatus {
+        self.lines = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            nudge();
+            std::thread::sleep(Duration::from_millis(20));
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "still running without a reader");
+        }
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

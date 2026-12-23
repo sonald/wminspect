@@ -9,8 +9,8 @@ pub struct CachedStackDiff {
     previous_stack: HashMap<WindowId, usize>,
     /// Hash of the previous stack for quick comparison
     previous_hash: u64,
-    /// Cache of computed differences
-    diff_cache: HashMap<u64, StackDiff>,
+    /// Cache of computed differences, keyed by both stacks a difference is between
+    diff_cache: HashMap<(u64, u64), StackDiff>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,8 +52,10 @@ impl CachedStackDiff {
         let current_hash = Self::calculate_stack_hash(current_stack);
 
         // Check if we already have this diff cached
-        if let Some(cached_diff) = self.diff_cache.get(&current_hash) {
-            return cached_diff.clone();
+        let key = (self.previous_hash, current_hash);
+        if let Some(cached_diff) = self.diff_cache.get(&key).cloned() {
+            self.remember_stack(current_stack, current_hash);
+            return cached_diff;
         }
 
         // If this is the first time or hash matches previous, return empty diff
@@ -64,7 +66,9 @@ impl CachedStackDiff {
                 moved: Vec::new(),
                 unchanged: current_stack.clone(),
             };
-            self.update_cache(current_stack, current_hash, diff.clone());
+            if current_hash != self.previous_hash {
+                self.update_cache(current_stack, current_hash, diff.clone());
+            }
             return diff;
         }
 
@@ -119,18 +123,23 @@ impl CachedStackDiff {
         current_hash: u64,
         diff: StackDiff,
     ) {
+        let key = (self.previous_hash, current_hash);
+        self.remember_stack(current_stack, current_hash);
+
+        // Limit cache size to prevent memory growth
+        if self.diff_cache.len() > 100 {
+            self.diff_cache.clear();
+        }
+        self.diff_cache.insert(key, diff);
+    }
+
+    fn remember_stack(&mut self, current_stack: &WindowStackView, current_hash: u64) {
         self.previous_stack = current_stack
             .iter()
             .enumerate()
             .map(|(pos, &window_id)| (window_id, pos))
             .collect();
         self.previous_hash = current_hash;
-
-        // Limit cache size to prevent memory growth
-        if self.diff_cache.len() > 100 {
-            self.diff_cache.clear();
-        }
-        self.diff_cache.insert(current_hash, diff);
     }
 
     /// Clear all cached data
@@ -146,9 +155,67 @@ impl CachedStackDiff {
     }
 }
 
+/// Windows of `new` that changed place relative to the others: the fewest windows whose
+/// move explains the new order. Raising one window reports one window, although the
+/// position of every window above its old place changes too.
+pub fn restacked(old: &[WindowId], new: &[WindowId]) -> Vec<WindowId> {
+    let old_position: HashMap<WindowId, usize> =
+        old.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let common: Vec<(WindowId, usize)> = new
+        .iter()
+        .filter_map(|id| Some((*id, *old_position.get(id)?)))
+        .collect();
+
+    // The windows that kept their relative order are the longest increasing run of old
+    // positions; tails[n] ends the best run of length n + 1.
+    let mut tails: Vec<usize> = Vec::new();
+    let mut previous: Vec<Option<usize>> = vec![None; common.len()];
+    for (i, &(_, position)) in common.iter().enumerate() {
+        let length = tails.partition_point(|&tail| common[tail].1 < position);
+        previous[i] = length.checked_sub(1).map(|last| tails[last]);
+        if length == tails.len() {
+            tails.push(i);
+        } else {
+            tails[length] = i;
+        }
+    }
+    let mut kept = vec![false; common.len()];
+    let mut next = tails.last().copied();
+    while let Some(i) = next {
+        kept[i] = true;
+        next = previous[i];
+    }
+
+    common
+        .iter()
+        .zip(kept)
+        .filter(|(_, kept)| !kept)
+        .map(|(&(id, _), _)| id)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_restacked_is_minimal() {
+        assert!(restacked(&[1, 2, 3], &[1, 2, 3]).is_empty());
+        assert_eq!(restacked(&[1, 2, 3, 4], &[2, 3, 4, 1]), [1]);
+        assert_eq!(restacked(&[1, 2, 3, 4], &[4, 1, 2, 3]), [4]);
+        // Added and removed windows do not count as moves.
+        assert!(restacked(&[1, 2, 3], &[9, 1, 3]).is_empty());
+    }
+
+    #[test]
+    fn test_diff_depends_on_the_previous_stack() {
+        let mut diff_calc = CachedStackDiff::new();
+        diff_calc.compute_diff(&vec![1, 2]);
+        assert_eq!(diff_calc.compute_diff(&vec![1, 2, 3]).added, [3]);
+        diff_calc.compute_diff(&vec![1]);
+        // Used to return the difference computed for the first way to reach [1, 2, 3].
+        assert_eq!(diff_calc.compute_diff(&vec![1, 2, 3]).added, [2, 3]);
+    }
 
     #[test]
     fn test_empty_diff() {

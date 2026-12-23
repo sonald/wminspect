@@ -1,6 +1,7 @@
 pub mod colorized_output;
 pub mod error;
 pub mod macros;
+pub mod output;
 pub mod stack_diff;
 pub mod state;
 pub mod tracing;

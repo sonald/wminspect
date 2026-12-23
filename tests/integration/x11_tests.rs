@@ -93,6 +93,65 @@ fn clients_only_works_without_an_ewmh_window_manager() {
     assert!(lines[0].contains("icccm client"));
 }
 
+#[test]
+fn pinned_windows_are_marked_but_not_exempt_from_filters() {
+    let Some(display) = TestDisplay::start() else {
+        return;
+    };
+    for title in ["terminal one", "editor", "terminal hidden"] {
+        display.client.open(&WindowSpec {
+            title,
+            ..Default::default()
+        });
+    }
+    let lines = listing(
+        display
+            .wminspect()
+            .args(["-f", "name=terminal*: pin; name<>*hidden*: filter"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(lines[0], "=== Pinned (1) ===");
+    assert!(lines[1].contains("(terminal one)"));
+    assert_eq!(lines[2], "=== Windows (2) ===");
+    assert_eq!(lines.len(), 5, "{lines:?}");
+}
+
+#[test]
+fn monitor_reports_title_changes_and_highlights_them() {
+    let Some(display) = TestDisplay::start() else {
+        return;
+    };
+    let window = display.client.open(&WindowSpec {
+        title: "before",
+        ..Default::default()
+    });
+    display.client.open(&WindowSpec {
+        title: "bystander",
+        ..Default::default()
+    });
+
+    let monitor = display.monitor(&["-m", "-d", "-n"]);
+    let last_line = |line: &str| line.contains("bystander");
+    monitor.read_until("initial listing", last_line);
+
+    display.client.set_title(window, "after");
+    let lines = monitor.read_until("second listing", last_line);
+    assert!(lines[0].ends_with(&format!("Window property changed: 0x{window:x}")));
+    assert!(
+        lines[1].starts_with(">>> 0: ") && lines[1].contains("(after)"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[2].starts_with("1: "),
+        "only the changed window is marked: {lines:?}"
+    );
+
+    // Closing the pipe ends the monitor on a later write instead of a panic.
+    let status = monitor.close_output(|| display.client.set_title(window, "again"));
+    assert!(status.success(), "{status}");
+}
+
 #[cfg(feature = "x11")]
 #[test]
 fn missing_server_is_an_error_not_a_panic() {

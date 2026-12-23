@@ -1,0 +1,1 @@
+[{"action":"FilterOut","rule":"ClientsOnly"},{"action":"FilterOut","rule":{"Single":{"pred":{"Attr":"map_state"},"op":"Eq","matcher":{"MapStateValue":"Viewable"}}}}]

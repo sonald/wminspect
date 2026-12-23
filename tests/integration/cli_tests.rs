@@ -336,13 +336,34 @@ mod cli_integration_tests {
 
     #[test]
     fn test_invalid_filter_expression() {
-        let Some(display) = TestDisplay::start() else {
-            return;
-        };
-        let mut cmd = display.wminspect();
-        cmd.args(["--filter", "invalid syntax here"])
+        // Not a crash, and not a silent listing of every window either.
+        wminspect()
+            .args(["--filter", "invalid syntax here"])
             .assert()
-            .success(); // Should not crash even with invalid syntax
+            .code(2)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("invalid --filter"));
+    }
+
+    #[test]
+    fn test_unusable_sheets_fail() {
+        let dir = tempdir().unwrap();
+        let bad = dir.path().join("bad.rule");
+        fs::write(&bad, "geom.depth = 1").unwrap();
+        let out = dir.path().join("out.json");
+
+        wminspect()
+            .args(["sheet", "--load", "./no-such.rule"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("no-such.rule"));
+        wminspect()
+            .args(["sheet", "--compile"])
+            .args([&bad, &out])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("wrong geometry token"));
+        assert!(!out.exists());
     }
 
     #[test]

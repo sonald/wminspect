@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::convert::AsRef;
 
-type FilterFunction = Box<dyn Fn(&Window) -> bool + Send>;
+type FilterFunction = Box<dyn Fn(&Window) -> bool + Send + Sync>;
 
 pub struct ActionFuncPair {
     pub action: Action,
@@ -31,8 +31,6 @@ impl std::fmt::Debug for ActionFuncPair {
 pub struct Filter {
     pub rules: Vec<ActionFuncPair>,
 }
-
-unsafe impl Sync for Filter {}
 
 impl Filter {
     /// constructors
@@ -65,6 +63,13 @@ impl Filter {
             .iter()
             .filter(|r| r.action == Action::FilterOut)
             .any(|r| !(r.func)(w))
+    }
+
+    /// Does a pin rule mark this window? Pinning never overrides filtering.
+    pub fn pins(&self, w: &Window) -> bool {
+        self.rules
+            .iter()
+            .any(|r| r.action == Action::Pin && (r.func)(w))
     }
 
     pub fn add_live_rule(&mut self, item: ActionFuncPair) {
@@ -228,26 +233,38 @@ fn is_wild_string(pattern: &str) -> bool {
     pattern.chars().any(|c| c == '?' || c == '*')
 }
 
-fn parse_id(id_str: &str) -> u32 {
+fn parse_id(id_str: &str) -> Option<u32> {
     let id_str = id_str.to_lowercase();
-    if let Some(hex) = id_str.strip_prefix("0x") {
-        u32::from_str_radix(hex, 16).unwrap_or(0)
-    } else {
-        id_str.parse::<u32>().unwrap_or(0)
+    match id_str.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => id_str.parse().ok(),
     }
 }
 
-macro_rules! _match_geometry {
-    ($elem:tt, $op:tt, $i:tt) => {
-        match *$op {
-            Op::Eq => Box::new(move |ref w| w.geom.$elem == $i),
-            Op::Neq => Box::new(move |ref w| w.geom.$elem != $i),
-            Op::GT => Box::new(move |ref w| w.geom.$elem > $i),
-            Op::LT => Box::new(move |ref w| w.geom.$elem < $i),
-            Op::GE => Box::new(move |ref w| w.geom.$elem >= $i),
-            Op::LE => Box::new(move |ref w| w.geom.$elem <= $i),
+impl Op {
+    fn holds<T: PartialOrd>(&self, left: T, right: T) -> bool {
+        match self {
+            Op::Eq => left == right,
+            Op::Neq => left != right,
+            Op::GT => left > right,
+            Op::LT => left < right,
+            Op::GE => left >= right,
+            Op::LE => left <= right,
         }
-    };
+    }
+
+    fn is_equality(&self) -> bool {
+        matches!(self, Op::Eq | Op::Neq)
+    }
+}
+
+fn geometry_field(w: &Window, field: &str) -> i32 {
+    match field {
+        "x" => w.geom.x.into(),
+        "y" => w.geom.y.into(),
+        "width" => w.geom.width.into(),
+        _ => w.geom.height.into(),
+    }
 }
 
 impl FilterRule {
@@ -307,118 +324,97 @@ impl FilterRule {
         })
     }
 
+    /// Check combinations the types cannot rule out. Sheets are checked when they are
+    /// decoded, so nothing the user writes can reach a closure that has no meaning.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let (pred, op, matcher) = match self {
+            FilterRule::Adhoc | FilterRule::ClientsOnly => return Ok(()),
+            FilterRule::All(rules) | FilterRule::Any(rules) => {
+                return rules.iter().try_for_each(|rule| rule.validate());
+            }
+            FilterRule::Not(rule) => return rule.validate(),
+            FilterRule::Single { pred, op, matcher } => (pred, op, matcher),
+        };
+
+        let (name, needs_equality) = match (pred, matcher) {
+            (Predicate::Name, _) => ("name", true),
+            (Predicate::Id, Matcher::Wildcard(id)) => {
+                if !is_wild_string(id) && parse_id(id).is_none() {
+                    return Err(format!(
+                        "invalid window id {id:?}; expected decimal, 0x-hexadecimal, or wildcards"
+                    ));
+                }
+                ("id wildcards", is_wild_string(id))
+            }
+            (Predicate::Id, Matcher::IntegralValue(_)) => ("id", false),
+            (Predicate::Attr(attr), Matcher::MapStateValue(_)) if attr == "map_state" => {
+                ("attrs.map_state", true)
+            }
+            (Predicate::Attr(attr), Matcher::BoolValue(_)) if attr == "override_redirect" => {
+                ("attrs.override_redirect", true)
+            }
+            (Predicate::Geom(field), Matcher::IntegralValue(_) | Matcher::Wildcard(_))
+                if ["x", "y", "width", "height"].contains(&field.as_str()) =>
+            {
+                (
+                    "geometry wildcards",
+                    matches!(matcher, Matcher::Wildcard(_)),
+                )
+            }
+            _ => return Err(format!("{pred:?} cannot be compared with {matcher:?}")),
+        };
+        if needs_equality && !op.is_equality() {
+            return Err(format!("{name} can only be compared with = or <>"));
+        }
+        Ok(())
+    }
+
     fn single_gen_closure(pred: &Predicate, op: &Op, matcher: &Matcher) -> FilterFunction {
-        match (pred, op, matcher) {
-            (&Predicate::Name, op, Matcher::Wildcard(pat)) => {
-                let pat = pat.clone();
-                match *op {
-                    Op::Eq => {
-                        Box::new(move |w| OptimizedWildcardMatcher::match_pattern(&pat, &w.name))
-                    }
-                    Op::Neq => {
-                        Box::new(move |w| !OptimizedWildcardMatcher::match_pattern(&pat, &w.name))
-                    }
-                    _ => {
-                        panic!("name can only use Eq|Neq as op")
-                    }
-                }
-            }
-            (&Predicate::Id, &Op::Eq, Matcher::Wildcard(id)) => {
-                let id = id.clone();
-                if is_wild_string(&id) {
-                    Box::new(move |w| {
-                        OptimizedWildcardMatcher::match_pattern(&id, &format!("0x{:x}", w.id))
-                    })
-                } else {
-                    let i = parse_id(&id);
-                    Box::new(move |w| w.id == i)
-                }
-            }
-            (Predicate::Attr(attr), op, Matcher::MapStateValue(st)) if attr == "map_state" => {
-                let state = *st;
-                match *op {
-                    Op::Eq => Box::new(move |w| w.attrs.map_state == state),
-                    Op::Neq => Box::new(move |w| w.attrs.map_state != state),
-                    _ => {
-                        panic!("map_state can only use Eq|Neq as op")
-                    }
-                }
-            }
-            (Predicate::Attr(attr), op, Matcher::BoolValue(b)) if attr == "override_redirect" => {
-                let or = *b;
-                match *op {
-                    Op::Eq => Box::new(move |w| w.attrs.override_redirect == or),
-                    Op::Neq => Box::new(move |w| w.attrs.override_redirect != or),
-                    _ => {
-                        panic!("override_redirect can only use Eq|Neq as op")
-                    }
-                }
-            }
-            (Predicate::Geom(g), op, &Matcher::IntegralValue(i)) => match g.as_str() {
-                "x" => _match_geometry!(x, op, i),
-                "y" => _match_geometry!(y, op, i),
-                "width" => _match_geometry!(width, op, (i as u16)),
-                "height" => _match_geometry!(height, op, (i as u16)),
-                wrong => panic!("wrong geometry attribute {wrong}"),
-            },
+        let op = op.clone();
+        let wildcard = |op: Op, pattern: String, text: fn(&Window) -> String| -> FilterFunction {
+            Box::new(move |w| {
+                OptimizedWildcardMatcher::match_pattern(&pattern, &text(w)) == (op == Op::Eq)
+            })
+        };
 
-            // Handle Id with IntegralValue matcher
-            (&Predicate::Id, op, &Matcher::IntegralValue(i)) => match *op {
-                Op::Eq => Box::new(move |w| w.id == (i as u32)),
-                Op::Neq => Box::new(move |w| w.id != (i as u32)),
-                Op::GT => Box::new(move |w| w.id > (i as u32)),
-                Op::LT => Box::new(move |w| w.id < (i as u32)),
-                Op::GE => Box::new(move |w| w.id >= (i as u32)),
-                Op::LE => Box::new(move |w| w.id <= (i as u32)),
-            },
-
-            // Handle Name with IntegralValue matcher (convert to string comparison)
-            (&Predicate::Name, op, &Matcher::IntegralValue(i)) => {
-                let s = i.to_string();
-                match *op {
-                    Op::Eq => Box::new(move |w| w.name == s),
-                    Op::Neq => Box::new(move |w| w.name != s),
-                    _ => Box::new(|_w| false), // Other ops don't make sense for names
-                }
+        match (pred, matcher.clone()) {
+            (Predicate::Name, Matcher::Wildcard(pattern)) => {
+                wildcard(op, pattern, |w| w.name.clone())
             }
-
-            // Handle Geom with Wildcard matcher (convert to string comparison)
-            (Predicate::Geom(g), op, Matcher::Wildcard(pat)) => {
-                let pat = pat.clone();
-                let geo_attr = g.clone();
-                match *op {
-                    Op::Eq => Box::new(move |w| {
-                        let value_str = match geo_attr.as_str() {
-                            "x" => w.geom.x.to_string(),
-                            "y" => w.geom.y.to_string(),
-                            "width" => w.geom.width.to_string(),
-                            "height" => w.geom.height.to_string(),
-                            _ => return false,
-                        };
-                        OptimizedWildcardMatcher::match_pattern(&pat, &value_str)
-                    }),
-                    Op::Neq => Box::new(move |w| {
-                        let value_str = match geo_attr.as_str() {
-                            "x" => w.geom.x.to_string(),
-                            "y" => w.geom.y.to_string(),
-                            "width" => w.geom.width.to_string(),
-                            "height" => w.geom.height.to_string(),
-                            _ => return false,
-                        };
-                        !OptimizedWildcardMatcher::match_pattern(&pat, &value_str)
-                    }),
-                    _ => Box::new(|_w| false), // Other ops with wildcards don't make sense
-                }
+            (Predicate::Name, Matcher::IntegralValue(i)) => {
+                let name = i.to_string();
+                Box::new(move |w| op.holds(w.name.as_str(), name.as_str()))
             }
-
-            // Fallback case - log the unimplemented combination
-            (pred, op, matcher) => {
-                wm_error!(
-                    "Unimplemented predicate/op/matcher combination: {:?}/{:?}/{:?}",
-                    pred,
-                    op,
-                    matcher
-                );
+            (Predicate::Id, Matcher::Wildcard(id)) if is_wild_string(&id) => {
+                wildcard(op, id.to_lowercase(), |w| format!("0x{:x}", w.id))
+            }
+            (Predicate::Id, Matcher::Wildcard(id)) => {
+                let id = parse_id(&id);
+                Box::new(move |w| id.is_some_and(|id| op.holds(w.id, id)))
+            }
+            (Predicate::Id, Matcher::IntegralValue(i)) => {
+                Box::new(move |w| op.holds(i64::from(w.id), i64::from(i)))
+            }
+            (Predicate::Attr(_), Matcher::MapStateValue(state)) => {
+                Box::new(move |w| (w.attrs.map_state == state) == (op == Op::Eq))
+            }
+            (Predicate::Attr(_), Matcher::BoolValue(value)) => {
+                Box::new(move |w| (w.attrs.override_redirect == value) == (op == Op::Eq))
+            }
+            (Predicate::Geom(field), Matcher::IntegralValue(i)) => {
+                let field = field.clone();
+                Box::new(move |w| op.holds(geometry_field(w, &field), i.into()))
+            }
+            (Predicate::Geom(field), Matcher::Wildcard(pattern)) => {
+                let field = field.clone();
+                Box::new(move |w| {
+                    let value = geometry_field(w, &field).to_string();
+                    OptimizedWildcardMatcher::match_pattern(&pattern, &value) == (op == Op::Eq)
+                })
+            }
+            // `validate` rejects everything else.
+            (pred, matcher) => {
+                wm_error!("unsupported comparison: {pred:?} {op:?} {matcher:?}");
                 Box::new(|_w| false)
             }
         }
@@ -439,6 +435,8 @@ pub enum Token {
     COLON,
     SEMICOLON,
     DOT,
+    /// Text the scanner could not read, with the reason.
+    INVALID(String),
     EOT, // special
 }
 
@@ -465,6 +463,18 @@ fn pop_token(
             None
         }
     }
+}
+
+/// Like `pop_token`, with names folded to lower case.
+fn pop_word(
+    tokens: &mut Tokens,
+    diagnostics: &mut ParseDiagnostics,
+    expected: &str,
+) -> Option<Token> {
+    Some(match pop_token(tokens, diagnostics, expected)? {
+        Token::StrLit(word) => Token::StrLit(word.to_lowercase()),
+        other => other,
+    })
 }
 
 fn peek_token(tokens: &Tokens) -> Option<&Token> {
@@ -557,7 +567,12 @@ fn parse_matcher(
             .or_else(|| {
                 push_diag(
                     diagnostics,
-                    format!("invalid geometry value {:?}; expected integer", raw_value),
+                    format!(
+                        "invalid geometry value {:?}; expected an integer from {} to {}",
+                        raw_value,
+                        i16::MIN,
+                        i16::MAX
+                    ),
                 );
                 None
             }),
@@ -664,12 +679,12 @@ fn parse_predicate(
 ) -> Option<Predicate> {
     use self::Token::*;
 
-    match first.as_str() {
+    match first.to_lowercase().as_str() {
         "attrs" => {
             if !expect_token(tokens, DOT, diagnostics) {
                 return None;
             }
-            match pop_token(tokens, diagnostics, "attribute name")? {
+            match pop_word(tokens, diagnostics, "attribute name")? {
                 StrLit(name) if name == "map_state" || name == "override_redirect" => {
                     Some(Predicate::Attr(name))
                 }
@@ -687,7 +702,7 @@ fn parse_predicate(
             if !expect_token(tokens, DOT, diagnostics) {
                 return None;
             }
-            match pop_token(tokens, diagnostics, "geometry field")? {
+            match pop_word(tokens, diagnostics, "geometry field")? {
                 StrLit(name)
                     if name == "x" || name == "y" || name == "width" || name == "height" =>
                 {
@@ -718,7 +733,7 @@ fn parse_cond(tokens: &mut Tokens, diagnostics: &mut ParseDiagnostics) -> Option
     let tk = pop_token(tokens, diagnostics, "condition")?;
     match tk {
         StrLit(s) => {
-            if s == "clients" {
+            if s.eq_ignore_ascii_case("clients") {
                 return Some(FilterRule::ClientsOnly);
             }
 
@@ -736,6 +751,10 @@ fn parse_cond(tokens: &mut Tokens, diagnostics: &mut ParseDiagnostics) -> Option
 
             let raw_value = match pop_token(tokens, diagnostics, "value")? {
                 StrLit(value) => value,
+                INVALID(reason) => {
+                    push_diag(diagnostics, reason);
+                    return None;
+                }
                 token => {
                     push_diag(
                         diagnostics,
@@ -746,7 +765,12 @@ fn parse_cond(tokens: &mut Tokens, diagnostics: &mut ParseDiagnostics) -> Option
             };
 
             let matcher = parse_matcher(&pred, &raw_value, diagnostics)?;
-            Some(FilterRule::Single { pred, op, matcher })
+            let rule = FilterRule::Single { pred, op, matcher };
+            if let Err(reason) = rule.validate() {
+                push_diag(diagnostics, reason);
+                return None;
+            }
+            Some(rule)
         }
 
         ANY | ALL => {
@@ -831,7 +855,6 @@ pub fn scan_tokens<S: AsRef<str>>(rule: S) -> Tokens {
     macro_rules! append_tok {
         ($tokens:tt, $tk:expr) => {{
             $tokens.push_back($tk);
-            //println!("collect [{:?}]", $tk);
         }};
     }
 
@@ -850,37 +873,23 @@ pub fn scan_tokens<S: AsRef<str>>(rule: S) -> Tokens {
             }
 
             '>' => {
-                let mut do_consume = false;
-                if let Some(nt) = chars.peek() {
-                    if *nt == '=' {
-                        append_tok!(tokens, OP(Op::GE));
-                        do_consume = true
-                    } else {
-                        append_tok!(tokens, OP(Op::GT));
-                    }
-                }
-
-                if do_consume {
-                    chars.next();
-                }
+                let op = if chars.next_if_eq(&'=').is_some() {
+                    Op::GE
+                } else {
+                    Op::GT
+                };
+                append_tok!(tokens, OP(op));
             }
 
             '<' => {
-                let mut do_consume = false;
-                if let Some(nt) = chars.peek() {
-                    if *nt == '=' {
-                        append_tok!(tokens, OP(Op::LE));
-                        do_consume = true
-                    } else if *nt == '>' {
-                        append_tok!(tokens, OP(Op::Neq));
-                        do_consume = true
-                    } else {
-                        append_tok!(tokens, OP(Op::LT));
-                    }
-                }
-                if do_consume {
-                    chars.next();
-                }
+                let op = if chars.next_if_eq(&'=').is_some() {
+                    Op::LE
+                } else if chars.next_if_eq(&'>').is_some() {
+                    Op::Neq
+                } else {
+                    Op::LT
+                };
+                append_tok!(tokens, OP(op));
             }
 
             '.' => {
@@ -918,45 +927,55 @@ pub fn scan_tokens<S: AsRef<str>>(rule: S) -> Tokens {
                 }
             }
 
-            _ => {
-                // scan string literal
-                let compound_str = matches!(ch, '\'' | '"');
-
+            '\'' | '"' => {
+                // Quoted text is always a value. A backslash protects a quote or itself.
                 let mut s = String::new();
-                if !compound_str {
-                    s.push(ch);
-                }
-                loop {
-                    if compound_str {
-                        match chars.peek() {
-                            Some(&val) if val != '\'' && val != '"' => {}
-                            _ => break,
-                        }
-                    } else {
-                        match chars.peek() {
-                            //skip special char
-                            Some(val) if !metas.contains(val) => {}
-                            _ => break,
-                        }
+                let mut closed = false;
+                while let Some(next) = chars.next() {
+                    if next == ch {
+                        closed = true;
+                        break;
                     }
+                    if next == '\\'
+                        && let Some(escaped) = chars.next_if(|c| matches!(c, '\'' | '"' | '\\'))
+                    {
+                        s.push(escaped);
+                        continue;
+                    }
+                    s.push(next);
+                }
+                if closed {
+                    append_tok!(tokens, StrLit(s.trim().to_string()));
+                } else {
+                    append_tok!(tokens, INVALID(format!("unterminated string: {ch}{s}")));
+                }
+            }
 
-                    s.push(chars.next().unwrap());
+            _ => {
+                let mut s = String::from(ch);
+                while let Some(&next) = chars.peek() {
+                    let starts_comment = next == '#' && s.ends_with(char::is_whitespace);
+                    if metas.contains(&next) || starts_comment {
+                        break;
+                    }
+                    s.push(next);
+                    chars.next();
                 }
 
-                if compound_str {
-                    chars.next(); // should be ' | "
-                }
-
-                s = s.trim().to_string();
-                //wm_debug!("s = {}", s);
-
-                match s.to_lowercase().as_str() {
+                let word = s.trim();
+                match word.to_lowercase().as_str() {
                     "all" => append_tok!(tokens, ALL),
                     "any" => append_tok!(tokens, ANY),
                     "not" => append_tok!(tokens, NOT),
-                    "pin" if need_act => append_tok!(tokens, ACTION(Action::Pin)),
-                    "filter" if need_act => append_tok!(tokens, ACTION(Action::FilterOut)),
-                    lowered => append_tok!(tokens, StrLit(lowered.to_string())),
+                    "pin" if need_act => {
+                        append_tok!(tokens, ACTION(Action::Pin));
+                        need_act = false;
+                    }
+                    "filter" if need_act => {
+                        append_tok!(tokens, ACTION(Action::FilterOut));
+                        need_act = false;
+                    }
+                    _ => append_tok!(tokens, StrLit(word.to_string())),
                 }
             }
         }
@@ -1027,13 +1046,12 @@ mod more_tests {
         assert_eq!(item, deserialized);
     }
 }
+
+#[cfg(test)]
 mod tests {
-    #[allow(unused_imports)]
     use super::Token::*;
-    #[allow(unused_imports)]
     use super::*;
 
-    #[allow(unused_macros)]
     macro_rules! append_tok {
         ($tokens:expr, $tk:expr) => {
             $tokens.push_back($tk);
@@ -1217,7 +1235,9 @@ mod tests {
     fn test_whole() {
         use super::super::sheets::SheetFormat;
         let mut filter = Filter::new();
-        filter.extend_with("name = dde*;", SheetFormat::Plain);
+        filter
+            .extend_with("name = dde*;", SheetFormat::Plain)
+            .unwrap();
         assert_eq!(filter.rules.len(), 1);
     }
 

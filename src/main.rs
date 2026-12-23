@@ -3,6 +3,17 @@ use tracing::info;
 use wminspect::core::tracing::init_tracing;
 use wminspect::dsl;
 
+/// Stop on rules that cannot be used. Carrying on would list every window and look like a
+/// filter that matched everything.
+fn or_exit<T>(what: &str, result: Result<T, dsl::SheetDecodeError>) -> T {
+    result.unwrap_or_else(|err| {
+        for error in &err.errors {
+            eprintln!("{what}: {error}");
+        }
+        std::process::exit(2);
+    })
+}
+
 pub fn main() {
     init_tracing();
     info!("Application started");
@@ -156,12 +167,12 @@ pub fn main() {
 
         if let Some(vals) = sub.get_many::<String>("compile") {
             let vals: Vec<&str> = vals.map(|s| s.as_str()).collect();
-            dsl::Filter::compile(vals[0], vals[1]);
+            or_exit("cannot compile", dsl::Filter::compile(vals[0], vals[1]));
             return;
         }
 
         if let Some(val) = sub.get_one::<String>("load") {
-            f.load_sheet(val);
+            or_exit(val, f.load_sheet(val));
         }
     }
 
@@ -179,11 +190,17 @@ pub fn main() {
             std::process::exit(1);
         };
 
-        f.extend_with(preset.rule_text, dsl::SheetFormat::Plain);
+        or_exit(
+            name,
+            f.extend_with(preset.rule_text, dsl::SheetFormat::Plain),
+        );
     }
 
     if let Some(rule) = matches.get_one::<String>("filter") {
-        f.extend_with(rule, dsl::SheetFormat::Plain);
+        or_exit(
+            "invalid --filter",
+            f.extend_with(rule, dsl::SheetFormat::Plain),
+        );
     }
 
     #[cfg(feature = "x11")]
