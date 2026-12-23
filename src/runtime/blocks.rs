@@ -235,6 +235,10 @@ impl Engine {
                             }
                             break false;
                         }
+                        Truth::Unknown(unknown) if unknown.lost().is_some() => {
+                            self.unjudged.insert(run.event.id);
+                            break false;
+                        }
                         Truth::Unknown(unknown) if unknown.may_be_true => match unknown.next() {
                             Next::Ask(wants) if self.ask_nodes(run, block, &wants) => {}
                             Next::Wait(_) => break true,

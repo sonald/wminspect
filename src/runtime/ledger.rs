@@ -240,6 +240,14 @@ impl Ledger {
                 }
                 return Some(asked);
             }
+            Outcome::NotRecorded => {
+                let answer = Answer {
+                    verdict: Verdict::Abstain,
+                    confidence: None,
+                    model: None,
+                };
+                Ok((State::Unknown(Reason::NotRecorded), answer))
+            }
         };
         match outcome {
             Ok((state, answer)) => {

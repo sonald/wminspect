@@ -2,7 +2,7 @@ use std::convert::AsRef;
 use std::fs::{self, create_dir_all};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::filter::{Action, ActionFuncPair, Filter, FilterItem, parse_rule_text_with_diagnostics};
 use super::v2::{self, Compiled, Diagnostic, Program};
@@ -390,6 +390,16 @@ pub fn summarize_sheet(sheet: &Sheet) -> SheetSummary {
     summary
 }
 
+/// The rules of a session, as a recording keeps them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedRules {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version1: Vec<FilterItem>,
+    /// Their source, brought into the usual form and without comments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version2: Option<String>,
+}
+
 /// Everything the user asked to apply, whatever version it is written in. Version 1 rules
 /// keep working next to version 2 ones: a window has to pass both.
 #[derive(Default)]
@@ -422,6 +432,27 @@ impl RuleSet {
 
     pub fn is_semantic(&self) -> bool {
         !self.programs.is_empty()
+    }
+
+    pub fn save(&self) -> SavedRules {
+        let version1 = self.legacy.rules.iter().map(|rule| FilterItem {
+            action: rule.action,
+            rule: rule.rule.clone(),
+        });
+        let program = v2::merge(self.programs.iter().cloned());
+        SavedRules {
+            version1: version1.collect(),
+            version2: self.is_semantic().then(|| program.to_string()),
+        }
+    }
+
+    pub fn restore(saved: &SavedRules) -> Result<Self, SheetDecodeError> {
+        let mut rules = Self::default();
+        rules.add(Sheet::V1(saved.version1.clone()));
+        if let Some(text) = &saved.version2 {
+            rules.add_text(text)?;
+        }
+        Ok(rules)
     }
 
     /// The version 2 rules as one program.

@@ -163,6 +163,23 @@ impl Monitor {
         }
     }
 
+    /// End it the way a user does, with Ctrl-C. Returns the rest of its output.
+    pub fn interrupt(mut self) -> (ExitStatus, Vec<String>) {
+        let pid = self.child.id().to_string();
+        let sent = Command::new("kill").args(["-INT", &pid]).status().unwrap();
+        assert!(sent.success());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "still running after Ctrl-C");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let rest = self.lines.take().unwrap().iter().collect();
+        (status, rest)
+    }
+
     /// Stop reading and wait for the process to notice, poking it with `nudge`.
     pub fn close_output(mut self, nudge: impl Fn()) -> ExitStatus {
         self.lines = None;

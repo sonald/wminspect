@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use clap::{Arg, Command};
 use tracing::info;
-#[cfg(feature = "x11")]
 use wminspect::core::colorized_output::{ColorizedFormatter, OutputMode};
+use wminspect::core::facts::Sensitivity;
 use wminspect::core::output::emit;
 use wminspect::core::tracing::init_tracing;
 use wminspect::desktop::{DesktopEntry, DesktopIndex};
@@ -97,7 +97,15 @@ fn parse_share(text: &str) -> Result<f64, String> {
         .ok_or_else(|| "a number from 0 to 1".to_string())
 }
 
-#[cfg(feature = "x11")]
+/// Groups of data the user lets out of memory or off the machine.
+fn parse_group(text: &str) -> Result<Sensitivity, String> {
+    use Sensitivity::*;
+    [Basic, Title, Project, Local]
+        .into_iter()
+        .find(|group| group.name() == text)
+        .ok_or_else(|| "use basic, title, project or local".to_string())
+}
+
 fn formatter(matches: &clap::ArgMatches) -> ColorizedFormatter {
     let mut formatter = ColorizedFormatter::new();
     if matches.get_flag("no-color") {
@@ -113,7 +121,7 @@ fn formatter(matches: &clap::ArgMatches) -> ColorizedFormatter {
 /// Options that version 1 knows nothing about. Any of them selects the new runtime, which
 /// evaluates version 1 rules as well.
 #[cfg(feature = "x11")]
-const SEMANTIC_OPTIONS: [&str; 8] = [
+const SEMANTIC_OPTIONS: [&str; 10] = [
     "explain",
     "include-frames",
     "project",
@@ -122,6 +130,8 @@ const SEMANTIC_OPTIONS: [&str; 8] = [
     "bind",
     "pin",
     "provider",
+    "record",
+    "trace-dir",
 ];
 
 #[cfg(feature = "x11")]
@@ -136,8 +146,8 @@ fn semantic_options(
     formatter: ColorizedFormatter,
 ) -> wminspect::driver::Options {
     use wminspect::context::ContextSource;
-    use wminspect::core::facts::{MILLISECOND, Sensitivity};
-    use wminspect::driver::{Options, ProviderChoice};
+    use wminspect::core::facts::MILLISECOND;
+    use wminspect::driver::{Keep, Options, ProviderChoice};
     use wminspect::providers::mock::Script;
     use wminspect::runtime::{Config, ModelPolicy, ViewOptions};
 
@@ -151,6 +161,9 @@ fn semantic_options(
             .get_one::<String>(name)
             .map(std::path::PathBuf::from)
     };
+    if !monitor && given(matches, "trace-dir") {
+        fail("--trace-dir needs --monitor: evidence is a stretch of time".to_string());
+    }
     let provider = matches.get_one::<String>("provider").unwrap();
     let min_confidence = *matches.get_one::<f64>("min-confidence").unwrap();
     let (provider, model) = match provider.split_once(':') {
@@ -207,12 +220,288 @@ fn semantic_options(
             .flatten()
             .copied()
             .collect(),
+        keep: Keep {
+            recording: path("record"),
+            traces: path("trace-dir"),
+            groups: matches
+                .get_many("record-keep")
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect(),
+        },
         printer: wminspect::terminal::Printer::new(
             formatter,
             matches.get_flag("explain"),
             matches.get_flag("num"),
         ),
     }
+}
+
+/// Run a recorded session again. Returns whether it went as recorded.
+fn replay(matches: &clap::ArgMatches, formatter: ColorizedFormatter) -> Result<bool, String> {
+    use wminspect::runtime::replay::Recording;
+
+    let path = std::path::Path::new(matches.get_one::<String>("session").unwrap());
+    let recording = Recording::load(path)?;
+    if !recording.complete {
+        eprintln!("the recording breaks off; the session was not ended in an orderly way");
+    }
+    if matches.get_flag("rejudge") {
+        let mut rules = dsl::RuleSet::default();
+        for file in matches.get_many::<String>("rules").into_iter().flatten() {
+            or_exit(file, rules.add_file(file));
+        }
+        let comparison = recording.rejudge(rules)?;
+        emit(&comparison);
+        let output = match matches.get_one::<String>("output") {
+            Some(output) => std::path::PathBuf::from(output),
+            None => {
+                let candidate = &comparison.candidate;
+                path.with_extension(format!("{candidate}.rejudge.json"))
+            }
+        };
+        comparison
+            .save(&output)
+            .map_err(|err| format!("cannot write {}: {err}", output.display()))?;
+        eprintln!("saved to {}", output.display());
+        return Ok(true);
+    }
+
+    let mut printer =
+        wminspect::terminal::Printer::new(formatter, matches.get_flag("explain"), false);
+    if recording.header.monitor {
+        printer = printer.with_times();
+    }
+    let mut replay = recording.replay()?;
+    let mut steps = 0;
+    while let Some((_, effects)) = replay.step() {
+        steps += 1;
+        match recording.header.monitor {
+            true if steps == 1 => printer.begin(&replay.engine, effects),
+            true => printer.changes(&replay.engine, &effects),
+            false => {}
+        }
+    }
+    if !recording.header.monitor {
+        printer.list(&replay.engine);
+    }
+    match replay.differs_at {
+        None => eprintln!(
+            "{} events in {steps} steps, all as recorded; nothing was asked or done",
+            replay.engine.stats().events
+        ),
+        Some(step) => eprintln!(
+            "step {step} did not turn out as recorded by wminspect {}",
+            recording.header.program
+        ),
+    }
+    Ok(replay.differs_at.is_none())
+}
+
+fn confirmed(matches: &clap::ArgMatches, question: &str) -> bool {
+    use std::io::Write;
+
+    if matches.get_flag("yes") {
+        return true;
+    }
+    eprint!("{question} [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().read_line(&mut answer);
+    matches!(answer.trim(), "y" | "Y" | "yes")
+}
+
+/// Take a correction, or turn the corrections so far into a rule.
+fn teach(matches: &clap::ArgMatches) -> Result<(), String> {
+    use wminspect::runtime::replay::Recording;
+    use wminspect::teach::{Statement, Store, apply, undo};
+
+    let path = |name| {
+        matches
+            .get_one::<String>(name)
+            .map(std::path::PathBuf::from)
+    };
+    if let Some(file) = path("undo") {
+        undo(&file)?;
+        eprintln!("{} is what it was before", file.display());
+        return Ok(());
+    }
+
+    let words = matches.get_many::<String>("what").into_iter().flatten();
+    let (statements, windows): (Vec<_>, Vec<_>) = words.partition(|word| word.contains('='));
+    let [statement] = statements[..] else {
+        return Err("say what is right, for example role=overlay".to_string());
+    };
+    let statement = Statement::parse(statement)?;
+    let xid = match windows[..] {
+        [] => None,
+        [xid] => Some(parse_xid(xid).map_err(|error| format!("{xid}: {error}"))?),
+        _ => return Err("one window at a time".to_string()),
+    };
+    let store = Store::at(path("store"))?;
+    let wanted = matches.get_one::<u32>("apply").copied();
+    if !matches.get_flag("suggest") && wanted.is_none() {
+        return correct(matches, &store, statement, xid);
+    }
+
+    if xid.is_some() {
+        return Err("a suggestion is made from all corrections, not from one window".to_string());
+    }
+    let files = matches.get_many::<String>("holdout").into_iter().flatten();
+    let recordings: Vec<Recording> = files
+        .map(|file| Recording::load(file.as_ref()))
+        .collect::<Result<_, _>>()?;
+    let (candidates, checked) = suggest(&store, &statement, &recordings)?;
+    let Some(wanted) = wanted else { return Ok(()) };
+    let candidate = candidates
+        .get((wanted as usize).wrapping_sub(1))
+        .ok_or_else(|| format!("there is no candidate {wanted}"))?;
+    if !checked {
+        return Err(
+            "not written: nothing but the corrections themselves speaks for it; check it on another session, for example with --holdout SESSION".to_string(),
+        );
+    }
+    let file = path("to").unwrap();
+    let question = format!(
+        "Add `when {candidate} => {};` to decision {} in {}?",
+        statement.value,
+        statement.name,
+        file.display()
+    );
+    if !confirmed(matches, &question) {
+        return Err("nothing was changed".to_string());
+    }
+    let old = apply(&file, &statement, candidate)?;
+    eprintln!(
+        "{} is changed; the version before is {} (teach --undo {})",
+        file.display(),
+        old.display(),
+        file.display()
+    );
+    Ok(())
+}
+
+/// Show what is known about the window, and keep it with the right answer.
+fn correct(
+    matches: &clap::ArgMatches,
+    store: &wminspect::teach::Store,
+    statement: wminspect::teach::Statement,
+    xid: Option<u32>,
+) -> Result<(), String> {
+    use wminspect::core::facts::Fact;
+    use wminspect::runtime::explain::show_fact;
+    use wminspect::runtime::replay::Recording;
+    use wminspect::teach::{Correction, find};
+
+    let event = matches.get_one::<u64>("event").copied();
+    let (session, window, facts) = match (matches.get_one::<String>("session"), xid) {
+        (Some(file), _) => {
+            let recording = Recording::load(file.as_ref())?;
+            let (window, facts) = find(&recording, xid, event)?;
+            (recording.header.session.to_string(), window, facts)
+        }
+        (None, None) => return Err("name a window by its id".to_string()),
+        #[cfg(feature = "x11")]
+        (None, Some(xid)) => wminspect::driver::look(xid)?,
+        #[cfg(not(feature = "x11"))]
+        (None, Some(_)) => return Err("name a recording with --session".to_string()),
+    };
+    let groups = matches
+        .get_many::<Sensitivity>("keep")
+        .into_iter()
+        .flatten();
+    let kept = groups.copied().collect();
+    let correction = Correction::new(session, window, event, statement, &facts, &kept);
+    emit(format!("window {window}"));
+    for (field, observation) in &facts {
+        if field.is_internal() || matches!(observation.fact, Fact::Missing(_)) {
+            continue;
+        }
+        let omitted = match correction.facts.contains_key(field) {
+            true => "",
+            false => "  (will not be saved)",
+        };
+        let fact = show_fact(&observation.fact);
+        emit(format!("  {:<22} {fact}{omitted}", field.name()));
+    }
+    let question = format!("Save {} for this window?", correction.statement);
+    if !confirmed(matches, &question) {
+        return Err("nothing was saved".to_string());
+    }
+    store
+        .add(&correction)
+        .map_err(|err| format!("{}: {err}", store.path().display()))?;
+    eprintln!("saved to {}", store.path().display());
+    Ok(())
+}
+
+/// Print conditions made from the corrections and how they do on other sessions. Returns
+/// them, and whether there was another session.
+fn suggest(
+    store: &wminspect::teach::Store,
+    statement: &wminspect::teach::Statement,
+    recordings: &[wminspect::runtime::replay::Recording],
+) -> Result<(Vec<wminspect::teach::Candidate>, bool), String> {
+    use wminspect::core::facts::FieldId;
+    use wminspect::runtime::explain::show_fact;
+    use wminspect::teach::{Sample, Split, check, suggest};
+
+    let split = Split::new(store.load()?, statement, recordings);
+    let candidates = suggest(&split.training, statement);
+    if candidates.is_empty() {
+        return Err(format!(
+            "the corrections in {} suggest no condition for {statement}",
+            store.path().display()
+        ));
+    }
+    let labelled = split.samples.iter().filter(|sample| sample.value.is_some());
+    let (all, labelled) = (split.samples.len(), labelled.count());
+    if split.held_out.is_empty() {
+        eprintln!("all corrections are from one session, so nothing is left to check against");
+    } else {
+        eprintln!(
+            "checked on {all} windows of {} other session(s), {labelled} of them corrected",
+            split.held_out.len()
+        );
+    }
+    let describe = |sample: &Sample| {
+        let fact = |field| sample.facts.get(&field).map(|found| show_fact(&found.fact));
+        format!(
+            "{} in session {}, class {}, override_redirect {}",
+            sample.window,
+            sample.session,
+            fact(FieldId::WmClass).unwrap_or_default(),
+            fact(FieldId::OverrideRedirect).unwrap_or_default()
+        )
+    };
+    for (number, candidate) in candidates.iter().enumerate() {
+        emit(format!(
+            "{}. {candidate} => {}",
+            number + 1,
+            statement.value
+        ));
+        let score = check(candidate, statement, &split.samples);
+        emit(format!(
+            "   from {} correction(s); {} right, {} missed, {} wrong, {} matches nobody has judged",
+            candidate.from,
+            score.hits,
+            score.missed.len(),
+            score.wrong.len(),
+            score.unknown.len()
+        ));
+        for (what, samples) in [
+            ("missed", &score.missed),
+            ("wrong", &score.wrong),
+            ("not judged", &score.unknown),
+        ] {
+            for sample in samples.iter().take(5) {
+                emit(format!("   {what}: {}", describe(sample)));
+            }
+        }
+    }
+    // Without a corrected window there is no telling what is missed.
+    Ok((candidates, labelled > 0))
 }
 
 pub fn main() {
@@ -287,6 +576,16 @@ pub fn main() {
             Arg::new("deadline").long("deadline").value_name("TIME").default_value("10s")
                 .help("When a single query stops waiting for answers").value_parser(parse_time),
         ])
+        .next_help_heading("Files (nothing is written unless asked for; rules cannot do that)")
+        .args(&[
+            Arg::new("record").long("record").value_name("FILE")
+                .help("Keep the session in a new file, for `wminspect replay`"),
+            Arg::new("trace-dir").long("trace-dir").value_name("DIR")
+                .help("Save the evidence that rules gather with capture and save_trace"),
+            Arg::new("record-keep").long("record-keep").value_name("GROUPS")
+                .help("Texts these files may contain: title,project,local\n(others are replaced by tokens)")
+                .value_delimiter(',').value_parser(parse_group).action(clap::ArgAction::Append),
+        ])
         .next_help_heading(None::<&str>)
         .subcommand(
             Command::new("monitor")
@@ -301,6 +600,60 @@ pub fn main() {
                     Arg::new("json").long("json")
                         .help("Emit every indexed field as JSON").action(clap::ArgAction::SetTrue),
                 ),
+        )
+        .subcommand(
+            Command::new("replay")
+                .about("Run a recorded session again")
+                .long_about("Feeds a recording made with --record to the rules it was made with and prints what\nthey did, or compares that with other rules. Nothing is asked of a model and nothing\nis done outside: answers come from the recording or not at all.")
+                .args(&[
+                    Arg::new("session").value_name("SESSION").required(true)
+                        .help("The recording"),
+                    Arg::new("explain").long("explain")
+                        .help("Show the reasons along with every window")
+                        .action(clap::ArgAction::SetTrue),
+                    Arg::new("rejudge").long("rejudge").requires("rules")
+                        .help("Compare with what the rules given with --rules would have done")
+                        .action(clap::ArgAction::SetTrue),
+                    Arg::new("rules").short('r').long("rules").value_name("FILE").requires("rejudge")
+                        .help("Rules to compare with; can be repeated").action(clap::ArgAction::Append),
+                    Arg::new("output").long("output").value_name("FILE").requires("rejudge")
+                        .help("Where to save the comparison as JSON\n(default: next to the recording)"),
+                ]),
+        )
+        .subcommand(
+            Command::new("teach")
+                .about("Tell what a window is, and make rules from that")
+                .long_about("Saves what is known about a window together with the right result of a decision, as in\n`wminspect teach 0x3400021 role=overlay`. Repeated corrections suggest a condition, which\nis checked on other sessions before you may add it to a rule file.")
+                .args(&[
+                    Arg::new("what").value_names(["XID", "DECISION=VALUE"]).num_args(1..=2)
+                        .required_unless_present("undo")
+                        .help("The window and what it is"),
+                    Arg::new("session").long("session").value_name("FILE")
+                        .help("Take the window from a recording instead of the running session"),
+                    Arg::new("event").long("event").value_name("ID").requires("session")
+                        .help("The event it is about; needed when the window is gone or its id was reused")
+                        .value_parser(clap::value_parser!(u64)),
+                    Arg::new("keep").long("keep").value_name("GROUPS")
+                        .help("Texts to save with the correction: title,project,local")
+                        .value_delimiter(',').value_parser(parse_group).action(clap::ArgAction::Append),
+                    Arg::new("suggest").long("suggest")
+                        .help("Show conditions that fit the corrections so far")
+                        .action(clap::ArgAction::SetTrue),
+                    Arg::new("holdout").long("holdout").value_name("FILE")
+                        .help("Check them on this recording and learn nothing from it; can be repeated\n(default: the session corrected last)")
+                        .action(clap::ArgAction::Append),
+                    Arg::new("apply").long("apply").value_name("NUMBER").requires("to")
+                        .help("Add a suggested condition to a rule file")
+                        .value_parser(clap::value_parser!(u32)),
+                    Arg::new("to").long("to").value_name("FILE").requires("apply")
+                        .help("The rule file that has the decision"),
+                    Arg::new("undo").long("undo").value_name("FILE").exclusive(true)
+                        .help("Take the latest addition to a rule file back"),
+                    Arg::new("store").long("store").value_name("FILE")
+                        .help("Where corrections are kept\n(default: wminspect/corrections.jsonl in the user's data directory)"),
+                    Arg::new("yes").short('y').long("yes")
+                        .help("Do not ask back").action(clap::ArgAction::SetTrue),
+                ]),
         )
         .subcommand(
             Command::new("sheet")
@@ -364,6 +717,25 @@ pub fn main() {
 
     if let Some(sub) = matches.subcommand_matches("apps") {
         list_apps(sub.get_flag("json"));
+        return;
+    }
+
+    if let Some(sub) = matches.subcommand_matches("replay") {
+        match replay(sub, formatter(&matches)) {
+            Ok(true) => return,
+            Ok(false) => std::process::exit(1),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if let Some(sub) = matches.subcommand_matches("teach") {
+        if let Err(error) = teach(sub) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
         return;
     }
 

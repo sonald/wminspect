@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use crate::core::colorized_output::{ColorizedFormatter, OutputMode};
 use crate::core::facts::{
-    EventId, Fact, FieldId, MILLISECOND, Micros, Observation, Value, WindowEvent, WindowKey,
-    format_duration,
+    EventId, Fact, FieldId, MILLISECOND, Micros, Observation, SECOND, Value, WindowEvent,
+    WindowKey, format_duration,
 };
 use crate::core::output::emit;
 use crate::runtime::{Action, ActionKind, Effect, Engine, Evidence, Label, Place, Row, State};
@@ -22,6 +22,9 @@ pub struct Printer {
     explain: bool,
     /// Number the lines of a monitor.
     numbers: bool,
+    times: bool,
+    now: Micros,
+    event: EventId,
     line: u64,
     printed: BTreeMap<WindowKey, Row>,
     moving: BTreeMap<WindowKey, Micros>,
@@ -33,6 +36,9 @@ impl Printer {
             format,
             explain,
             numbers,
+            times: false,
+            now: 0,
+            event: 0,
             line: 0,
             printed: BTreeMap::new(),
             moving: BTreeMap::new(),
@@ -74,8 +80,23 @@ impl Printer {
             .collect();
     }
 
+    /// The whole view, and what else happened up to now.
+    pub fn begin(&mut self, engine: &Engine, mut effects: Vec<Effect>) {
+        self.list(engine);
+        // The list has just been printed, so only the rest is news.
+        effects.retain(|effect| !matches!(effect, Effect::Show(_) | Effect::Hide(_)));
+        self.changes(engine, &effects);
+    }
+
+    /// Say when things happened: the time since the start and the latest event.
+    pub fn with_times(mut self) -> Self {
+        self.times = true;
+        self
+    }
+
     /// What has changed since the last time.
     pub fn changes(&mut self, engine: &Engine, effects: &[Effect]) {
+        (self.now, self.event) = (engine.now(), engine.event());
         for effect in effects {
             match effect {
                 Effect::Show(row) => self.show(engine, row),
@@ -150,12 +171,16 @@ impl Printer {
     }
 
     fn print(&mut self, text: String) {
+        let mut line = String::new();
         if self.numbers {
             self.line += 1;
-            emit(format!("{} {text}", self.line));
-        } else {
-            emit(text);
+            line += &format!("{} ", self.line);
         }
+        if self.times {
+            let seconds = self.now as f64 / SECOND as f64;
+            line += &format!("{seconds:.3}s #{} ", self.event);
+        }
+        emit(line + &text);
     }
 
     fn row(&self, mark: &str, row: &Row) -> String {
@@ -201,11 +226,7 @@ impl Printer {
             Some(title) => format!("{key} {title}"),
             None => key.to_string(),
         };
-        let what = match &action.kind {
-            ActionKind::Highlight => "highlight",
-            ActionKind::Pin => "pin",
-            ActionKind::Evidence(_) => "evidence",
-        };
+        let what = action.kind.name();
         let mut line = format!("! {what} {} (event {})", action.on.name(), action.event);
         if let Some((key, title)) = &action.previous {
             line += &format!(" {} ->", window(key, title));

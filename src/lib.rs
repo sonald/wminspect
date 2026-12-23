@@ -6,6 +6,7 @@ pub mod driver;
 pub mod dsl;
 pub mod providers;
 pub mod runtime;
+pub mod teach;
 pub mod terminal;
 
 #[cfg(feature = "gui")]

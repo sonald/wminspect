@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 
 use crate::core::facts::{
-    EventKind, Facts, FieldId, Observation, Value, WindowEvent, WindowKey, merge_facts,
+    EventKind, Fact, Facts, FieldId, Observation, Reason, Value, WindowEvent, WindowKey,
+    merge_facts,
 };
 use crate::core::types::{Attributes, Geometry, MapState, Window};
 use crate::dsl::Filter;
@@ -90,6 +91,12 @@ impl LegacyRules {
         }
     }
 
+    /// Replace the verdicts in a recorded event.
+    pub fn annotate_again(&mut self, event: &mut WindowEvent) {
+        event.facts.retain(|field, _| !field.is_internal());
+        self.annotate(event);
+    }
+
     /// Add the verdict to an event that may have changed it.
     pub fn annotate(&mut self, event: &mut WindowEvent) {
         let Some(key) = event.window else { return };
@@ -109,6 +116,11 @@ impl LegacyRules {
             return;
         }
         let window = as_window(key, facts);
+        // Version 1 knows no unknown, so without the title there is no verdict at all.
+        let redacted = matches!(
+            facts.get(&FieldId::WindowTitle).map(|title| &title.fact),
+            Some(Fact::Known(Value::Redacted(_)))
+        );
         let verdicts = [
             (
                 self.kinds.filters,
@@ -125,10 +137,12 @@ impl LegacyRules {
             .into_iter()
             .filter(|(wanted, ..)| *wanted)
             .map(|(_, field, holds)| {
-                (
-                    field,
-                    Observation::known(Value::Bool(holds), NAME, event.at),
-                )
+                let verdict = if redacted {
+                    Observation::missing(Reason::Redacted, NAME, event.at)
+                } else {
+                    Observation::known(Value::Bool(holds), NAME, event.at)
+                };
+                (field, verdict)
             })
             .collect();
         merge_facts(facts, &verdicts);

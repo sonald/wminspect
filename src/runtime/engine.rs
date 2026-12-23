@@ -129,6 +129,8 @@ pub struct Engine {
     /// Conditions of event blocks that hold for a window and have acted on it.
     pub(super) latched: HashSet<(usize, usize, Option<WindowKey>)>,
     pub(super) collections: Vec<Collection>,
+    /// Events whose blocks a recording does not tell enough about.
+    pub(super) unjudged: BTreeSet<EventId>,
     pub(super) effects: Vec<Effect>,
 }
 
@@ -154,6 +156,7 @@ impl Engine {
             last_run: 0,
             latched: HashSet::new(),
             collections: Vec::new(),
+            unjudged: BTreeSet::new(),
             effects: Vec::new(),
         }
     }
@@ -168,6 +171,11 @@ impl Engine {
 
     pub fn now(&self) -> Micros {
         self.now
+    }
+
+    /// The latest event it has seen.
+    pub fn event(&self) -> EventId {
+        self.event
     }
 
     /// Take in what happened up to `now`, then bring everything it concerns up to date.
@@ -289,7 +297,7 @@ impl Engine {
             }
             Input::Bind { window, project } => {
                 let fact = match project {
-                    Some(name) => Observation::known(Value::str(name), "bound by hand", self.now),
+                    Some(name) => Observation::known(name, "bound by hand", self.now),
                     None => Observation::missing(Reason::NotSet, "not bound", self.now),
                 };
                 if let Some(window) = self.windows.get_mut(&window) {
@@ -1059,6 +1067,9 @@ mod tests {
     use super::*;
     use crate::core::facts::{MILLISECOND, SECOND};
     use crate::dsl::v2::{check, parse};
+    use crate::runtime::record::{FORMAT, Header, Recorder, Redactor};
+    use crate::runtime::replay::Recording;
+    use std::sync::Mutex;
 
     const RULES: &str = r#"version 2;
         enum Role { application, dialog, other }
@@ -1102,8 +1113,11 @@ mod tests {
 
     fn random_input(random: &mut Random, world: &mut World, at: Micros) -> Option<Input> {
         let known = |field, value| (field, Observation::known(value, "test", at));
-        let titles = ["a", "b", "c", "Save?"];
-        let title = Value::str(titles[random.below(4) as usize]);
+        // The last two are the same to a model, which gets to see shortened texts.
+        let long = "x".repeat(450);
+        let titles = ["secret-a", "secret-b", "c secret", "Save?"].map(str::to_string);
+        let titles = [&titles[..], &[format!("{long}1"), format!("{long}2")]].concat();
+        let title = Value::str(titles[random.below(6) as usize].as_str());
         let window = (!world.windows.is_empty())
             .then(|| world.windows[random.below(world.windows.len() as u64) as usize]);
         let mut event = |kind, window, facts| {
@@ -1171,8 +1185,12 @@ mod tests {
                 )
             }
             9 => {
-                let name = Value::str(["p", "q"][random.below(2) as usize]);
-                let facts = Facts::from([known(FieldId::ProjectName, name)]);
+                let name = Value::str(["p-secret", "q"][random.below(2) as usize]);
+                let topics = Value::Set(vec!["secret topic".to_string(); random.below(2) as usize]);
+                let facts = Facts::from([
+                    known(FieldId::ProjectName, name),
+                    known(FieldId::ProjectTopics, topics),
+                ]);
                 Some(Input::Context(if random.below(3) == 0 {
                     Facts::new()
                 } else {
@@ -1181,7 +1199,7 @@ mod tests {
             }
             10 => Some(Input::Bind {
                 window: window?,
-                project: (random.below(2) == 0).then(|| "p".to_string()),
+                project: (random.below(2) == 0).then(|| Value::str("p-secret")),
             }),
             11 => Some(Input::Pin {
                 window: window?,
@@ -1229,13 +1247,13 @@ mod tests {
         open: Vec<Request>,
     }
 
-    /// Working out only what a change concerns must give what working out everything
-    /// would, and the same inputs must give the same effects.
-    #[test]
-    fn incremental_evaluation_misses_nothing() {
-        let program = check::compile(&parse(RULES).unwrap()).unwrap_or_else(|e| panic!("{e:#?}"));
-        let program = Arc::new(program);
-        let config = Config {
+    fn program(rules: &str) -> Arc<Compiled> {
+        let program = check::compile(&parse(rules).unwrap());
+        Arc::new(program.unwrap_or_else(|errors| panic!("{errors:#?}")))
+    }
+
+    fn config() -> Config {
+        Config {
             model: Some(ModelPolicy {
                 provider: "mock".into(),
                 model: "m".into(),
@@ -1245,7 +1263,14 @@ mod tests {
             budget: 150,
             request_timeout: 2 * SECOND,
             ..Default::default()
-        };
+        }
+    }
+
+    /// Working out only what a change concerns must give what working out everything
+    /// would, and the same inputs must give the same effects.
+    #[test]
+    fn incremental_evaluation_misses_nothing() {
+        let (program, config) = (program(RULES), config());
         let mut seen = Stats::default();
         for seed in 0..12 {
             let mut random = Random(seed);
@@ -1296,5 +1321,98 @@ mod tests {
         // The runs have to reach the interesting corners to mean anything.
         let corners = [seen.late, seen.cache_hits, seen.cancelled, seen.overloaded];
         assert!(corners.iter().all(|&count| count > 5), "{seen:?}");
+    }
+
+    #[derive(Clone, Default)]
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Without its texts a session still goes the same way, down to the last effect.
+    #[test]
+    fn a_redacted_recording_replays_exactly() {
+        let rules = format!(
+            "{RULES}
+            rule named {{ match window.title=\"secret-*\"; action highlight; }}
+            rule same {{ match window.title=session.active.title; action pin; }}
+            rule topical {{ match has(context.project.topics, \"secret topic\"); action pin; }}
+            on active_window_changed {{ when previous.title=\"*x1\" {{ highlight(current); }} }}"
+        );
+        let mut saved = crate::dsl::RuleSet::default();
+        saved.add_text(&rules).unwrap();
+        for seed in 100..108 {
+            for kept in [[].into(), [Sensitivity::Title].into()] {
+                let full = !BTreeSet::is_empty(&kept);
+                let program = program(&rules);
+                let file = Shared::default();
+                let header = Header {
+                    format: FORMAT,
+                    program: String::new(),
+                    session: 1,
+                    monitor: true,
+                    kept: kept.clone(),
+                    rules: saved.save(),
+                    fingerprint: program.fingerprint.clone(),
+                    config: config(),
+                    context: String::new(),
+                };
+                let redactor = Arc::new(Redactor::new(program.clone(), kept));
+                let mut recorder =
+                    Recorder::new(file.clone(), redactor, header, &Facts::new()).unwrap();
+                let mut random = Random(seed);
+                let mut world = World::default();
+                let mut engine = Engine::new(program, config());
+                let (mut now, mut effects) = (0, 0);
+                for step in 0..300 {
+                    now += random.below(800) * MILLISECOND;
+                    if random.below(4) == 0 {
+                        now = engine.next_wake().unwrap_or(now).max(now);
+                    }
+                    let mut inputs = vec![Input::Observing; usize::from(step == 0)];
+                    for _ in 0..=random.below(3) {
+                        inputs.extend(random_input(&mut random, &mut world, now));
+                    }
+                    recorder.before(now, &inputs);
+                    let more = engine.step(now, inputs);
+                    recorder.after(&engine, &more);
+                    for effect in &more {
+                        if let Effect::Ask(request) = effect {
+                            world.open.push(request.clone());
+                        }
+                    }
+                    effects += more.len();
+                }
+                recorder.end(&engine);
+
+                let text = String::from_utf8(file.0.lock().unwrap().clone()).unwrap();
+                let (header, body) = text.split_once('\n').unwrap();
+                // Patterns of the rules are quoted next to their outcomes.
+                assert!(header.contains("secret-*"));
+                for secret in ["\"secret-a", "secret-b", "c secret", "p-secret", "xxxx"] {
+                    let title = !secret.starts_with('p');
+                    assert_eq!(body.contains(secret), full && title, "{secret} {full}");
+                }
+                assert!(body.contains("{\"snapshot\":"));
+                let recording = Recording::read(text.as_bytes()).unwrap();
+                assert!(recording.complete);
+                for _ in 0..2 {
+                    let (mut replay, mut replayed) = (recording.replay().unwrap(), 0);
+                    while let Some((_, more)) = replay.step() {
+                        replayed += more.len();
+                    }
+                    assert_eq!(replay.differs_at, None, "seed {seed}");
+                    assert_eq!(replayed, effects);
+                    assert_eq!(replay.engine.stats(), engine.stats());
+                }
+            }
+        }
     }
 }

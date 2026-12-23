@@ -17,7 +17,7 @@ clap = "4.6"
 owo-colors = "4"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 # Frozen on purpose: v1 `.bin` sheets are bincode 1.x bytes and have to stay readable.
 bincode = "1.3"
 thiserror = "2"

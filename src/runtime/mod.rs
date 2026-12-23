@@ -22,6 +22,8 @@ pub mod history;
 pub mod ledger;
 pub mod legacy;
 pub mod logic;
+pub mod record;
+pub mod replay;
 pub mod scene;
 pub mod session;
 
@@ -42,7 +44,7 @@ pub enum Input {
     /// The user ties one window to a project, or takes that back.
     Bind {
         window: WindowKey,
-        project: Option<String>,
+        project: Option<Value>,
     },
     /// The user pins one window by hand.
     Pin {
@@ -133,6 +135,8 @@ pub enum Outcome {
     Failed(ProviderError),
     /// Cancelled before it was sent.
     Cancelled,
+    /// Asked of a recording, which has no answer to this question.
+    NotRecorded,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -302,6 +306,16 @@ pub enum ActionKind {
     Highlight,
     Pin,
     Evidence(Evidence),
+}
+
+impl ActionKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            ActionKind::Highlight => "highlight",
+            ActionKind::Pin => "pin",
+            ActionKind::Evidence(_) => "evidence",
+        }
+    }
 }
 
 /// The events of one stretch of time, before any filtering.

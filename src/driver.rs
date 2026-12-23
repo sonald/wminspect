@@ -2,10 +2,11 @@
 //! that calls [`run`]) owns everything that is known, and answers, new desktop entries and
 //! a changed context file arrive over the same channel as the events.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
@@ -14,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use notify::{RecursiveMode, Watcher};
 
 use crate::context::ContextSource;
-use crate::core::facts::Micros;
+use crate::core::facts::{Facts, Micros, Sensitivity, Value, WindowEvent, WindowKey};
+use crate::desktop::index::fnv1a;
 use crate::desktop::watch::watch;
 use crate::desktop::{AppLinker, DesktopIndex, data_dirs, message_locales};
 use crate::dsl::RuleSet;
@@ -22,7 +24,8 @@ use crate::platform::collector::Collector;
 use crate::platform::x11::XServer;
 use crate::providers::mock::{MockProvider, Script};
 use crate::providers::{DecisionProvider, Deliver};
-use crate::runtime::{Completion, Config, Effect, Input, News, Session};
+use crate::runtime::record::{FORMAT, Header, Recorder, Redactor, Traces, create_private};
+use crate::runtime::{ActionKind, Completion, Config, Effect, Input, News, Session};
 use crate::terminal::Printer;
 
 /// Who answers questions.
@@ -45,7 +48,47 @@ pub struct Options {
     /// Windows the user ties to a project.
     pub binds: Vec<(u32, String)>,
     pub pins: Vec<u32>,
+    pub keep: Keep,
     pub printer: Printer,
+}
+
+/// What the user wants to have in files.
+#[derive(Debug, Clone, Default)]
+pub struct Keep {
+    pub recording: Option<PathBuf>,
+    /// Where event blocks may leave their evidence.
+    pub traces: Option<PathBuf>,
+    /// Groups of texts that may be written down as they are.
+    pub groups: BTreeSet<Sensitivity>,
+}
+
+/// One window as it is now, for a correction. The name of the desktop session comes with
+/// it: windows of the same session are not independent of each other.
+pub fn look(xid: u32) -> Result<(String, WindowKey, Facts), String> {
+    let server = XServer::connect(None).map_err(|err| err.to_string())?;
+    let host = rustix::system::uname();
+    let index = Arc::new(DesktopIndex::from_env());
+    let linker = AppLinker::new(index, host.nodename().to_string_lossy());
+    let mut state = Session::new(RuleSet::default(), Config::default(), linker, None)
+        .map_err(|error| error.to_string())?;
+    let (_, snapshot) = Collector::start(Arc::new(server), 0);
+    state.step(0, vec![News::Events(snapshot)]);
+    let engine = &state.engine;
+    let key = engine.key_of(xid).ok_or_else(|| {
+        format!(
+            "there is no window 0x{xid:x}; if it is gone, name an event of a recording with --session and --event"
+        )
+    })?;
+    let session: Vec<String> = [
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok(),
+        std::env::var("XDG_SESSION_ID").ok(),
+        std::env::var("DISPLAY").ok(),
+    ]
+    .into_iter()
+    .map(Option::unwrap_or_default)
+    .collect();
+    let session = format!("desktop-{:016x}", fnv1a(session.join("\n").as_bytes()));
+    Ok((session, key, engine.facts(key).unwrap().clone()))
 }
 
 /// What the state thread waits for.
@@ -75,33 +118,49 @@ pub fn run(mut options: Options) -> Result<(), String> {
     let host = rustix::system::uname();
     let linker = AppLinker::new(index.clone(), host.nodename().to_string_lossy());
     let provider = start_provider(&options.provider, &sender);
-    let mut state = Session::new(options.rules, options.config, linker, provider)
+    let rules = options.rules.save();
+    let mut state = Session::new(options.rules, options.config.clone(), linker, provider)
         .map_err(|error| error.to_string())?;
 
     let (collector, snapshot) = Collector::start(Arc::new(server), session);
     let clock = Clock(collector.started());
+    let by_hand = by_hand(&snapshot, &options.binds, &options.pins)?;
+    let program = state.engine.program().clone();
+    let header = Header {
+        format: FORMAT,
+        program: env!("CARGO_PKG_VERSION").to_string(),
+        session,
+        monitor: options.monitor,
+        kept: options.keep.groups.clone(),
+        rules,
+        fingerprint: program.fingerprint.clone(),
+        config: options.config,
+        context: String::new(),
+    };
+    let redactor = Arc::new(Redactor::new(program, options.keep.groups.clone()));
+    let traces = keep(&mut state, &options.keep, redactor, header, &context)?;
+
+    // All in one step, so that the first list is about one moment.
     let mut news = vec![News::Events(snapshot)];
     if !options.context.is_empty() {
         news.push(News::Input(Input::Context(context)));
     }
+    news.extend(by_hand.into_iter().map(News::Input));
     if options.monitor {
         news.push(News::Input(Input::Observing));
     }
-    let mut effects = state.step(clock.now(), news);
-    effects.extend(by_hand(&mut state, &clock, &options.binds, &options.pins)?);
+    let effects = state.step(clock.now(), news);
 
     if !options.monitor {
         wait_for_answers(&mut state, &clock, &receiver, options.deadline);
         options.printer.list(&state.engine);
+        state.end();
         report(&state, false);
         return Ok(());
     }
 
     // The first list shows what is known now; whatever is still open follows.
-    options.printer.list(&state.engine);
-    options
-        .printer
-        .changes(&state.engine, &without_rows(effects));
+    options.printer.begin(&state.engine, effects);
     let _index_watcher = watch_index(&index, sender.clone());
     let _context_watcher = watch_context(&options.context, sender.clone());
     let stop = sender.clone();
@@ -123,7 +182,9 @@ pub fn run(mut options: Options) -> Result<(), String> {
         &receiver,
         &mut options.printer,
         &options.context,
+        traces.as_ref(),
     );
+    state.end();
     let _ = stop_collector.write_all(&[0]);
     let _ = collecting.join();
     report(&state, true);
@@ -158,34 +219,87 @@ fn start_provider(
     }
 }
 
-/// Apply `--bind` and `--pin`, which name windows by id.
-fn by_hand(
+/// Say what will be written where, then open the files.
+fn keep(
     state: &mut Session,
-    clock: &Clock,
+    keep: &Keep,
+    redactor: Arc<Redactor>,
+    header: Header,
+    context: &Facts,
+) -> Result<Option<Traces>, String> {
+    if keep.recording.is_none() && keep.traces.is_none() {
+        return Ok(None);
+    }
+    if let Some(path) = &keep.recording {
+        eprintln!("recording to {}, readable by you only", path.display());
+    }
+    if let Some(directory) = &keep.traces {
+        eprintln!(
+            "evidence goes to {}, readable by you only",
+            directory.display()
+        );
+    }
+    eprintln!("{}", redactor.describe());
+    let session = header.session;
+    if let Some(path) = &keep.recording {
+        let failed = |err| format!("cannot record to {}: {err}", path.display());
+        let file = create_private(path).map_err(failed)?;
+        let recorder = Recorder::new(file, redactor.clone(), header, context).map_err(failed)?;
+        state.record(recorder);
+    }
+    let Some(directory) = keep.traces.clone() else {
+        return Ok(None);
+    };
+    std::fs::create_dir_all(&directory)
+        .map_err(|err| format!("cannot create {}: {err}", directory.display()))?;
+    Ok(Some(Traces {
+        directory,
+        redactor,
+        session,
+    }))
+}
+
+/// `--bind` and `--pin` name windows by id.
+fn by_hand(
+    snapshot: &[WindowEvent],
     binds: &[(u32, String)],
     pins: &[u32],
-) -> Result<Vec<Effect>, String> {
-    let find = |xid: u32| {
-        let key = state.engine.key_of(xid);
-        key.ok_or_else(|| format!("there is no window 0x{xid:x}"))
+) -> Result<Vec<Input>, String> {
+    let find = |xid: u32| -> Result<WindowKey, String> {
+        let mut keys = snapshot.iter().filter_map(|event| event.window);
+        keys.find(|key| key.xid == xid)
+            .ok_or_else(|| format!("there is no window 0x{xid:x}"))
     };
-    let mut news = Vec::new();
+    let mut inputs = Vec::new();
     for (xid, project) in binds {
-        news.push(News::Input(Input::Bind {
+        inputs.push(Input::Bind {
             window: find(*xid)?,
-            project: Some(project.clone()),
-        }));
+            project: Some(Value::str(project.as_str())),
+        });
     }
     for xid in pins {
-        news.push(News::Input(Input::Pin {
+        inputs.push(Input::Pin {
             window: find(*xid)?,
             on: true,
-        }));
+        });
     }
-    if news.is_empty() {
-        return Ok(Vec::new());
+    Ok(inputs)
+}
+
+/// The one thing rules can do outside this process, and only where the user said.
+fn save_evidence(traces: &Traces, effects: &[Effect]) {
+    for effect in effects {
+        let Effect::Act(action) = effect else {
+            continue;
+        };
+        if !matches!(action.kind, ActionKind::Evidence(_)) {
+            continue;
+        }
+        match traces.save(action) {
+            Ok(path) => eprintln!("evidence saved to {}", path.display()),
+            Err(err) => eprintln!("evidence for event {} is lost: {err}", action.event),
+        }
     }
-    Ok(state.step(clock.now(), news))
 }
 
 /// Take in answers until none is missing or time is up.
@@ -215,6 +329,7 @@ fn follow(
     receiver: &Receiver<Message>,
     printer: &mut Printer,
     context: &ContextSource,
+    traces: Option<&Traces>,
 ) -> Result<(), String> {
     loop {
         let wakes = [state.engine.next_wake(), printer.next_wake()];
@@ -252,18 +367,13 @@ fn follow(
         }
         let effects = state.step(clock.now(), news);
         printer.changes(&state.engine, &effects);
+        if let Some(traces) = traces {
+            save_evidence(traces, &effects);
+        }
         if let Some(result) = end {
             return result;
         }
     }
-}
-
-/// The list has just been printed, so only the rest is news.
-fn without_rows(effects: Vec<Effect>) -> Vec<Effect> {
-    effects
-        .into_iter()
-        .filter(|effect| !matches!(effect, Effect::Show(_) | Effect::Hide(_)))
-        .collect()
 }
 
 fn watch_index(index: &DesktopIndex, sender: Sender<Message>) -> Option<impl Watcher + use<>> {

@@ -252,8 +252,9 @@ fn a_monitor_shows_facts_first_and_answers_when_they_come() {
     let window = display.client.open(&dialog("Save changes?"));
     let id = format!("0x{window:x}(Save changes?)");
     let seen = monitor.read_until("the answer", |line| line.contains("role=dialog"));
-    assert!(seen[0].starts_with(&format!("+ {id}")), "{seen:#?}");
-    assert!(!seen[0].contains("role=dialog"));
+    // The window may be noticed a moment before its title is set.
+    let facts = seen.iter().find(|line| line.contains(&id)).unwrap();
+    assert!(!facts.contains("role=dialog"), "{seen:#?}");
     assert!(seen.last().unwrap().starts_with(&format!(">>> ~ {id}")));
 
     // Dragging prints one line, where the window came to rest.
@@ -427,4 +428,261 @@ fn a_dialog_that_flashes_by_is_kept_as_evidence() {
     );
     assert!(text.contains("kind=error_dialog"), "{text}");
     assert!(text.contains(&format!("create 0x{window:x}#1")), "{text}");
+}
+
+/// Run without any X server, which is how recordings are worked with.
+fn offline(files: &Files, args: &[&str]) -> (bool, String, String) {
+    let output = assert_cmd::Command::new(env!("CARGO_BIN_EXE_wminspect"))
+        .env("DISPLAY", ":nowhere")
+        .env("XDG_DATA_HOME", files.path("data"))
+        .args(args)
+        .output()
+        .unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (
+        output.status.success(),
+        text(output.stdout),
+        text(output.stderr),
+    )
+}
+
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn a_recorded_session_replays_the_same_every_time() {
+    let Some(display) = TestDisplay::start() else {
+        return;
+    };
+    let files = Files::new();
+    let rules = files.rules(
+        r#"role=dialog: highlight;
+        on destroy { when role=dialog { save_trace(); } }"#,
+    );
+    let mock = files.mock(
+        r#"{"replies": [
+            {"contains": "Save", "answer": "dialog", "delay_ms": 50},
+            {"answer": "other", "delay_ms": 50}
+        ]}"#,
+    );
+    let recording = files.path("session.jsonl").display().to_string();
+    let traces = files.path("traces");
+    let trace_dir = traces.display().to_string();
+    display.client.open(&dialog("secret plans"));
+    let args = ["-m", "-r", &rules, "--provider", &mock];
+    let keep = ["--record", &recording, "--trace-dir", &trace_dir];
+    let monitor = display.monitor(&[&args[..], &keep].concat());
+    monitor.read_until("the first answer", |line| line.contains("role=other"));
+    let window = display.client.open(&dialog("Save secret plans?"));
+    monitor.read_until("the answer", |line| line.contains("role=dialog"));
+    display.client.destroy(window);
+    let live = monitor.read_until("the trace", |line| line.contains("destroy 0x"));
+    assert!(live.join("\n").contains("secret plans"));
+    let (status, _) = monitor.interrupt();
+    assert!(status.success());
+
+    // Neither file gives the titles away, and nobody else can read them.
+    let trace: Vec<_> = fs::read_dir(&traces).unwrap().flatten().collect();
+    assert_eq!(trace.len(), 1, "{trace:?}");
+    for path in [files.path("session.jsonl"), trace[0].path()] {
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("secret"), "{text}");
+        assert!(text.contains("redacted"));
+        assert_eq!(mode(&path), 0o600);
+    }
+
+    let (ok, first, errors) = offline(&files, &["replay", &recording]);
+    assert!(ok, "{errors}");
+    assert!(errors.contains("all as recorded; nothing was asked or done"));
+    for part in [
+        "role=dialog",
+        "role=other",
+        "! evidence destroy",
+        "<redacted",
+    ] {
+        assert!(first.contains(part), "no {part:?} in {first}");
+    }
+    let (_, second, _) = offline(&files, &["replay", &recording]);
+    assert_eq!(first, second);
+    let (ok, explained, _) = offline(&files, &["replay", &recording, "--explain"]);
+    assert!(
+        ok && explained.contains("request 2, mock/script"),
+        "{explained}"
+    );
+    assert_eq!(fs::read_dir(&traces).unwrap().count(), 1);
+
+    // An existing file is not written over.
+    let again = display
+        .wminspect()
+        .args(["-r", &rules, "--record", &recording])
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+    assert!(
+        String::from_utf8(again.stderr)
+            .unwrap()
+            .contains("cannot record to")
+    );
+
+    // Other rules can be tried on it.
+    let other = files.write(
+        "other.rule",
+        &fs::read_to_string(&rules)
+            .unwrap()
+            .replace("when wm.type=DIALOG", "when wm.pid=1"),
+    );
+    let compare = ["replay", &recording, "--rules", &other, "--rejudge"];
+    let (ok, text, errors) = offline(&files, &compare);
+    assert!(ok, "{errors}");
+    assert!(
+        text.contains("0 different, 0 cannot be judged; 2 of 2"),
+        "{text}"
+    );
+    let saved = errors.trim().strip_prefix("saved to ").unwrap();
+    assert!(saved.starts_with(&recording[..recording.len() - 6]));
+    assert_eq!(mode(saved.as_ref()), 0o600);
+}
+
+#[test]
+fn a_single_query_can_be_recorded_with_titles() {
+    let Some(display) = TestDisplay::start() else {
+        return;
+    };
+    let files = Files::new();
+    display.client.open(&dialog("secret plans"));
+    let recording = files.path("one.jsonl").display().to_string();
+    let args = ["--explain", "--record", &recording];
+    let ran = run(
+        &display,
+        &files,
+        &[&args[..], &["--record-keep", "title"]].concat(),
+    );
+    assert!(ran.errors.contains("window titles"), "{}", ran.errors);
+    assert!(
+        ran.errors
+            .contains("left out: project and task texts; paths")
+    );
+    let (ok, text, _) = offline(&files, &["replay", &recording, "--explain"]);
+    assert!(ok);
+    assert_eq!(text.lines().collect::<Vec<_>>(), ran.lines);
+    assert!(text.contains("secret plans"));
+}
+
+#[test]
+fn corrections_become_a_rule_the_user_can_take_back() {
+    let Some(display) = TestDisplay::start() else {
+        return;
+    };
+    let files = Files::new();
+    let sheet = r#"version 2;
+enum Role { overlay, other }
+decision role: Role {
+    when wm.type=NORMAL => other;
+}
+not(role=overlay): filter;
+"#;
+    let rules = files.write("mine.rule", sheet);
+    let store = files.path("corrections.jsonl");
+    let store_arg = store.display().to_string();
+    let candidates = WindowSpec {
+        title: "private words",
+        class: Some(("fcitx5", "fcitx5")),
+        override_redirect: true,
+        ..Default::default()
+    };
+    let teach = |args: &[&str], answer: &str| {
+        let output = display
+            .wminspect()
+            .env("XDG_DATA_HOME", files.0.path())
+            .env("XDG_DATA_DIRS", files.path("nothing"))
+            .args(["teach", "--store", &store_arg])
+            .args(args)
+            .write_stdin(answer.to_string())
+            .output()
+            .unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            output.status.success(),
+            text(output.stdout),
+            text(output.stderr),
+        )
+    };
+
+    // Saved only after a look at what is known, and without the title.
+    let window = display.client.open(&candidates);
+    let id = format!("0x{window:x}");
+    let (ok, shown, _) = teach(&[&id, "role=overlay"], "\n");
+    assert!(!ok);
+    assert!(
+        shown.contains("\"private words\"  (will not be saved)"),
+        "{shown}"
+    );
+    assert!(!store.exists());
+    assert!(teach(&[&id, "role=overlay"], "y\n").0);
+    assert_eq!(mode(&store), 0o600);
+    assert!(!fs::read_to_string(&store).unwrap().contains("private"));
+
+    // One session alone is no proof.
+    let (ok, shown, errors) = teach(&["role=overlay", "--apply", "1", "--to", &rules, "-y"], "");
+    assert!(!ok);
+    assert!(
+        shown.starts_with("1. all(wm.class=\"fcitx5\", attrs.override_redirect=true) => overlay")
+    );
+    assert!(errors.contains("not written"), "{errors}");
+
+    // A second session, in which the id is used twice.
+    let recording = files.path("session.jsonl").display().to_string();
+    let monitor = display.monitor(&["-m", "-r", &rules, "--record", &recording]);
+    monitor.read_until("the list", |line| line.contains("(private words)"));
+    display.client.destroy(window);
+    monitor.read_until("the end", |line| line.starts_with("- "));
+    display.client.open(&WindowSpec {
+        id: Some(window),
+        title: "settings",
+        types: &["NORMAL"],
+        class: candidates.class,
+        ..Default::default()
+    });
+    monitor.read_until("the other window", |line| line.contains("(settings)"));
+    monitor.interrupt();
+    let (ok, _, errors) = teach(&[&id, "role=overlay", "--session", &recording], "y\n");
+    assert!(!ok);
+    assert!(errors.contains("name an event with --event ID"), "{errors}");
+    let destroyed = errors
+        .lines()
+        .find_map(|line| line.split_once("until event ")?.1.split_once(", destroyed"))
+        .unwrap()
+        .0;
+    let event = ["--session", &recording, "--event", destroyed];
+    assert!(teach(&[&["role=overlay"], &event[..]].concat(), "y\n").0);
+
+    let apply = [
+        "role=overlay",
+        "--holdout",
+        &recording,
+        "--apply",
+        "1",
+        "--to",
+        &rules,
+    ];
+    let (ok, shown, errors) = teach(&apply, "y\n");
+    assert!(ok, "{errors}");
+    assert!(
+        shown.contains("1 right, 0 missed, 0 wrong, 0 matches nobody has judged"),
+        "{shown}"
+    );
+    let taught = fs::read_to_string(&rules).unwrap();
+    assert!(
+        taught.contains("when all(wm.class=\"fcitx5\", attrs.override_redirect=true) => overlay;")
+    );
+    display.client.open(&candidates);
+    let ran = run(&display, &files, &["-r", &rules]);
+    assert_eq!(ran.lines.len(), 1, "{:?}", ran.lines);
+    assert!(ran.lines[0].contains("(settings)"));
+
+    let (ok, _, errors) = offline(&files, &["teach", "--undo", &rules]);
+    assert!(ok, "{errors}");
+    assert_eq!(fs::read_to_string(&rules).unwrap(), sheet);
 }

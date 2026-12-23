@@ -273,6 +273,9 @@ pub enum Value {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Redaction {
     pub token: String,
+    /// The token of the shortened text a model gets to see, if the text is that long.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tests: BTreeMap<String, bool>,
 }
@@ -359,6 +362,11 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// It was known at the time, but the recording does not tell.
+    pub fn is_lost(&self) -> bool {
+        matches!(self, Reason::Redacted | Reason::NotRecorded)
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Reason::NotSet => "not_set",

@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use super::legacy::{LegacyKinds, LegacyRules};
+use super::record::Recorder;
 use super::*;
 use crate::desktop::{AppLinker, DesktopIndex};
 use crate::dsl::v2::check::Compiled;
@@ -24,6 +25,7 @@ pub struct Session {
     linker: AppLinker,
     legacy: Option<LegacyRules>,
     provider: Option<Box<dyn DecisionProvider>>,
+    recorder: Option<Recorder>,
     last_event: EventId,
     last_at: Micros,
 }
@@ -49,9 +51,22 @@ impl Session {
             linker,
             legacy: legacy.then(|| LegacyRules::new(rules.legacy)),
             provider,
+            recorder: None,
             last_event: 0,
             last_at: 0,
         })
+    }
+
+    /// Keep everything from here on in a file.
+    pub fn record(&mut self, recorder: Recorder) {
+        self.recorder = Some(recorder);
+    }
+
+    /// Nothing more will happen.
+    pub fn end(&mut self) {
+        if let Some(mut recorder) = self.recorder.take() {
+            recorder.end(&self.engine);
+        }
     }
 
     pub fn step(&mut self, now: Micros, news: Vec<News>) -> Vec<Effect> {
@@ -73,7 +88,13 @@ impl Session {
         }
         let mut effects = Vec::new();
         loop {
+            if let Some(recorder) = &mut self.recorder {
+                recorder.before(now, &inputs);
+            }
             let more = self.engine.step(now, inputs);
+            if let Some(recorder) = &mut self.recorder {
+                recorder.after(&self.engine, &more);
+            }
             inputs = self.dispatch(&more);
             effects.extend(more);
             if inputs.is_empty() {

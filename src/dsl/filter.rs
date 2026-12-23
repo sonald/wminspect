@@ -140,7 +140,7 @@ pub enum Op {
     LE,
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum FilterRule {
     Adhoc,
     ClientsOnly,
@@ -154,7 +154,7 @@ pub enum FilterRule {
     Not(Box<FilterRule>),
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct FilterItem {
     pub action: Action,
     pub rule: FilterRule,

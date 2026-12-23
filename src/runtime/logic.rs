@@ -77,6 +77,14 @@ impl Unknown {
         self.may_be_true || self.may_be_false
     }
 
+    /// What a recording fails to tell, if that is what stands in the way.
+    pub fn lost(&self) -> Option<&Reason> {
+        self.causes.iter().find_map(|cause| match &cause.why {
+            Why::Missing(reason) if reason.is_lost() => Some(reason),
+            _ => None,
+        })
+    }
+
     /// One question at a time, from left to right: the answer to the first may make the
     /// second unnecessary.
     pub fn next(&self) -> Next {

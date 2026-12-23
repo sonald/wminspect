@@ -2,14 +2,14 @@
 //! decisions made about it so far. Reading leaves a trace of what was read, which is how a
 //! later change finds out whom it concerns.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::history::{History, Reach};
 use super::ledger::{Key, Ledger, Question};
 use super::logic::{Next, Truth, Why};
 use super::*;
-use crate::core::facts::{FieldId, FieldSet, FieldType, Observation, Scope};
+use crate::core::facts::{FieldId, FieldSet, FieldType, Observation, Redaction, Scope};
 use crate::dsl::v2::ast::CmpOp;
 use crate::dsl::v2::check::{
     Check, CompiledQuery, Cond, EventQuery, InputSource, Moment, Need, Node, NodeId, Ref, Test,
@@ -306,6 +306,12 @@ impl Scene<'_> {
                     return result;
                 }
                 Truth::False => {}
+                // It was known at the time, so passing over the branch would be a guess.
+                Truth::Unknown(unknown) if unknown.lost().is_some() => {
+                    result.state = State::Unknown(unknown.lost().unwrap().clone());
+                    result.skipped.push((number, unknown.causes));
+                    return result;
+                }
                 // Missing for good: this branch cannot be the first one to hold.
                 Truth::Unknown(unknown) if !unknown.may_be_true => {
                     result.skipped.push((number, unknown.causes));
@@ -543,11 +549,17 @@ fn compare(left: &Value, op: CmpOp, right: &Value) -> Option<bool> {
     }
 }
 
-fn shorten(value: Value) -> Value {
+pub(super) fn shorten(value: Value) -> Value {
     match value {
         Value::Str(text) if text.chars().count() > MAX_TEXT => {
             Value::Str(text.chars().take(MAX_TEXT).chain(['…']).collect())
         }
+        // Questions are the same when their texts are, whatever rules make of the texts.
+        Value::Redacted(redaction) => Value::Redacted(Redaction {
+            token: redaction.short.unwrap_or(redaction.token),
+            short: None,
+            tests: BTreeMap::new(),
+        }),
         value => value,
     }
 }

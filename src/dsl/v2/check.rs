@@ -111,6 +111,16 @@ pub enum Cond {
     Test(Test),
 }
 
+impl Ref {
+    /// The field it reads, of whichever window.
+    pub fn field(&self) -> Option<FieldId> {
+        match self {
+            Ref::Field(field) | Ref::At(_, field) => Some(*field),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Test {
     pub read: Ref,
@@ -268,24 +278,36 @@ impl Compiled {
         self.nodes.iter().position(|node| node.name == name)
     }
 
+    /// Every question a decision or an event block may put.
+    pub fn queries(&self) -> impl Iterator<Item = &Arc<CompiledQuery>> {
+        let decisions = self.nodes.iter().filter_map(|node| node.otherwise.as_ref());
+        let lets = self.blocks.iter().flat_map(|block| &block.lets);
+        decisions.chain(lets.map(|def| &def.query))
+    }
+
     /// Every comparison with text or set members, by the field it reads.
     pub fn text_checks(&self) -> Vec<(FieldId, Check)> {
-        fn visit(cond: &Cond, found: &mut Vec<(FieldId, Check)>) {
+        let mut found = Vec::new();
+        for test in self.tests() {
+            if let (Some(field), Some(_)) = (test.read.field(), test.check.key()) {
+                found.push((field, test.check.clone()));
+            }
+        }
+        found
+    }
+
+    /// Every comparison, in the order they are written.
+    pub fn tests(&self) -> Vec<&Test> {
+        fn visit<'a>(cond: &'a Cond, found: &mut Vec<&'a Test>) {
             match cond {
                 Cond::All(items) | Cond::Any(items) => {
                     items.iter().for_each(|item| visit(item, found));
                 }
                 Cond::Not(item) => visit(item, found),
-                Cond::Test(test) => {
-                    if let (Ref::Field(field) | Ref::At(_, field), Some(_)) =
-                        (&test.read, test.check.key())
-                    {
-                        found.push((*field, test.check.clone()));
-                    }
-                }
+                Cond::Test(test) => found.push(test),
             }
         }
-        fn visit_body(body: &[CompiledStmt], found: &mut Vec<(FieldId, Check)>) {
+        fn visit_body<'a>(body: &'a [CompiledStmt], found: &mut Vec<&'a Test>) {
             for stmt in body {
                 if let CompiledStmt::When {
                     condition, body, ..

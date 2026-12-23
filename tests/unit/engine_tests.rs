@@ -366,7 +366,7 @@ fn two_windows_of_one_application_are_judged_separately() {
     // A window the user bound to the project needs no opinion.
     let bind = Input::Bind {
         window: second,
-        project: Some("wminspect".into()),
+        project: Some(Value::str("wminspect")),
     };
     sim.step(4 * MS, vec![bind]);
     assert_eq!(sim.shown(second, "related").unwrap(), "true");

@@ -56,6 +56,8 @@ pub struct RuleLine {
     pub holds: Option<bool>,
     /// The comparisons that settle it, with the values they saw.
     pub because: Vec<String>,
+    /// Undecided because a recording leaves out what it would take.
+    pub lost: bool,
 }
 
 impl Engine {
@@ -132,6 +134,7 @@ impl Engine {
                     RuleLine {
                         name: rule.name.clone(),
                         action: describe_action(&rule.action, rule.on_unknown),
+                        lost: matches!(&truth, Truth::Unknown(unknown) if unknown.lost().is_some()),
                         because: match &truth {
                             Truth::Unknown(unknown) => self.causes(&unknown.causes),
                             _ => {
