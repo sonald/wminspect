@@ -650,6 +650,13 @@ fn a_clean_list_has_work_windows_and_their_dialogs() {
         override_redirect: true,
         ..Default::default()
     });
+    // Openbox has one of these outside the screen to say that it is there.
+    display.client.open(&WindowSpec {
+        title: "Openbox",
+        override_redirect: true,
+        geometry: Some((-100, -100, 1, 1)),
+        ..Default::default()
+    });
     let ran = run(&display, &files, &["--preset", "semantic-clean"]);
     let listed = |id: u32| {
         let id = format!("0x{id:x}(");

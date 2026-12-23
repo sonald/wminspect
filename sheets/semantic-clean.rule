@@ -18,6 +18,7 @@ decision role: Role {
     when all(wm.type=NORMAL, wm.type_source=explicit,
              attrs.override_redirect=false) => application;
     when attrs.input_only=true => other;
+    when all(geom.width<=1, geom.height<=1) => other;
 
     otherwise choose("判断窗口在桌面上的角色",
         inputs=[window.title, wm.class, wm.instance,
