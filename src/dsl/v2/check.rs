@@ -3,6 +3,7 @@
 //! not depend on themselves, and how far back events are needed is known.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use super::Diagnostic;
 use super::ast::*;
@@ -199,7 +200,7 @@ pub struct Node {
     pub ty: ValueType,
     pub requires: Vec<Need>,
     pub branches: Vec<CompiledBranch>,
-    pub otherwise: Option<CompiledQuery>,
+    pub otherwise: Option<Arc<CompiledQuery>>,
     pub uses: Uses,
 }
 
@@ -225,7 +226,7 @@ pub struct CompiledRule {
 #[derive(Debug, Clone)]
 pub struct LetDef {
     pub name: String,
-    pub query: CompiledQuery,
+    pub query: Arc<CompiledQuery>,
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +246,8 @@ pub enum CompiledStmt {
 #[derive(Debug, Clone)]
 pub struct CompiledBlock {
     pub event: EventKind,
+    /// Every decision it uses, directly or through another one.
+    pub nodes: BTreeSet<NodeId>,
     pub lets: Vec<LetDef>,
     pub body: Vec<CompiledStmt>,
 }
@@ -346,6 +349,14 @@ pub fn compile(program: &Program) -> Result<Compiled, Vec<Diagnostic>> {
         }
     }
     compiled.lookback = checker.lookback;
+    for block in &mut compiled.blocks {
+        // Decisions come after the ones they use, so one pass backwards finds them all.
+        for id in (0..compiled.nodes.len()).rev() {
+            if block.nodes.contains(&id) {
+                block.nodes.extend(&compiled.nodes[id].uses.nodes);
+            }
+        }
+    }
     if checker.errors.is_empty() {
         Ok(compiled)
     } else {
@@ -428,6 +439,7 @@ struct BlockScope {
     names: HashMap<String, Named>,
     lets: Vec<LetDef>,
     latches: usize,
+    nodes: BTreeSet<NodeId>,
 }
 
 #[derive(Default)]
@@ -649,7 +661,7 @@ impl Checker {
             let number = self.numbers.get(&name).copied().unwrap_or_default();
             return Ok(Named::Value(Ref::Node(number), ty));
         }
-        if let Some(field) = FieldId::from_name(&name) {
+        if let Some(field) = FieldId::from_name(&name).filter(|field| !field.is_internal()) {
             return Ok(Named::Value(Ref::Field(field), ValueType::of(field)));
         }
         let fields = |prefix: &str| {
@@ -714,7 +726,9 @@ impl Checker {
             .and_then(|name| {
                 FieldId::from_name(&name).or_else(|| FieldId::from_name(&format!("window.{name}")))
             })
-            .filter(|field| field.scope() == Scope::Window && !field.is_clock())
+            .filter(|field| {
+                field.scope() == Scope::Window && !field.is_clock() && !field.is_internal()
+            })
             .ok_or_else(|| self.unknown(path))?;
         let read = match moment {
             Moment::Window => Ref::Field(field),
@@ -1190,7 +1204,7 @@ impl Checker {
             ty,
             requires,
             branches,
-            otherwise,
+            otherwise: otherwise.map(Arc::new),
             uses,
         })
     }
@@ -1278,10 +1292,12 @@ impl Checker {
             names: HashMap::new(),
             lets: Vec::new(),
             latches: 0,
+            nodes: BTreeSet::new(),
         };
         let body = self.body(&block.body, &mut scope);
         Some(CompiledBlock {
             event,
+            nodes: scope.nodes,
             lets: scope.lets,
             body,
         })
@@ -1317,7 +1333,7 @@ impl Checker {
                                 let number = scope.lets.len();
                                 scope.lets.push(LetDef {
                                     name: name.clone(),
-                                    query,
+                                    query: Arc::new(query),
                                 });
                                 body.push(CompiledStmt::Let(number));
                                 Named::Value(Ref::Let(number), ty)
@@ -1353,6 +1369,7 @@ impl Checker {
                     body.extend(action.map(CompiledStmt::Act));
                 }
             }
+            scope.nodes.extend(&uses.nodes);
         }
         scope.names = outer;
         body

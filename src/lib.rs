@@ -1,6 +1,7 @@
 pub mod core;
 pub mod desktop;
 pub mod dsl;
+pub mod runtime;
 
 #[cfg(feature = "gui")]
 pub mod ui;

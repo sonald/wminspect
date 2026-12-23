@@ -1,0 +1,309 @@
+//! Why a window is listed the way it is: the facts and their sources, the branch or the
+//! request behind every decision, and the rules that applied.
+
+use std::fmt::{self, Display};
+
+use serde::Serialize;
+
+use super::engine::{Engine, Window};
+use super::ledger::Entry;
+use super::logic::{Cause, Truth};
+use super::scene::{Reads, Scene, Standing};
+use super::*;
+use crate::core::facts::{FieldId, SECOND, format_duration};
+use crate::dsl::v2::ast::OnUnknown;
+use crate::dsl::v2::check::{CompiledAction, Cond, Ref};
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Explanation {
+    pub window: WindowKey,
+    pub facts: Vec<FactLine>,
+    pub decisions: Vec<DecisionLine>,
+    pub rules: Vec<RuleLine>,
+    pub shown: bool,
+    /// The rule or option that decided that, or `default`.
+    pub because: String,
+    /// Requests made on behalf of this window.
+    pub model_calls: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FactLine {
+    pub field: FieldId,
+    pub fact: Fact,
+    pub source: String,
+    /// When it was read.
+    pub at: Micros,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DecisionLine {
+    pub name: String,
+    pub state: State,
+    /// The branch that held, or the request that was answered.
+    pub how: String,
+    /// Branches that could not be judged, with the reason.
+    pub skipped: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RuleLine {
+    pub name: String,
+    pub action: String,
+    /// `None` while undecided.
+    pub holds: Option<bool>,
+    /// The comparisons that settle it, with the values they saw.
+    pub because: Vec<String>,
+}
+
+impl Engine {
+    pub(super) fn causes(&self, causes: &[Cause]) -> Vec<String> {
+        let mut lines = Vec::new();
+        for cause in causes {
+            let line = format!("{} {}", self.name_of(&cause.what), cause.why);
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+        lines
+    }
+
+    fn name_of(&self, what: &Ref) -> String {
+        match what {
+            Ref::Field(field) => field.name().to_string(),
+            Ref::At(_, field) => format!("previous.{field}"),
+            Ref::Node(id) => self.program.nodes[*id].name.clone(),
+            Ref::Lifetime => "lifetime".to_string(),
+            Ref::Let(_) => "answer".to_string(),
+            Ref::Measure(..) => "events".to_string(),
+        }
+    }
+
+    /// Every window that exists, for output that has to account for the hidden ones too.
+    pub fn keys(&self) -> Vec<WindowKey> {
+        self.windows.keys().copied().collect()
+    }
+
+    pub fn facts(&self, key: WindowKey) -> Option<&Facts> {
+        self.windows.get(&key).map(|window| &window.facts)
+    }
+
+    pub fn explain(&self, key: WindowKey) -> Option<Explanation> {
+        let window = self.windows.get(&key)?;
+        let left_out = self.left_out(window);
+        let ruling = self.judge(window, left_out.is_none());
+        let scene = self.scene(window, &window.nodes);
+        let rule = |number: usize| self.program.rules[number].name.clone();
+        let filters: Vec<&str> = self
+            .program
+            .rules
+            .iter()
+            .filter(|rule| rule.action == CompiledAction::Filter)
+            .map(|rule| rule.name.as_str())
+            .collect();
+        let (shown, because) = match (left_out, ruling.hidden_by) {
+            (Some(option), _) => (false, option.to_string()),
+            (None, Some(number)) => (false, format!("rule {}", rule(number))),
+            (None, None) if filters.is_empty() => (true, "no filter".to_string()),
+            (None, None) => (true, format!("rule {}", filters.join(", "))),
+        };
+        Some(Explanation {
+            window: key,
+            facts: window
+                .facts
+                .iter()
+                .filter(|(field, _)| !field.is_internal())
+                .map(|(&field, observation)| FactLine {
+                    field,
+                    fact: observation.fact.clone(),
+                    source: observation.source.to_string(),
+                    at: observation.at,
+                })
+                .collect(),
+            decisions: self.decision_lines(window),
+            rules: self
+                .program
+                .rules
+                .iter()
+                .map(|rule| {
+                    let truth = scene.eval(&rule.condition, &mut Reads::default());
+                    RuleLine {
+                        name: rule.name.clone(),
+                        action: describe_action(&rule.action, rule.on_unknown),
+                        because: match &truth {
+                            Truth::Unknown(unknown) => self.causes(&unknown.causes),
+                            _ => {
+                                let mut lines = Vec::new();
+                                deciding(&scene, &rule.condition, &mut lines);
+                                lines
+                            }
+                        },
+                        holds: match truth {
+                            Truth::True => Some(true),
+                            Truth::False => Some(false),
+                            Truth::Unknown(_) => None,
+                        },
+                    }
+                })
+                .collect(),
+            shown,
+            because,
+            model_calls: window.requests,
+        })
+    }
+
+    fn decision_lines(&self, window: &Window) -> Vec<DecisionLine> {
+        let nodes = self.program.nodes.iter().zip(&window.nodes);
+        nodes
+            .map(|(node, standing)| DecisionLine {
+                name: node.name.clone(),
+                state: standing.state.clone(),
+                how: match &standing.via {
+                    Via::Branch(number) => {
+                        format!("branch {number}: {}", node.branches[number - 1].text)
+                    }
+                    Via::Rule => String::new(),
+                    Via::Request(_) | Via::Cache(_) => self.describe_request(standing),
+                },
+                skipped: standing
+                    .skipped
+                    .iter()
+                    .map(|(number, causes)| {
+                        format!(
+                            "branch {number} skipped: {}",
+                            self.causes(causes).join(", ")
+                        )
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn describe_request(&self, standing: &Standing) -> String {
+        let (Via::Request(request) | Via::Cache(request)) = &standing.via else {
+            return String::new();
+        };
+        let mut text = match standing.via {
+            Via::Cache(_) => format!("reused the answer to request {request}"),
+            _ => format!("request {request}"),
+        };
+        if let Some(policy) = self.ledger.model() {
+            text += &format!(", {}/{}", policy.provider, policy.model);
+        }
+        if let Some(Entry::Settled(settled)) = standing.key().and_then(|key| self.ledger.entry(key))
+        {
+            if let (Some(model), Some(policy)) = (&settled.model, self.ledger.model())
+                && *model != policy.model
+            {
+                text += &format!(" (answered by {model})");
+            }
+            if let Some(confidence) = settled.confidence {
+                text += &format!(", confidence {confidence:.2}");
+            }
+            text += &format!(", took {}", format_duration(settled.took));
+        }
+        if let Some(retry) = standing.retry {
+            let wait = retry.saturating_sub(self.now).div_ceil(SECOND);
+            text += &format!(", asking again in {wait}s");
+        }
+        text
+    }
+}
+
+/// The comparisons that make a settled condition true or false.
+fn deciding(scene: &Scene, cond: &Cond, lines: &mut Vec<String>) {
+    let truth = |cond: &Cond| scene.eval(cond, &mut Reads::default());
+    match cond {
+        Cond::All(items) | Cond::Any(items) => {
+            let decisive = match cond {
+                Cond::All(_) => Truth::False,
+                _ => Truth::True,
+            };
+            match items.iter().find(|item| truth(item) == decisive) {
+                Some(item) => deciding(scene, item, lines),
+                None => items.iter().for_each(|item| deciding(scene, item, lines)),
+            }
+        }
+        Cond::Not(item) => deciding(scene, item, lines),
+        Cond::Test(test) => {
+            let line = match truth(cond) {
+                Truth::False => format!("{} is false: {}", test.text, scene.show(&test.read)),
+                _ => test.text.clone(),
+            };
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+    }
+}
+
+fn describe_action(action: &CompiledAction, on_unknown: OnUnknown) -> String {
+    match action {
+        CompiledAction::Filter if on_unknown == OnUnknown::Hide => "filter, hide if unknown",
+        CompiledAction::Filter => "filter",
+        CompiledAction::Pin(_) => "pin",
+        CompiledAction::Highlight(_) => "highlight",
+        CompiledAction::Capture { .. } => "capture",
+        CompiledAction::SaveTrace => "save_trace",
+    }
+    .to_string()
+}
+
+impl Display for Explanation {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let fact = |field| {
+            let line = self.facts.iter().find(|line| line.field == field);
+            line.map(|line| (show_fact(&line.fact), line.source.as_str()))
+        };
+        let title = fact(FieldId::WindowTitle).map_or("-".to_string(), |(title, _)| title);
+        writeln!(f, "window {}  title={title}", self.window)?;
+        for line in &self.facts {
+            if line.fact == Fact::Missing(Reason::NotSet) || line.field == FieldId::WindowId {
+                continue;
+            }
+            writeln!(
+                f,
+                "  {:<22} {}  [{}]",
+                line.field.name(),
+                show_fact(&line.fact),
+                line.source
+            )?;
+        }
+        for line in &self.decisions {
+            write!(f, "  {:<22} {}", line.name, line.state)?;
+            if !line.how.is_empty() {
+                write!(f, "  {}", line.how)?;
+            }
+            writeln!(f)?;
+            for skipped in &line.skipped {
+                writeln!(f, "  {:<22}   {skipped}", "")?;
+            }
+        }
+        for line in &self.rules {
+            let holds = match line.holds {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "undecided",
+            };
+            writeln!(f, "  rule {}: {}: {holds}", line.name, line.action)?;
+            for because in &line.because {
+                writeln!(f, "      {because}")?;
+            }
+        }
+        write!(
+            f,
+            "  {:<22} {}  {}  model_calls={}",
+            "action",
+            if self.shown { "show" } else { "hide" },
+            self.because,
+            self.model_calls
+        )
+    }
+}
+
+pub fn show_fact(fact: &Fact) -> String {
+    match fact {
+        Fact::Known(value) => value.to_string(),
+        Fact::Missing(reason) => format!("missing: {reason}"),
+    }
+}

@@ -1,0 +1,1293 @@
+//! The state machine: windows as they are now, what is decided about them, and what has to
+//! be worked out again after a change.
+//!
+//! A change only reaches the decisions that read the changed field, and from there the
+//! decisions that read those. Questions are asked when a rule cannot be settled without
+//! them, one at a time, so that a cheap answer can make an expensive one unnecessary.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use super::blocks::{Collection, Run};
+use super::history::{History, PastEvent, Reach};
+use super::ledger::{Asker, Key, Ledger, Question, Subscriber};
+use super::logic::{Next, Truth};
+use super::scene::{Mapped, Reads, Scene, Standing, Times, text_of};
+use super::*;
+use crate::core::facts::{FieldId, FieldSet, Observation, Stacking, merge_facts};
+use crate::dsl::v2::ast::OnUnknown;
+use crate::dsl::v2::check::{Compiled, CompiledAction, NodeId};
+
+/// A window that exists.
+pub(super) struct Window {
+    pub key: WindowKey,
+    pub facts: Facts,
+    pub times: Times,
+    /// Decisions about it, by number.
+    pub nodes: Vec<Standing>,
+    /// The last event that concerned it.
+    pub event: EventId,
+    pub event_at: Micros,
+    pub event_kind: EventKind,
+    /// Requests made on its behalf.
+    pub requests: u32,
+    pub pinned_by_hand: bool,
+    pub pinned_by_block: Option<String>,
+    pub row: Option<Row>,
+    /// Rules that have gathered evidence and not ceased to hold since.
+    fired: BTreeSet<usize>,
+
+    // What has to be looked at again.
+    changed: FieldSet,
+    stale: BTreeSet<NodeId>,
+    new_events: bool,
+    redo: bool,
+    wake: Option<Micros>,
+    /// Of no interest to anyone, so nothing about it is kept up to date.
+    asleep: bool,
+}
+
+impl Window {
+    /// Set aside until the window is of interest again.
+    fn sleep(&mut self) {
+        self.changed = FieldSet::default();
+        self.stale.clear();
+        self.new_events = false;
+        self.redo = false;
+        self.asleep = true;
+        for node in &mut self.nodes {
+            let revision = node.revision;
+            *node = Standing::new(State::Idle);
+            node.revision = revision;
+        }
+    }
+
+    fn is_due(&self, now: Micros) -> bool {
+        self.redo
+            || self.new_events
+            || !self.changed.is_empty()
+            || !self.stale.is_empty()
+            || self.wake.is_some_and(|at| at <= now)
+    }
+
+    fn note(&mut self, event: &WindowEvent) {
+        self.new_events = true;
+        self.event = event.id;
+        self.event_at = event.at;
+        self.event_kind = event.kind;
+    }
+
+    pub fn look_again(&mut self) {
+        self.new_events = true;
+    }
+
+    pub fn symbol(&self, field: FieldId) -> Option<&str> {
+        self.facts.get(&field)?.value()?.as_str()
+    }
+
+    fn holds(&self, field: FieldId) -> bool {
+        let value = self.facts.get(&field).and_then(Observation::value);
+        value == Some(&Value::Bool(true))
+    }
+}
+
+/// What the rules say about a window.
+#[derive(Default)]
+pub(super) struct Ruling {
+    /// The rule that keeps it out of the view.
+    pub hidden_by: Option<usize>,
+    pub undecided: Vec<Undecided>,
+    pub pinned_by: Option<usize>,
+    pub highlighted_by: Option<usize>,
+    /// Rules that gather evidence: whether they hold, `None` while that is open.
+    evidence: Vec<(usize, Option<bool>)>,
+    wants: Vec<NodeId>,
+    reads: Reads,
+}
+
+pub struct Engine {
+    pub(super) program: Arc<Compiled>,
+    pub(super) config: Config,
+    pub(super) ledger: Ledger,
+    pub(super) now: Micros,
+    /// The latest event.
+    pub(super) event: EventId,
+    observing: bool,
+    pub(super) windows: BTreeMap<WindowKey, Window>,
+    by_xid: HashMap<u32, WindowKey>,
+    pub(super) session: Facts,
+    active: Option<WindowKey>,
+    /// The last window that was active, as it was at the time.
+    last_active: Option<(WindowKey, Facts)>,
+    /// The one before it.
+    previous_active: Option<(WindowKey, Facts)>,
+    pub(super) context: Facts,
+    stacking: Stacking,
+    pub(super) history: History,
+    pub(super) runs: BTreeMap<u64, Run>,
+    pub(super) last_run: u64,
+    /// Conditions of event blocks that hold for a window and have acted on it.
+    pub(super) latched: HashSet<(usize, usize, Option<WindowKey>)>,
+    pub(super) collections: Vec<Collection>,
+    pub(super) effects: Vec<Effect>,
+}
+
+impl Engine {
+    pub fn new(program: Arc<Compiled>, config: Config) -> Self {
+        Self {
+            ledger: Ledger::new(&config),
+            program,
+            config,
+            now: 0,
+            event: 0,
+            observing: false,
+            windows: BTreeMap::new(),
+            by_xid: HashMap::new(),
+            session: Facts::new(),
+            active: None,
+            last_active: None,
+            previous_active: None,
+            context: Facts::new(),
+            stacking: Stacking::default(),
+            history: History::default(),
+            runs: BTreeMap::new(),
+            last_run: 0,
+            latched: HashSet::new(),
+            collections: Vec::new(),
+            effects: Vec::new(),
+        }
+    }
+
+    pub fn program(&self) -> &Arc<Compiled> {
+        &self.program
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.ledger.stats
+    }
+
+    pub fn now(&self) -> Micros {
+        self.now
+    }
+
+    /// Take in what happened up to `now`, then bring everything it concerns up to date.
+    /// Inputs of one step are seen together: a window that came and went within it is
+    /// never shown, though event blocks have seen it.
+    pub fn step(&mut self, now: Micros, inputs: Vec<Input>) -> Vec<Effect> {
+        self.now = self.now.max(now);
+        for input in inputs {
+            self.apply(input);
+        }
+        for key in self.ledger.expire(self.now) {
+            self.touch(&key);
+        }
+        loop {
+            let visited = self.visit_runs();
+            let due: Vec<WindowKey> = self
+                .windows
+                .values()
+                .filter(|window| window.is_due(self.now))
+                .map(|window| window.key)
+                .collect();
+            if due.is_empty() && !visited {
+                break;
+            }
+            for key in due {
+                self.settle(key);
+            }
+        }
+        self.finish_collections(false);
+        self.cancel_abandoned();
+        self.forget();
+        std::mem::take(&mut self.effects)
+    }
+
+    /// When something is due although nothing happens.
+    pub fn next_wake(&self) -> Option<Micros> {
+        let windows = self.windows.values().filter_map(|window| window.wake);
+        let runs = self.runs.values().filter_map(Run::wake);
+        let collections = self.collections.iter().map(Collection::end);
+        windows
+            .chain(runs)
+            .chain(collections)
+            .chain(self.ledger.next_timeout())
+            .min()
+    }
+
+    /// Whether answers are still on their way, or will be asked for again shortly.
+    pub fn is_waiting(&self) -> bool {
+        self.ledger.open().next().is_some()
+            || self
+                .windows
+                .values()
+                .flat_map(|window| &window.nodes)
+                .any(|node| {
+                    node.retry.is_some() && node.state == State::Failed(ProviderError::Overloaded)
+                })
+    }
+
+    /// The listed windows from bottom to top.
+    pub fn view(&self) -> Vec<&Row> {
+        let mut inside: HashMap<u32, Vec<&Window>> = HashMap::new();
+        for window in self.windows.values() {
+            if let Some(Value::Id(frame)) = window
+                .facts
+                .get(&FieldId::WindowFrame)
+                .and_then(Observation::value)
+            {
+                inside.entry(*frame).or_default().push(window);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut rows = Vec::new();
+        let mut list = |window: &'_ Window| {
+            if seen.insert(window.key) {
+                rows.push(window.key);
+            }
+        };
+        for xid in &self.stacking.tree {
+            if let Some(window) = self.window(*xid) {
+                list(window);
+            }
+            inside
+                .get(xid)
+                .into_iter()
+                .flatten()
+                .for_each(|window| list(window));
+        }
+        // Too new for the last look at the tree.
+        self.windows.values().for_each(list);
+        rows.iter()
+            .filter_map(|key| self.windows[key].row.as_ref())
+            .collect()
+    }
+
+    pub(super) fn window(&self, xid: u32) -> Option<&Window> {
+        self.windows.get(self.by_xid.get(&xid)?)
+    }
+
+    pub fn key_of(&self, xid: u32) -> Option<WindowKey> {
+        self.by_xid.get(&xid).copied()
+    }
+
+    // ---- taking things in
+
+    fn apply(&mut self, input: Input) {
+        match input {
+            Input::Event(event) => self.happened(event),
+            Input::Observing => self.observing = true,
+            Input::Context(mut facts) => {
+                for field in FieldId::ALL.iter().copied() {
+                    if field.scope() == crate::core::facts::Scope::Context {
+                        facts.entry(field).or_insert_with(|| {
+                            Observation::missing(Reason::NotSet, "not provided", self.now)
+                        });
+                    }
+                }
+                let changed = merge_facts(&mut self.context, &facts);
+                self.concerns_all(changed);
+            }
+            Input::Bind { window, project } => {
+                let fact = match project {
+                    Some(name) => Observation::known(Value::str(name), "bound by hand", self.now),
+                    None => Observation::missing(Reason::NotSet, "not bound", self.now),
+                };
+                if let Some(window) = self.windows.get_mut(&window) {
+                    let delta = Facts::from([(FieldId::BindingProject, fact)]);
+                    let changed = merge_facts(&mut window.facts, &delta);
+                    window.changed = window.changed.union(changed);
+                }
+            }
+            Input::Pin { window, on } => {
+                if let Some(window) = self.windows.get_mut(&window) {
+                    window.pinned_by_hand = on;
+                    window.new_events = true;
+                }
+            }
+            Input::Receipt(completion) => self.answered(completion),
+            Input::Tick => {}
+            Input::Deadline => {
+                self.ledger.close();
+                for window in self.windows.values_mut() {
+                    for (id, node) in window.nodes.iter().enumerate() {
+                        if matches!(node.state, State::Pending(_)) {
+                            window.stale.insert(id);
+                        }
+                    }
+                }
+                self.runs.values_mut().for_each(Run::revisit);
+            }
+            Input::End => self.finish_collections(true),
+        }
+    }
+
+    fn happened(&mut self, event: WindowEvent) {
+        self.ledger.stats.events += 1;
+        self.event = event.id;
+        self.now = self.now.max(event.at);
+        if let Some(stacking) = &event.stacking {
+            self.stacking = stacking.clone();
+        }
+        let switch = event.kind == EventKind::ActiveWindowChanged;
+        if switch {
+            self.switch_active(&event);
+        } else if let Some(key) = event.window {
+            self.update_window(key, &event);
+        }
+        let event = Arc::new(event);
+        let facts = event
+            .window
+            .and_then(|key| self.windows.get(&key))
+            .map(|window| &window.facts);
+        let int = |field| match facts?.get(&field)?.value()? {
+            Value::Int(value) => Some(*value),
+            _ => None,
+        };
+        self.history.push(PastEvent {
+            title: facts
+                .and_then(|facts| facts.get(&FieldId::WindowTitle)?.value())
+                .cloned(),
+            app: facts.and_then(|facts| text_of(facts, FieldId::AppId)),
+            size: int(FieldId::GeomWidth).zip(int(FieldId::GeomHeight)),
+            event: event.clone(),
+        });
+        if self.observing {
+            self.start_runs(&event);
+        }
+        if event.kind == EventKind::Destroy
+            && let Some(key) = event.window
+        {
+            self.end_collections(key, event.at);
+            self.remove(key);
+        }
+    }
+
+    fn update_window(&mut self, key: WindowKey, event: &WindowEvent) {
+        let begins = matches!(event.kind, EventKind::Present | EventKind::Create);
+        if !self.windows.contains_key(&key) {
+            // The id has a new owner, whatever became of the old one.
+            if let Some(old) = self.by_xid.insert(key.xid, key) {
+                self.remove(old);
+            }
+            self.by_xid.insert(key.xid, key);
+            let window = Window {
+                key,
+                facts: Facts::new(),
+                times: Times {
+                    first_seen: event.at,
+                    created: (event.kind == EventKind::Create).then_some(event.at),
+                    mapped: Mapped::No,
+                },
+                nodes: vec![Standing::new(State::Idle); self.program.nodes.len()],
+                event: event.id,
+                event_at: event.at,
+                event_kind: event.kind,
+                requests: 0,
+                pinned_by_hand: false,
+                pinned_by_block: None,
+                row: None,
+                fired: BTreeSet::new(),
+                changed: FieldSet::default(),
+                stale: BTreeSet::new(),
+                new_events: true,
+                redo: true,
+                wake: None,
+                asleep: false,
+            };
+            self.windows.insert(key, window);
+        }
+        let window = self.windows.get_mut(&key).unwrap();
+        let changed = merge_facts(&mut window.facts, &event.facts);
+        window.changed = window.changed.union(changed);
+        window.note(event);
+        match event.kind {
+            EventKind::Map => window.times.mapped = Mapped::Since(event.at),
+            EventKind::Unmap => window.times.mapped = Mapped::No,
+            _ if begins => {
+                let state = window.symbol(FieldId::MapState);
+                if state.is_some_and(|state| state != "Unmapped") {
+                    window.times.mapped = match event.kind {
+                        EventKind::Create => Mapped::Since(event.at),
+                        _ => Mapped::Before,
+                    };
+                }
+            }
+            _ => {}
+        }
+        if self.active == Some(key) {
+            self.describe_active(event.at);
+        }
+    }
+
+    fn remove(&mut self, key: WindowKey) {
+        let Some(window) = self.windows.remove(&key) else {
+            return;
+        };
+        if self.by_xid.get(&key.xid) == Some(&key) {
+            self.by_xid.remove(&key.xid);
+        }
+        if window.row.is_some() {
+            self.effects.push(Effect::Hide(key));
+        }
+        if self.active == Some(key) {
+            // The active window vanishes before the switch to the next one is announced.
+            self.last_active = Some((key, window.facts));
+        }
+        self.latched.retain(|(_, _, window)| *window != Some(key));
+    }
+
+    fn switch_active(&mut self, event: &WindowEvent) {
+        if let Some(window) = self.active.and_then(|key| self.windows.get(&key)) {
+            self.last_active = Some((window.key, window.facts.clone()));
+        }
+        if let Some(next) = event.window {
+            // Coming back from nowhere is not a switch from a window to itself.
+            if self
+                .last_active
+                .as_ref()
+                .is_some_and(|(key, _)| *key != next)
+            {
+                self.previous_active = self.last_active.take();
+            }
+        }
+        self.active = event.window;
+        if let Some(window) = event.window.and_then(|key| self.windows.get_mut(&key)) {
+            window.note(event);
+        }
+        let nothing = Observation::missing(Reason::NotSet, "no active window", event.at);
+        let mut facts = event.facts.clone();
+        for field in [FieldId::ActiveId, FieldId::UserTimeHint] {
+            facts.entry(field).or_insert_with(|| nothing.clone());
+        }
+        let mut changed = merge_facts(&mut self.session, &facts);
+        let previous = self.previous().map(|(_, facts)| facts);
+        let facts = Facts::from(
+            [
+                (FieldId::PreviousActiveId, FieldId::WindowId),
+                (FieldId::PreviousActiveTitle, FieldId::WindowTitle),
+                (FieldId::PreviousActiveApp, FieldId::AppId),
+            ]
+            .map(|(field, from)| {
+                let fact = previous.and_then(|facts| facts.get(&from)).cloned();
+                let none = || Observation::missing(Reason::NotSet, "no earlier window", event.at);
+                (field, fact.unwrap_or_else(none))
+            }),
+        );
+        changed = changed.union(merge_facts(&mut self.session, &facts));
+        self.concerns_all(changed);
+        self.describe_active(event.at);
+    }
+
+    /// The window that was active before the current one.
+    pub(super) fn previous(&self) -> Option<&(WindowKey, Facts)> {
+        match self.active {
+            Some(_) => self.previous_active.as_ref(),
+            None => self.last_active.as_ref(),
+        }
+    }
+
+    /// Keep `session.active` in step with the window it is about.
+    fn describe_active(&mut self, at: Micros) {
+        let facts = self.active.and_then(|key| self.windows.get(&key));
+        let facts = Facts::from(
+            [
+                (FieldId::ActiveTitle, FieldId::WindowTitle),
+                (FieldId::ActiveApp, FieldId::AppId),
+            ]
+            .map(|(field, from)| {
+                let fact = facts.and_then(|window| window.facts.get(&from)).cloned();
+                let none = || Observation::missing(Reason::NotSet, "no active window", at);
+                (field, fact.unwrap_or_else(none))
+            }),
+        );
+        let changed = merge_facts(&mut self.session, &facts);
+        self.concerns_all(changed);
+    }
+
+    fn concerns_all(&mut self, changed: FieldSet) {
+        if changed.is_empty() {
+            return;
+        }
+        for window in self.windows.values_mut() {
+            window.changed = window.changed.union(changed);
+        }
+    }
+
+    fn answered(&mut self, completion: Completion) {
+        let cancelled = completion.outcome == Outcome::Cancelled;
+        let overloaded = completion.outcome == Outcome::Failed(ProviderError::Overloaded);
+        let Some(asked) = self.ledger.receive(self.now, completion) else {
+            return;
+        };
+        let (state, _) = self.ledger.state(&asked.key, self.now);
+        for subscriber in &asked.subscribers {
+            let Asker::Live(node) = subscriber.asker else {
+                continue;
+            };
+            let current = subscriber
+                .window
+                .and_then(|key| self.windows.get(&key))
+                .is_some_and(|window| {
+                    let node = &window.nodes[node];
+                    node.revision == subscriber.revision && node.key() == Some(&asked.key)
+                });
+            // The answer has no way into the view by itself: only a window that asks this
+            // very question now will find it.
+            if !current && !cancelled && state.is_settled() {
+                self.ledger.stats.late += 1;
+                self.effects.push(Effect::Label(Label {
+                    event: subscriber.event,
+                    window: subscriber.window,
+                    name: asked.name.clone(),
+                    state: state.clone(),
+                    via: self.ledger.via(&asked.key, None).awaited(),
+                    place: Place::History,
+                }));
+            }
+        }
+        self.touch(&asked.key);
+        if cancelled || overloaded {
+            // The budget has room again.
+            self.touch_state(&State::Unknown(Reason::BudgetExhausted));
+        }
+    }
+
+    /// Whoever depends on this question has to look at it again.
+    fn touch(&mut self, key: &Key) {
+        for window in self.windows.values_mut() {
+            for (id, node) in window.nodes.iter().enumerate() {
+                if node.key() == Some(key) {
+                    window.stale.insert(id);
+                }
+            }
+        }
+        for run in self.runs.values_mut() {
+            if run.standings().any(|standing| standing.key() == Some(key)) {
+                run.revisit();
+            }
+        }
+    }
+
+    /// Everything in this state has to be looked at again.
+    fn touch_state(&mut self, state: &State) {
+        for window in self.windows.values_mut() {
+            for (id, node) in window.nodes.iter().enumerate() {
+                if node.state == *state {
+                    window.stale.insert(id);
+                }
+            }
+        }
+        for run in self.runs.values_mut() {
+            if run.standings().any(|standing| standing.state == *state) {
+                run.revisit();
+            }
+        }
+    }
+
+    // ---- bringing a window up to date
+
+    pub(super) fn scene<'a>(&'a self, window: &'a Window, nodes: &'a [Standing]) -> Scene<'a> {
+        Scene {
+            clock: self.now,
+            window: Some(window.key),
+            facts: &window.facts,
+            times: window.times,
+            previous: self.previous().map(|(key, facts)| (*key, facts)),
+            session: &self.session,
+            context: &self.context,
+            nodes,
+            lets: &[],
+            history: &self.history,
+            reach: Reach {
+                now: self.now,
+                upto: self.event,
+            },
+        }
+    }
+
+    /// Why the command line leaves a window out, before any rule is looked at.
+    pub(super) fn left_out(&self, window: &Window) -> Option<&'static str> {
+        let view = &self.config.view;
+        let state = window.symbol(FieldId::MapState);
+        let popup = window.holds(FieldId::OverrideRedirect);
+        if window.symbol(FieldId::WindowKind) == Some("frame") && !view.include_frames {
+            Some("a window manager frame; its client is listed instead")
+        } else if view.mapped_only && state != Some("Viewable") {
+            Some("--only-mapped")
+        } else if view.omit_hidden && state == Some("Unviewable") {
+            Some("--omit-hidden")
+        } else if view.clients_only && !window.holds(FieldId::WmManaged) {
+            Some("--clients-only")
+        } else if popup && (view.clients_only || view.no_override_redirect) {
+            Some("--no-override-redirect")
+        } else {
+            None
+        }
+    }
+
+    fn settle(&mut self, key: WindowKey) {
+        let Some(mut window) = self.windows.remove(&key) else {
+            return;
+        };
+        window.wake = None;
+        let listed = self.left_out(&window).is_none();
+        let program = self.program.clone();
+        let gathers = program.rules.iter().any(|rule| {
+            matches!(
+                rule.action,
+                CompiledAction::Capture { .. } | CompiledAction::SaveTrace
+            )
+        });
+        let mut ruling = Ruling::default();
+        if listed || gathers {
+            window.redo |= std::mem::take(&mut window.asleep);
+            loop {
+                self.refresh(&mut window);
+                ruling = self.judge(&window, listed);
+                let mut asked = false;
+                for id in std::mem::take(&mut ruling.wants) {
+                    asked |= self.demand(&mut window, id);
+                }
+                if !asked {
+                    break;
+                }
+            }
+            let mut wake = Reads::default();
+            wake.wake_at(window.wake);
+            wake.wake_at(ruling.reads.wake);
+            for node in &window.nodes {
+                wake.wake_at(node.reads.wake);
+                wake.wake_at(node.retry);
+            }
+            window.wake = wake.wake;
+        } else {
+            window.sleep();
+        }
+        self.gather(&mut window, &ruling);
+        let row = (listed && ruling.hidden_by.is_none()).then(|| self.row(&window, &ruling));
+        if row != window.row {
+            self.effects.push(match &row {
+                Some(row) => Effect::Show(row.clone()),
+                None => Effect::Hide(key),
+            });
+            window.row = row;
+        }
+        self.windows.insert(key, window);
+    }
+
+    /// Work out again what the changes since the last time concern.
+    fn refresh(&mut self, window: &mut Window) {
+        let program = self.program.clone();
+        let mut nodes = std::mem::take(&mut window.nodes);
+        let changed = std::mem::take(&mut window.changed);
+        let stale = std::mem::take(&mut window.stale);
+        let new_events = std::mem::take(&mut window.new_events);
+        let redo = std::mem::take(&mut window.redo);
+        let mut altered = BTreeSet::new();
+        for (id, node) in program.nodes.iter().enumerate() {
+            let old = &nodes[id];
+            let due = |at: Option<Micros>| at.is_some_and(|at| at <= self.now);
+            let concerned = redo
+                || stale.contains(&id)
+                || old.reads.fields.intersects(changed)
+                || (new_events && old.reads.events)
+                || due(old.reads.wake)
+                || due(old.retry)
+                || !old.reads.nodes.is_disjoint(&altered);
+            if !concerned {
+                continue;
+            }
+            let mut new = self.scene(window, &nodes).decide(node, id, &self.ledger);
+            let subscriber = Subscriber {
+                window: Some(window.key),
+                asker: Asker::Live(id),
+                revision: 0,
+                event: window.event,
+            };
+            if self.succeed(&node.name, old, &mut new, subscriber, Place::View) {
+                altered.insert(id);
+            }
+            nodes[id] = new;
+        }
+        window.nodes = nodes;
+    }
+
+    /// Let `new` take the place of `old`: keep its history when the question is the same,
+    /// claim the answer to a pending one, and announce a result. Returns whether anything
+    /// that builds on it has to be looked at.
+    pub(super) fn succeed(
+        &mut self,
+        name: &str,
+        old: &Standing,
+        new: &mut Standing,
+        subscriber: Subscriber,
+        place: Place,
+    ) -> bool {
+        self.ledger.stats.evaluations += 1;
+        let same_question = new.key() == old.key();
+        if same_question {
+            new.revision = old.revision;
+            new.since = old.since;
+            new.event = old.event;
+            if let Some(key) = new.key() {
+                new.via = match old.state {
+                    _ if new.state == old.state => old.via.clone(),
+                    State::Pending(request) => self.ledger.via(key, Some(request)),
+                    _ => self.ledger.via(key, None),
+                };
+            }
+        } else {
+            new.revision = old.revision + 1;
+            new.since = self.now;
+            new.event = subscriber.event;
+        }
+        let news = !same_question || new.state != old.state;
+        if news {
+            if let (State::Pending(request), Some(_)) = (&new.state, &new.question) {
+                self.ledger.join(
+                    *request,
+                    Subscriber {
+                        revision: new.revision,
+                        event: new.event,
+                        ..subscriber
+                    },
+                );
+            }
+            if matches!(new.via, Via::Cache(_)) {
+                self.ledger.stats.cache_hits += 1;
+            }
+            if new.state.is_settled() {
+                self.effects.push(Effect::Label(Label {
+                    event: subscriber.event,
+                    window: subscriber.window,
+                    name: name.to_string(),
+                    state: new.state.clone(),
+                    via: new.via.clone(),
+                    place,
+                }));
+            }
+        }
+        new.state != old.state || new.wants != old.wants || new.reads.groups != old.reads.groups
+    }
+
+    /// Put the question of a decision, or find out that this is no longer possible.
+    /// Returns whether its state may have changed.
+    fn demand(&mut self, window: &mut Window, id: NodeId) -> bool {
+        let node = &window.nodes[id];
+        let Some(question) = node.question.clone().filter(|_| node.state == State::Idle) else {
+            return false;
+        };
+        let ready = node.since + self.config.settle;
+        if ready > self.now {
+            // Titles often change several times in a row.
+            window.wake = Some(window.wake.map_or(ready, |at| at.min(ready)));
+            return false;
+        }
+        let name = self.program.nodes[id].name.clone();
+        if self.put(&name, &question) {
+            window.requests += 1;
+        }
+        window.stale.insert(id);
+        true
+    }
+
+    /// Ask unless the ledger has something better to offer. Returns whether that made a
+    /// new request.
+    pub(super) fn put(&mut self, name: &str, question: &Question) -> bool {
+        if self.ledger.state(&question.key, self.now).0 != State::Idle {
+            return false;
+        }
+        let Some(request) = self.ledger.ask(self.now, name, question) else {
+            return false;
+        };
+        self.effects.push(Effect::Ask(request));
+        // Others may have the same question without having had to ask it.
+        self.touch(&question.key);
+        if self.ledger.is_spent() {
+            self.touch_state(&State::Idle);
+        }
+        true
+    }
+
+    /// What the rules say. Filters come first; nothing else is worth asking for a window
+    /// that they leave out.
+    pub(super) fn judge(&self, window: &Window, listed: bool) -> Ruling {
+        let scene = self.scene(window, &window.nodes);
+        let mut ruling = Ruling::default();
+        let mut reads = Reads::default();
+        let mut filters = Vec::new();
+        let (mut pins, mut highlights) = (Vec::new(), Vec::new());
+        for (number, rule) in self.program.rules.iter().enumerate() {
+            match &rule.action {
+                CompiledAction::Capture { .. } | CompiledAction::SaveTrace => {
+                    let truth = scene.eval(&rule.condition, &mut reads);
+                    if let Truth::Unknown(unknown) = &truth
+                        && unknown.may_be_true
+                        && let Next::Ask(wants) = unknown.next()
+                    {
+                        ruling.wants.extend(wants);
+                    }
+                    let holds = match truth {
+                        Truth::True => Some(true),
+                        Truth::False => Some(false),
+                        Truth::Unknown(_) => None,
+                    };
+                    ruling.evidence.push((number, holds));
+                }
+                _ if !listed => {}
+                CompiledAction::Filter => {
+                    let truth = scene.eval(&rule.condition, &mut reads);
+                    match &truth {
+                        Truth::True => {}
+                        Truth::False => {
+                            ruling.hidden_by.get_or_insert(number);
+                        }
+                        Truth::Unknown(unknown) => {
+                            if rule.on_unknown == OnUnknown::Hide {
+                                ruling.hidden_by.get_or_insert(number);
+                            }
+                            ruling.undecided.push(Undecided {
+                                rule: rule.name.clone(),
+                                causes: self.causes(&unknown.causes),
+                            });
+                        }
+                    }
+                    filters.push(truth);
+                }
+                CompiledAction::Pin(_) => {
+                    let truth = scene.eval(&rule.condition, &mut reads);
+                    if truth == Truth::True {
+                        ruling.pinned_by.get_or_insert(number);
+                    }
+                    pins.push(truth);
+                }
+                CompiledAction::Highlight(_) => {
+                    let truth = scene.eval(&rule.condition, &mut reads);
+                    if truth == Truth::True {
+                        ruling.highlighted_by.get_or_insert(number);
+                    }
+                    highlights.push(truth);
+                }
+            }
+        }
+        if listed {
+            // Filters work together like all(), rules with the same effect like any().
+            match Truth::all(filters) {
+                Truth::Unknown(unknown) if unknown.can_change() => {
+                    if let Next::Ask(wants) = unknown.next() {
+                        ruling.wants.extend(wants);
+                    }
+                }
+                Truth::False => {}
+                _ if ruling.hidden_by.is_some() => {}
+                _ => {
+                    for rules in [pins, highlights] {
+                        if let Truth::Unknown(unknown) = Truth::any(rules)
+                            && unknown.may_be_true
+                            && let Next::Ask(wants) = unknown.next()
+                        {
+                            ruling.wants.extend(wants);
+                        }
+                    }
+                }
+            }
+        }
+        ruling.reads = reads;
+        ruling
+    }
+
+    fn row(&self, window: &Window, ruling: &Ruling) -> Row {
+        let int = |field| match window.facts.get(&field)?.value()? {
+            Value::Int(value) => Some(*value),
+            _ => None,
+        };
+        let geometry = || {
+            Some((
+                int(FieldId::GeomX)?,
+                int(FieldId::GeomY)?,
+                int(FieldId::GeomWidth)?,
+                int(FieldId::GeomHeight)?,
+            ))
+        };
+        let name = |rule: usize| self.program.rules[rule].name.clone();
+        let title = window.facts.get(&FieldId::WindowTitle);
+        Row {
+            window: window.key,
+            title: title.map_or(Fact::Missing(Reason::NotSet), |title| title.fact.clone()),
+            geometry: geometry(),
+            map_state: window.symbol(FieldId::MapState).map(str::to_string),
+            override_redirect: window.holds(FieldId::OverrideRedirect),
+            app: window
+                .symbol(FieldId::AppId)
+                .or(window.symbol(FieldId::AppStatus))
+                .unwrap_or("unresolved")
+                .to_string(),
+            labels: self.labels(window),
+            undecided: ruling.undecided.clone(),
+            pinned_by: if window.pinned_by_hand {
+                Some("hand".to_string())
+            } else {
+                let block = || window.pinned_by_block.clone();
+                ruling.pinned_by.map(name).or_else(block)
+            },
+            highlighted_by: ruling.highlighted_by.map(name),
+        }
+    }
+
+    /// Decisions with something to say about a window.
+    fn labels(&self, window: &Window) -> Vec<(String, State)> {
+        let nodes = self.program.nodes.iter().zip(&window.nodes);
+        nodes
+            .filter(|(_, standing)| match standing.state {
+                State::Ready(_) | State::Failed(_) => true,
+                // Waiting for itself, not for something it builds on.
+                State::Pending(_) => standing.question.is_some(),
+                State::Unknown(_) => standing.question.is_some(),
+                State::Idle => false,
+            })
+            .map(|(node, standing)| (node.name.clone(), standing.state.clone()))
+            .collect()
+    }
+
+    /// Rules that gather evidence act when they begin to hold.
+    fn gather(&mut self, window: &mut Window, ruling: &Ruling) {
+        let program = self.program.clone();
+        for (number, holds) in &ruling.evidence {
+            match holds {
+                Some(true) if window.fired.insert(*number) => {
+                    let rule = &program.rules[*number];
+                    let title = window.facts.get(&FieldId::WindowTitle);
+                    let action = Action {
+                        id: format!("rule{number}/{}/{}", window.key, window.event),
+                        event: window.event,
+                        on: window.event_kind,
+                        window: Some(window.key),
+                        title: title.and_then(Observation::value).cloned(),
+                        previous: None,
+                        because: rule.name.clone(),
+                        labels: self.labels(window),
+                        gaps: Vec::new(),
+                        kind: ActionKind::Highlight,
+                    };
+                    self.collect(&rule.action, action, window.event_at, None);
+                }
+                Some(false) => {
+                    window.fired.remove(number);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ---- housekeeping
+
+    fn cancel_abandoned(&mut self) {
+        if self.ledger.open().next().is_none() {
+            return;
+        }
+        let mut wanted: HashSet<Key> = HashSet::new();
+        let live = self.windows.values().flat_map(|window| &window.nodes);
+        let runs = self.runs.values().flat_map(Run::standings);
+        for standing in live.chain(runs) {
+            if let (State::Pending(_), Some(key)) = (&standing.state, standing.key()) {
+                wanted.insert(key.clone());
+            }
+        }
+        let windows = &self.windows;
+        let abandoned = self.ledger.abandon(|asked| {
+            // What a closed window asked last belongs to its history.
+            let closed = |subscriber: &Subscriber| {
+                matches!(subscriber.asker, Asker::Live(_))
+                    && subscriber
+                        .window
+                        .is_some_and(|window| !windows.contains_key(&window))
+            };
+            wanted.contains(&asked.key) || asked.subscribers.iter().any(closed)
+        });
+        if !abandoned.is_empty() {
+            self.effects.push(Effect::Cancel(abandoned));
+        }
+    }
+
+    fn forget(&mut self) {
+        let lookback = self.program.lookback;
+        let gathers = self.program.rules.iter().any(|rule| {
+            matches!(
+                rule.action,
+                CompiledAction::Capture { .. } | CompiledAction::SaveTrace
+            )
+        });
+        // Evidence is wanted from before the event, however long the answer took.
+        let patience = if gathers {
+            self.config.request_timeout
+        } else {
+            0
+        };
+        let runs = self
+            .runs
+            .values()
+            .map(|run| run.at.saturating_sub(lookback));
+        let collections = self.collections.iter().map(|collection| collection.from);
+        let keep = runs
+            .chain(collections)
+            .min()
+            .unwrap_or(Micros::MAX)
+            .min(self.now.saturating_sub(lookback + patience));
+        self.history.forget_before(keep);
+    }
+}
+
+impl Via {
+    /// The reply itself, for those who had been waiting for it.
+    fn awaited(self) -> Via {
+        match self {
+            Via::Cache(request) => Via::Request(request),
+            via => via,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::facts::{MILLISECOND, SECOND};
+    use crate::dsl::v2::{check, parse};
+
+    const RULES: &str = r#"version 2;
+        enum Role { application, dialog, other }
+        enum Purpose { work, play }
+        decision role: Role {
+            when wm.type=DIALOG => dialog;
+            when all(wm.type=NORMAL, attrs.override_redirect=false) => application;
+            otherwise choose("role", inputs=[window.title, wm.class], options=Role);
+        }
+        decision purpose: Purpose = choose("purpose", inputs=[role, window.title], options=Purpose);
+        decision related: Bool requires context.project {
+            when binding.project=context.project.name => true;
+            otherwise decide("related", inputs=[window.title, context.project]);
+        }
+        decision distraction: Score = score("distraction",
+            inputs=[purpose, session.previous_active.title]);
+        attrs.map_state=Viewable: filter;
+        rule kept { match not(role=other); on_unknown hide; action filter; }
+        all(role=dialog, related=true): pin;
+        any(distraction>0.5, session.mapped_for>300ms): highlight;
+        events.of(window).last(200ms).count()>2: pin;
+        related=true: capture(before=100ms, after=100ms);
+        on active_window_changed {
+            let why = choose("why", inputs=[previous, current, events.last(1s)], options=[a, b]);
+            when all(why=a, role=dialog) { highlight(current); pin(previous); }
+        }
+        on destroy { when lifetime<500ms { save_trace(); } }"#;
+
+    /// A small generator, so that a failure can be repeated by its seed.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % limit
+        }
+    }
+
+    fn random_input(random: &mut Random, world: &mut World, at: Micros) -> Option<Input> {
+        let known = |field, value| (field, Observation::known(value, "test", at));
+        let titles = ["a", "b", "c", "Save?"];
+        let title = Value::str(titles[random.below(4) as usize]);
+        let window = (!world.windows.is_empty())
+            .then(|| world.windows[random.below(world.windows.len() as u64) as usize]);
+        let mut event = |kind, window, facts| {
+            world.events += 1;
+            Some(Input::Event(WindowEvent {
+                id: world.events,
+                at,
+                server_time: None,
+                kind,
+                window,
+                facts,
+                stacking: None,
+            }))
+        };
+        match random.below(16) {
+            0 | 1 => {
+                world.generation += 1;
+                let key = WindowKey {
+                    session: 1,
+                    xid: random.below(5) as u32,
+                    generation: world.generation,
+                };
+                world.windows.retain(|old| old.xid != key.xid);
+                world.windows.push(key);
+                let kinds = [Some("DIALOG"), Some("NORMAL"), None];
+                let mut facts = Facts::from([
+                    known(FieldId::WindowId, Value::Id(key.xid)),
+                    known(FieldId::WindowTitle, title),
+                    known(FieldId::OverrideRedirect, Value::Bool(random.below(2) == 0)),
+                    known(FieldId::MapState, Value::sym("Viewable")),
+                ]);
+                if let Some(kind) = kinds[random.below(3) as usize] {
+                    facts.extend([known(FieldId::WmType, Value::sym(kind))]);
+                }
+                event(EventKind::Create, Some(key), facts)
+            }
+            2 => {
+                let key = window?;
+                world.windows.retain(|old| *old != key);
+                event(EventKind::Destroy, Some(key), Facts::new())
+            }
+            3 | 4 => event(
+                EventKind::TitleChanged,
+                Some(window?),
+                Facts::from([known(FieldId::WindowTitle, title)]),
+            ),
+            5 => event(
+                EventKind::Configure,
+                Some(window?),
+                Facts::from([known(FieldId::GeomX, Value::Int(random.below(9) as i64))]),
+            ),
+            6 => {
+                let (kind, state) = [(EventKind::Map, "Viewable"), (EventKind::Unmap, "Unmapped")]
+                    [random.below(2) as usize];
+                let facts = Facts::from([known(FieldId::MapState, Value::sym(state))]);
+                event(kind, Some(window?), facts)
+            }
+            7 | 8 => {
+                let window = window.filter(|_| random.below(4) > 0);
+                let id = window.map(|key| known(FieldId::ActiveId, Value::Id(key.xid)));
+                event(
+                    EventKind::ActiveWindowChanged,
+                    window,
+                    id.into_iter().collect(),
+                )
+            }
+            9 => {
+                let name = Value::str(["p", "q"][random.below(2) as usize]);
+                let facts = Facts::from([known(FieldId::ProjectName, name)]);
+                Some(Input::Context(if random.below(3) == 0 {
+                    Facts::new()
+                } else {
+                    facts
+                }))
+            }
+            10 => Some(Input::Bind {
+                window: window?,
+                project: (random.below(2) == 0).then(|| "p".to_string()),
+            }),
+            11 => Some(Input::Pin {
+                window: window?,
+                on: random.below(2) == 0,
+            }),
+            _ => {
+                if world.open.is_empty() {
+                    return Some(Input::Tick);
+                }
+                let position = random.below(world.open.len() as u64) as usize;
+                let request = world.open.remove(position);
+                let answer = |verdict| {
+                    Outcome::Answer(Answer {
+                        verdict,
+                        confidence: Some(0.9),
+                        model: None,
+                    })
+                };
+                let outcome = match (random.below(10), request.ask) {
+                    (0, _) => Outcome::Failed(ProviderError::Overloaded),
+                    (1, _) => Outcome::Failed(ProviderError::Refused("no".into())),
+                    (2, _) => Outcome::Cancelled,
+                    (3, _) => answer(Verdict::Abstain),
+                    (_, Ask::Decide) => answer(Verdict::Bool(random.below(2) == 0)),
+                    (_, Ask::Score) => answer(Verdict::Score(random.below(11) as f64 / 10.0)),
+                    (_, Ask::Choose) => {
+                        let options = &request.options;
+                        let option = random.below(options.len() as u64) as usize;
+                        answer(Verdict::Choice(options[option].clone()))
+                    }
+                };
+                Some(Input::Receipt(Completion {
+                    request: request.id,
+                    outcome,
+                }))
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct World {
+        windows: Vec<WindowKey>,
+        generation: u64,
+        events: EventId,
+        open: Vec<Request>,
+    }
+
+    /// Working out only what a change concerns must give what working out everything
+    /// would, and the same inputs must give the same effects.
+    #[test]
+    fn incremental_evaluation_misses_nothing() {
+        let program = check::compile(&parse(RULES).unwrap()).unwrap_or_else(|e| panic!("{e:#?}"));
+        let program = Arc::new(program);
+        let config = Config {
+            model: Some(ModelPolicy {
+                provider: "mock".into(),
+                model: "m".into(),
+                allowed: [Sensitivity::Basic, Sensitivity::Title, Sensitivity::Project].into(),
+                min_confidence: 0.5,
+            }),
+            budget: 150,
+            request_timeout: 2 * SECOND,
+            ..Default::default()
+        };
+        let mut seen = Stats::default();
+        for seed in 0..12 {
+            let mut random = Random(seed);
+            let mut world = World::default();
+            let mut engine = Engine::new(program.clone(), config.clone());
+            let mut twin = Engine::new(program.clone(), config.clone());
+            let mut now = 0;
+            for step in 0..300 {
+                now += random.below(80) * MILLISECOND;
+                if random.below(4) == 0 {
+                    // Exactly on time, as a timer would.
+                    now = engine.next_wake().unwrap_or(now).max(now);
+                }
+                let mut inputs = Vec::new();
+                if step == 0 {
+                    inputs.push(Input::Observing);
+                }
+                for _ in 0..=random.below(3) {
+                    inputs.extend(random_input(&mut random, &mut world, now));
+                }
+                let effects = engine.step(now, inputs.clone());
+                assert_eq!(
+                    twin.step(now, inputs.clone()),
+                    effects,
+                    "seed {seed} step {step}"
+                );
+                for effect in &effects {
+                    if let Effect::Ask(request) = effect {
+                        world.open.push(request.clone());
+                    }
+                }
+                let before = engine.stats();
+                for window in engine.windows.values_mut().filter(|window| !window.asleep) {
+                    window.redo = true;
+                }
+                let more = engine.step(now, Vec::new());
+                assert_eq!(more, [], "seed {seed} step {step} after {inputs:#?}");
+                engine.ledger.stats = before;
+                assert!(engine.next_wake().is_none_or(|at| at > now), "seed {seed}");
+            }
+            assert!(engine.stats().requests <= 150 + 60, "{:?}", engine.stats());
+            let stats = engine.stats();
+            seen.late += stats.late;
+            seen.cache_hits += stats.cache_hits;
+            seen.cancelled += stats.cancelled;
+            seen.overloaded += stats.overloaded;
+        }
+        // The runs have to reach the interesting corners to mean anything.
+        let corners = [seen.late, seen.cache_hits, seen.cancelled, seen.overloaded];
+        assert!(corners.iter().all(|&count| count > 5), "{seen:?}");
+    }
+}

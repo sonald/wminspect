@@ -1,0 +1,925 @@
+//! The state machine under fixed events and fixed answers: no server, no model, no clock.
+
+use std::sync::Arc;
+
+use wminspect::core::facts::*;
+use wminspect::dsl::v2::{check, parse};
+use wminspect::runtime::*;
+
+const MS: Micros = MILLISECOND;
+
+struct Sim {
+    engine: Engine,
+    events: EventId,
+    effects: Vec<Effect>,
+}
+
+fn window(xid: u32, generation: u64) -> WindowKey {
+    WindowKey {
+        session: 1,
+        xid,
+        generation,
+    }
+}
+
+fn policy(allowed: &[Sensitivity]) -> ModelPolicy {
+    ModelPolicy {
+        provider: "mock".into(),
+        model: "test".into(),
+        allowed: allowed.iter().copied().collect(),
+        min_confidence: 0.0,
+    }
+}
+
+fn everything() -> ModelPolicy {
+    use Sensitivity::*;
+    policy(&[Basic, Title, Project])
+}
+
+fn facts(values: &[(FieldId, Value)], at: Micros) -> Facts {
+    values
+        .iter()
+        .map(|(field, value)| (*field, Observation::known(value.clone(), "test", at)))
+        .collect()
+}
+
+fn title(text: &str) -> (FieldId, Value) {
+    (FieldId::WindowTitle, Value::str(text))
+}
+
+/// A mapped client with an ordinary shape.
+fn ordinary(name: &str) -> Vec<(FieldId, Value)> {
+    vec![
+        title(name),
+        (FieldId::WindowKind, Value::sym("client")),
+        (FieldId::MapState, Value::sym("Viewable")),
+        (FieldId::OverrideRedirect, Value::Bool(false)),
+        (FieldId::GeomX, Value::Int(0)),
+        (FieldId::GeomY, Value::Int(0)),
+        (FieldId::GeomWidth, Value::Int(640)),
+        (FieldId::GeomHeight, Value::Int(480)),
+    ]
+}
+
+impl Sim {
+    fn new(rules: &str, config: Config) -> Self {
+        let program = parse(&format!("version 2; {rules}")).unwrap();
+        let program = check::compile(&program).unwrap_or_else(|errors| panic!("{errors:#?}"));
+        let mut engine = Engine::new(Arc::new(program), config);
+        engine.step(0, vec![Input::Observing]);
+        Sim {
+            engine,
+            events: 0,
+            effects: Vec::new(),
+        }
+    }
+
+    fn with_model(rules: &str) -> Self {
+        Self::new(
+            rules,
+            Config {
+                model: Some(everything()),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn step(&mut self, at: Micros, inputs: Vec<Input>) -> Vec<Effect> {
+        let effects = self.engine.step(at, inputs);
+        self.effects.extend(effects.clone());
+        effects
+    }
+
+    fn event(
+        &mut self,
+        at: Micros,
+        kind: EventKind,
+        window: WindowKey,
+        values: &[(FieldId, Value)],
+    ) -> WindowEvent {
+        self.events += 1;
+        WindowEvent {
+            id: self.events,
+            at,
+            server_time: None,
+            kind,
+            window: Some(window),
+            facts: facts(values, at),
+            stacking: None,
+        }
+    }
+
+    fn happens(
+        &mut self,
+        at: Micros,
+        kind: EventKind,
+        window: WindowKey,
+        values: &[(FieldId, Value)],
+    ) -> Vec<Effect> {
+        let event = self.event(at, kind, window, values);
+        self.step(at, vec![Input::Event(event)])
+    }
+
+    fn tick(&mut self, at: Micros) -> Vec<Effect> {
+        self.step(at, vec![Input::Tick])
+    }
+
+    fn answer(&mut self, at: Micros, request: RequestId, verdict: Verdict) -> Vec<Effect> {
+        let outcome = Outcome::Answer(Answer {
+            verdict,
+            confidence: None,
+            model: None,
+        });
+        self.reply(at, request, outcome)
+    }
+
+    fn choose(&mut self, at: Micros, request: RequestId, option: &str) -> Vec<Effect> {
+        self.answer(at, request, Verdict::Choice(option.into()))
+    }
+
+    fn reply(&mut self, at: Micros, request: RequestId, outcome: Outcome) -> Vec<Effect> {
+        self.step(at, vec![Input::Receipt(Completion { request, outcome })])
+    }
+
+    fn context(&mut self, at: Micros, values: &[(FieldId, Value)]) -> Vec<Effect> {
+        self.step(at, vec![Input::Context(facts(values, at))])
+    }
+
+    fn requests(&self) -> Vec<Request> {
+        self.effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Ask(request) => Some(request.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn labels(&self, name: &str) -> Vec<Label> {
+        self.effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Label(label) if label.name == name => Some(label.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn actions(&self) -> Vec<Action> {
+        self.effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Act(action) => Some(action.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn row(&self, window: WindowKey) -> Option<Row> {
+        let rows = self.engine.view();
+        rows.into_iter().find(|row| row.window == window).cloned()
+    }
+
+    /// The label of a listed window, as text.
+    fn shown(&self, window: WindowKey, name: &str) -> Option<String> {
+        let row = self.row(window)?;
+        let (_, state) = row.labels.into_iter().find(|(label, _)| label == name)?;
+        Some(state.to_string())
+    }
+}
+
+const INTENT: &str = "enum Intent { save_changes, progress, other }
+    decision intent: Intent = choose(\"what is it for\", inputs=[window.title], options=Intent);
+    intent=save_changes: highlight;";
+
+/// The experiment in section 11 of the design.
+#[test]
+fn answers_go_to_the_window_that_asked() {
+    let mut sim = Sim::with_model(INTENT);
+    let (first, second) = (window(0x42, 1), window(0x42, 2));
+    use EventKind::*;
+    sim.happens(0, Create, first, &ordinary("Save changes to main.rs?"));
+    let evaluations = sim.engine.stats().evaluations;
+    for i in 1..=20 {
+        sim.happens(
+            i * 4 * MS,
+            Configure,
+            first,
+            &[(FieldId::GeomX, Value::Int(i as i64))],
+        );
+    }
+    assert_eq!(sim.engine.stats().evaluations, evaluations);
+    sim.happens(100 * MS, Destroy, first, &[]);
+    sim.happens(130 * MS, Create, second, &ordinary("Copying files"));
+
+    let requests = sim.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(!sim.effects.iter().any(|e| matches!(e, Effect::Cancel(_))));
+
+    sim.choose(160 * MS, requests[1].id, "progress");
+    assert_eq!(sim.shown(second, "intent").unwrap(), "progress");
+    let late = sim.choose(200 * MS, requests[0].id, "save_changes");
+
+    // The old window's answer is kept with its event and nowhere else.
+    let [Effect::Label(label)] = &late[..] else {
+        panic!("{late:#?}")
+    };
+    assert_eq!(label.place, Place::History);
+    assert_eq!((label.event, label.window), (1, Some(first)));
+    assert_eq!(label.state, State::Ready(Value::sym("save_changes")));
+    assert_eq!(sim.shown(second, "intent").unwrap(), "progress");
+    assert_eq!(sim.engine.stats().late, 1);
+    assert_eq!(sim.engine.stats().requests, 2);
+    let wrong = |effect: &Effect| match effect {
+        Effect::Show(row) => format!("{:?}", row.labels).contains("save_changes"),
+        _ => false,
+    };
+    assert!(!sim.effects.iter().any(wrong));
+}
+
+#[test]
+fn going_back_to_an_earlier_title_reuses_the_answer() {
+    let mut sim = Sim::with_model(INTENT);
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Create, key, &ordinary("A"));
+    sim.happens(10 * MS, EventKind::TitleChanged, key, &[title("B")]);
+    // Nobody waits for A any more; the request may still finish.
+    let cancelled = sim.effects.iter().find_map(|effect| match effect {
+        Effect::Cancel(ids) => Some(ids.clone()),
+        _ => None,
+    });
+    assert_eq!(cancelled, Some(vec![1]));
+    let late = sim.choose(20 * MS, 1, "save_changes");
+    assert!(matches!(&late[..], [Effect::Label(label)] if label.place == Place::History));
+    assert_eq!(sim.shown(key, "intent").unwrap(), "pending (request 2)");
+
+    sim.happens(30 * MS, EventKind::TitleChanged, key, &[title("A")]);
+    assert_eq!(sim.shown(key, "intent").unwrap(), "save_changes");
+    assert_eq!(sim.requests().len(), 2);
+    let label = sim.labels("intent").pop().unwrap();
+    assert_eq!((label.via, label.event), (Via::Cache(1), 3));
+    // The answer about B belongs to event 2.
+    let late = sim.choose(40 * MS, 2, "progress");
+    assert!(matches!(&late[..], [Effect::Label(label)] if label.event == 2));
+    assert_eq!(sim.shown(key, "intent").unwrap(), "save_changes");
+}
+
+#[test]
+fn a_cancelled_question_can_be_asked_again() {
+    let mut sim = Sim::with_model(INTENT);
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Create, key, &ordinary("A"));
+    sim.happens(10 * MS, EventKind::TitleChanged, key, &[title("B")]);
+    sim.happens(20 * MS, EventKind::TitleChanged, key, &[title("A")]);
+    assert_eq!(sim.requests().len(), 2);
+    let effects = sim.reply(30 * MS, 1, Outcome::Cancelled);
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::Ask(request) if request.id == 3))
+    );
+    sim.choose(40 * MS, 3, "progress");
+    assert_eq!(sim.shown(key, "intent").unwrap(), "progress");
+}
+
+#[test]
+fn windows_with_the_same_question_share_one_request() {
+    let mut sim = Sim::with_model(INTENT);
+    for xid in 1..=3 {
+        sim.happens(0, EventKind::Create, window(xid, 1), &ordinary("Save?"));
+    }
+    assert_eq!(sim.requests().len(), 1);
+    sim.choose(MS, 1, "save_changes");
+    for xid in 1..=3 {
+        assert_eq!(sim.shown(window(xid, 1), "intent").unwrap(), "save_changes");
+        assert!(sim.row(window(xid, 1)).unwrap().highlighted_by.is_some());
+    }
+}
+
+const ROLE: &str = r#"enum Role { application, dialog, notification, other }
+    decision role: Role {
+        when wm.type=DIALOG => dialog;
+        when all(wm.type=NORMAL, wm.type_source=explicit) => application;
+        otherwise choose("which role", inputs=[window.title, wm.class], options=Role);
+    }"#;
+
+/// Acceptance row 1: a declared normal window needs no model.
+#[test]
+fn an_editor_with_a_compose_file_is_kept_without_asking() {
+    let mut sim = Sim::with_model(&format!("{ROLE} role=application: filter;"));
+    let key = window(0x42, 1);
+    let mut values = ordinary("docker-compose.yml — wminspect");
+    values.push((FieldId::WmType, Value::sym("NORMAL")));
+    values.push((FieldId::WmTypeSource, Value::sym("explicit")));
+    sim.happens(0, EventKind::Create, key, &values);
+    assert_eq!(sim.shown(key, "role").unwrap(), "application");
+    assert!(sim.requests().is_empty());
+
+    let explanation = sim.engine.explain(key).unwrap();
+    assert!(explanation.shown);
+    assert_eq!(explanation.model_calls, 0);
+    let text = explanation.to_string();
+    assert!(text.contains("docker-compose.yml"), "{text}");
+    assert!(text.contains("branch 2: all(wm.type=NORMAL"), "{text}");
+}
+
+const RELATED: &str = r#"decision related: Bool requires context.project {
+        when binding.project=context.project.name => true;
+        otherwise decide("is it about the project",
+            inputs=[window.title, app.categories, context.project]);
+    }
+    related=true: pin;"#;
+
+/// Acceptance row 2: the application is shared, the project is not.
+#[test]
+fn two_windows_of_one_application_are_judged_separately() {
+    let mut sim = Sim::with_model(RELATED);
+    let (first, second) = (window(1, 1), window(2, 1));
+    for (key, name) in [(first, "WM_CLASS — ICCCM"), (second, "New Tab")] {
+        let mut values = ordinary(name);
+        values.push((FieldId::AppId, Value::str("chromium.desktop")));
+        values.push((
+            FieldId::AppCategories,
+            Value::Set(vec!["WebBrowser".into()]),
+        ));
+        sim.happens(0, EventKind::Create, key, &values);
+    }
+    // Without a project there is nothing to relate to.
+    assert!(sim.requests().is_empty());
+    let label = &sim.labels("related")[0];
+    assert_eq!(
+        label.state,
+        State::Unknown(Reason::MissingContext("context.project".into()))
+    );
+    assert_eq!(sim.row(first).unwrap().app, "chromium.desktop");
+    assert_eq!(sim.row(second).unwrap().app, "chromium.desktop");
+
+    sim.context(MS, &[(FieldId::ProjectName, Value::str("wminspect"))]);
+    let requests = sim.requests();
+    assert_eq!(requests.len(), 2);
+    sim.answer(2 * MS, requests[0].id, Verdict::Bool(true));
+    sim.answer(3 * MS, requests[1].id, Verdict::Abstain);
+    assert!(sim.row(first).unwrap().pinned_by.is_some());
+    assert!(sim.row(second).unwrap().pinned_by.is_none());
+    assert_eq!(sim.shown(second, "related").unwrap(), "unknown: abstained");
+
+    // A window the user bound to the project needs no opinion.
+    let bind = Input::Bind {
+        window: second,
+        project: Some("wminspect".into()),
+    };
+    sim.step(4 * MS, vec![bind]);
+    assert_eq!(sim.shown(second, "related").unwrap(), "true");
+    assert_eq!(sim.requests().len(), 2);
+}
+
+#[test]
+fn a_new_goal_only_concerns_what_builds_on_it() {
+    let mut sim = Sim::with_model(&format!("{ROLE} {RELATED} role=dialog: highlight;"));
+    let key = window(1, 1);
+    sim.context(0, &[(FieldId::ProjectName, Value::str("a"))]);
+    sim.happens(
+        0,
+        EventKind::Create,
+        key,
+        &ordinary("X11 Window Properties"),
+    );
+    let names = |sim: &Sim| {
+        let requests = sim.requests();
+        requests.into_iter().map(|r| r.name).collect::<Vec<_>>()
+    };
+    let mut asked = names(&sim);
+    asked.sort();
+    assert_eq!(asked, ["related", "role"]);
+    for request in sim.requests() {
+        let verdict = match request.ask {
+            wminspect::dsl::v2::ast::Ask::Decide => Verdict::Bool(true),
+            _ => Verdict::Choice("other".into()),
+        };
+        sim.answer(MS, request.id, verdict);
+    }
+    sim.context(2 * MS, &[(FieldId::ProjectName, Value::str("b"))]);
+    assert_eq!(names(&sim)[2..], ["related"]);
+    assert_eq!(sim.shown(key, "role").unwrap(), "other");
+    // The answer for the old goal must not be shown while the new one is open.
+    assert!(sim.row(key).unwrap().pinned_by.is_none());
+    // Moving the window asks nothing.
+    sim.happens(
+        3 * MS,
+        EventKind::Configure,
+        key,
+        &[(FieldId::GeomX, Value::Int(5))],
+    );
+    assert_eq!(sim.requests().len(), 3);
+}
+
+/// Acceptance row 5: a silent model neither hides windows nor holds up the query.
+#[test]
+fn a_silent_model_leaves_windows_undecided() {
+    let mut sim = Sim::with_model(&format!("{ROLE} not(role=notification): filter;"));
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Create, key, &ordinary("?"));
+    let row = sim.row(key).unwrap();
+    assert_eq!(row.undecided[0].causes, ["role pending (request 1)"]);
+    // The world goes on.
+    sim.happens(MS, EventKind::Create, window(2, 1), &ordinary("?"));
+    assert!(sim.row(window(2, 1)).is_some());
+    assert!(sim.engine.is_waiting());
+
+    sim.step(2 * MS, vec![Input::Deadline]);
+    assert!(!sim.engine.is_waiting());
+    let row = sim.row(key).unwrap();
+    assert_eq!(row.undecided[0].causes, ["role failed: deadline_exceeded"]);
+    assert_eq!(sim.shown(key, "role").unwrap(), "failed: deadline_exceeded");
+}
+
+#[test]
+fn unknown_filters_can_be_told_to_hide() {
+    let rule = "rule only { match role=dialog; on_unknown hide; action filter; }";
+    let mut sim = Sim::with_model(&format!("{ROLE} {rule}"));
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Create, key, &ordinary("?"));
+    assert!(sim.row(key).is_none());
+    let effects = sim.choose(MS, 1, "dialog");
+    assert!(effects.iter().any(|e| matches!(e, Effect::Show(_))));
+    let effects = sim.happens(2 * MS, EventKind::TitleChanged, key, &[title("!")]);
+    assert!(effects.contains(&Effect::Hide(key)));
+}
+
+#[test]
+fn a_full_queue_is_counted_and_tried_again() {
+    let mut sim = Sim::with_model(INTENT);
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Create, key, &ordinary("?"));
+    sim.reply(0, 1, Outcome::Failed(ProviderError::Overloaded));
+    assert_eq!(sim.shown(key, "intent").unwrap(), "failed: overloaded");
+    assert_eq!(sim.engine.stats().overloaded, 1);
+    let wake = sim.engine.next_wake().unwrap();
+    assert!(sim.tick(wake - 1).is_empty());
+    let effects = sim.tick(wake);
+    assert!(effects.iter().any(|e| matches!(e, Effect::Ask(_))));
+}
+
+#[test]
+fn an_answer_that_takes_too_long_is_a_failure() {
+    let mut sim = Sim::with_model(INTENT);
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Create, key, &ordinary("?"));
+    let wake = sim.engine.next_wake().unwrap();
+    assert_eq!(wake, 30 * SECOND);
+    sim.tick(wake);
+    assert_eq!(sim.shown(key, "intent").unwrap(), "failed: timeout");
+    // Better late than never.
+    sim.choose(wake + MS, 1, "progress");
+    assert_eq!(sim.shown(key, "intent").unwrap(), "progress");
+}
+
+#[test]
+fn without_a_model_rules_still_work() {
+    let rules = format!("{ROLE} not(role=notification): filter;");
+    let mut sim = Sim::new(&rules, Config::default());
+    let (plain, dialog) = (window(1, 1), window(2, 1));
+    sim.happens(0, EventKind::Create, plain, &ordinary("?"));
+    let mut values = ordinary("Save?");
+    values.push((FieldId::WmType, Value::sym("DIALOG")));
+    sim.happens(0, EventKind::Create, dialog, &values);
+    assert_eq!(sim.shown(dialog, "role").unwrap(), "dialog");
+    let row = sim.row(plain).unwrap();
+    assert_eq!(row.undecided[0].causes, ["role model_disabled"]);
+    assert!(sim.requests().is_empty());
+    assert!(!sim.engine.is_waiting());
+}
+
+#[test]
+fn a_window_that_is_filtered_out_costs_nothing() {
+    let rules = format!("{INTENT} attrs.map_state=Viewable: filter;");
+    let mut sim = Sim::with_model(&rules);
+    let key = window(1, 1);
+    let mut values = ordinary("Save?");
+    values[2].1 = Value::sym("Unmapped");
+    sim.happens(0, EventKind::Create, key, &values);
+    assert!(sim.requests().is_empty());
+    assert!(sim.row(key).is_none());
+    let map = [(FieldId::MapState, Value::sym("Viewable"))];
+    sim.happens(MS, EventKind::Map, key, &map);
+    assert_eq!(sim.requests().len(), 1);
+    // Pinning does not bring back what a filter leaves out either.
+    sim.step(
+        2 * MS,
+        vec![Input::Pin {
+            window: key,
+            on: true,
+        }],
+    );
+    assert_eq!(sim.row(key).unwrap().pinned_by.as_deref(), Some("hand"));
+    let unmap = [(FieldId::MapState, Value::sym("Unmapped"))];
+    sim.happens(3 * MS, EventKind::Unmap, key, &unmap);
+    assert!(sim.row(key).is_none());
+}
+
+#[test]
+fn questions_wait_for_the_ones_they_build_on() {
+    let rules = format!(
+        "{ROLE} enum Purpose {{ work, play }}
+         decision purpose: Purpose = choose(\"purpose\", inputs=[role, window.title],
+             options=Purpose);
+         purpose=play: highlight;"
+    );
+    let mut sim = Sim::with_model(&rules);
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Create, key, &ordinary("?"));
+    assert_eq!(sim.requests().len(), 1);
+    assert_eq!(sim.requests()[0].name, "role");
+    sim.choose(MS, 1, "application");
+    let request = sim.requests().pop().unwrap();
+    assert_eq!(request.name, "purpose");
+    assert_eq!(
+        request.inputs[0].content,
+        Content::Fact(Fact::Known(Value::sym("application")))
+    );
+    // A failed input is passed on as missing; the question itself can still be answered.
+    let mut sim = Sim::with_model(&rules);
+    sim.happens(0, EventKind::Create, key, &ordinary("?"));
+    sim.reply(
+        MS,
+        1,
+        Outcome::Failed(ProviderError::Refused("quota".into())),
+    );
+    let request = sim.requests().pop().unwrap();
+    assert_eq!(request.name, "purpose");
+    let upstream = Fact::Missing(Reason::Upstream("refused".into()));
+    assert_eq!(request.inputs[0].content, Content::Fact(upstream));
+}
+
+#[test]
+fn the_provider_only_sees_what_it_may() {
+    let rules = format!(
+        "{ROLE} decision secret: Bool {{ when window.title=\"secret*\" => true; }}
+         decision wide: Bool = decide(\"wide\", inputs=[role, secret, geom.width]);
+         any(wide=true, role=dialog): pin;"
+    );
+    let mut sim = Sim::new(
+        &rules,
+        Config {
+            model: Some(policy(&[Sensitivity::Basic])),
+            ..Default::default()
+        },
+    );
+    let key = window(1, 1);
+    let mut values = ordinary("secret.txt");
+    values.push((FieldId::WmClass, Value::str("Editor")));
+    sim.happens(0, EventKind::Create, key, &values);
+    let request = &sim.requests()[0];
+    assert_eq!(request.name, "role");
+    let withheld = Content::Fact(Fact::Missing(Reason::NotAuthorized));
+    assert_eq!(request.inputs[0].content, withheld);
+    assert!(!format!("{:?}", sim.requests()).contains("secret.txt"));
+    sim.choose(MS, 1, "application");
+    let request = sim.requests().pop().unwrap();
+    assert_eq!(request.name, "wide");
+    // The role was found without the title; the other decision looked at it.
+    let role = Fact::Known(Value::sym("application"));
+    assert_eq!(request.inputs[0].content, Content::Fact(role));
+    assert_eq!(request.inputs[1].content, withheld);
+
+    let mut sim = Sim::new(
+        INTENT,
+        Config {
+            model: Some(policy(&[Sensitivity::Basic])),
+            ..Default::default()
+        },
+    );
+    sim.happens(0, EventKind::Create, key, &values);
+    assert!(sim.requests().is_empty());
+    assert_eq!(
+        sim.labels("intent")[0].state,
+        State::Unknown(Reason::NotAuthorized)
+    );
+}
+
+#[test]
+fn quickly_changing_titles_are_asked_about_once() {
+    let mut sim = Sim::new(
+        INTENT,
+        Config {
+            model: Some(everything()),
+            settle: 50 * MS,
+            ..Default::default()
+        },
+    );
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Create, key, &ordinary("0%"));
+    for i in 1..=10 {
+        let name = format!("{i}%");
+        sim.happens(i * 10 * MS, EventKind::TitleChanged, key, &[title(&name)]);
+    }
+    assert!(sim.requests().is_empty());
+    let wake = sim.engine.next_wake().unwrap();
+    assert_eq!(wake, 150 * MS);
+    sim.tick(wake);
+    assert_eq!(sim.requests().len(), 1);
+}
+
+#[test]
+fn time_passes_without_events() {
+    let rules = "all(session.mapped_for>=1s, attrs.map_state=Viewable): highlight;
+        events.of(window).kind(configure).last(500ms).count()>=3: pin;";
+    let mut sim = Sim::new(rules, Config::default());
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Create, key, &ordinary("w"));
+    for i in 1..=3 {
+        let x = (FieldId::GeomX, Value::Int(i as i64));
+        sim.happens(i * 100 * MS, EventKind::Configure, key, &[x]);
+    }
+    assert!(sim.row(key).unwrap().pinned_by.is_some());
+    assert!(sim.row(key).unwrap().highlighted_by.is_none());
+    let wake = sim.engine.next_wake().unwrap();
+    assert_eq!(wake, 600 * MS);
+    sim.tick(wake);
+    assert!(sim.row(key).unwrap().pinned_by.is_none());
+    while sim.row(key).unwrap().highlighted_by.is_none() {
+        let wake = sim.engine.next_wake().unwrap();
+        assert!(wake <= SECOND);
+        sim.tick(wake);
+    }
+    assert_eq!(sim.engine.now(), SECOND);
+    assert_eq!(sim.engine.next_wake(), Some(SECOND + 1));
+    sim.tick(SECOND + 1);
+    assert_eq!(sim.engine.next_wake(), None);
+}
+
+#[test]
+fn a_window_that_was_already_there_has_no_age() {
+    let rules = "session.mapped_for>1s: highlight; session.observed_for>1s: pin;";
+    let mut sim = Sim::new(rules, Config::default());
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Present, key, &ordinary("w"));
+    sim.tick(5 * SECOND);
+    let row = sim.row(key).unwrap();
+    assert!(row.pinned_by.is_some());
+    assert!(row.highlighted_by.is_none());
+    let text = sim.engine.explain(key).unwrap().to_string();
+    assert!(text.contains("session.mapped_for not_observed"), "{text}");
+}
+
+#[test]
+fn the_previous_window_is_remembered_as_it_was() {
+    let rules = "session.previous_active.title=\"Editor*\": highlight;";
+    let mut sim = Sim::new(rules, Config::default());
+    let (editor, updater) = (window(1, 1), window(2, 1));
+    sim.happens(0, EventKind::Create, editor, &ordinary("Editor — a.rs"));
+    sim.happens(0, EventKind::Create, updater, &ordinary("Updater"));
+    let active = |id: u32| (FieldId::ActiveId, Value::Id(id));
+    sim.happens(MS, EventKind::ActiveWindowChanged, editor, &[active(1)]);
+    assert!(sim.row(updater).unwrap().highlighted_by.is_none());
+    sim.happens(
+        2 * MS,
+        EventKind::ActiveWindowChanged,
+        updater,
+        &[active(2)],
+    );
+    assert!(sim.row(updater).unwrap().highlighted_by.is_some());
+    // A later title does not rewrite the past.
+    sim.happens(
+        3 * MS,
+        EventKind::TitleChanged,
+        editor,
+        &[title("Terminal")],
+    );
+    assert!(sim.row(updater).unwrap().highlighted_by.is_some());
+}
+
+#[test]
+fn what_comes_and_goes_within_one_batch_is_never_listed() {
+    let mut sim = Sim::with_model(INTENT);
+    let key = window(1, 1);
+    let create = sim.event(0, EventKind::Create, key, &ordinary("Save?"));
+    let destroy = sim.event(MS, EventKind::Destroy, key, &[]);
+    let effects = sim.step(MS, vec![Input::Event(create), Input::Event(destroy)]);
+    assert_eq!(effects, []);
+}
+
+const FOCUS: &str = "on active_window_changed {
+        let h = events.last(2s);
+        let why = choose(\"explain the switch\",
+            inputs=[previous, current, h, session.user_time_hint],
+            options=[user_switch, suspected_focus_steal, other]);
+        when why=suspected_focus_steal {
+            capture(before=2s, after=1s);
+            highlight(current);
+        }
+    }";
+
+/// Section 9, first scenario.
+#[test]
+fn a_stolen_focus_leaves_evidence() {
+    let mut sim = Sim::with_model(FOCUS);
+    let (editor, updater) = (window(1, 1), window(2, 1));
+    let active = |id: u32| (FieldId::ActiveId, Value::Id(id));
+    sim.happens(0, EventKind::Create, editor, &ordinary("Editor"));
+    sim.happens(MS, EventKind::ActiveWindowChanged, editor, &[active(1)]);
+    sim.choose(2 * MS, 1, "user_switch");
+    let start = 10 * SECOND;
+    sim.happens(start, EventKind::Create, updater, &ordinary("Updater"));
+    let steal = start + 40 * MS;
+    sim.happens(steal, EventKind::ActiveWindowChanged, updater, &[active(2)]);
+    let request = sim.requests().pop().unwrap();
+    let input = |name: &str| {
+        let input = request.inputs.iter().find(|input| input.name == name);
+        input
+            .unwrap_or_else(|| panic!("{name}: {request:#?}"))
+            .content
+            .clone()
+    };
+    assert_eq!(
+        input("previous.title"),
+        Content::Fact(Fact::Known(Value::str("Editor")))
+    );
+    assert_eq!(
+        input("current.title"),
+        Content::Fact(Fact::Known(Value::str("Updater")))
+    );
+    let Content::Events(lines) = input("h") else {
+        panic!()
+    };
+    let seen: Vec<_> = lines.iter().map(|line| (line.kind, line.ago_ms)).collect();
+    use EventKind::*;
+    assert_eq!(seen, [(Create, 40), (ActiveWindowChanged, 0)]);
+    assert_eq!(lines[0].window, "window");
+
+    // The window is gone before the answer arrives.
+    sim.happens(steal + 30 * MS, Destroy, updater, &[]);
+    let effects = sim.choose(steal + 500 * MS, request.id, "suspected_focus_steal");
+    let highlight = effects.iter().find_map(|effect| match effect {
+        Effect::Act(action) => Some(action.clone()),
+        _ => None,
+    });
+    let highlight = highlight.unwrap();
+    assert_eq!(highlight.kind, ActionKind::Highlight);
+    assert_eq!(highlight.title, Some(Value::str("Updater")));
+    assert_eq!(highlight.previous.unwrap().1, Some(Value::str("Editor")));
+    let gap = "session.user_time_hint: not_set".to_string();
+    assert!(highlight.gaps.contains(&gap), "{:?}", highlight.gaps);
+    // The stretch is anchored at the switch, and complete one second after it.
+    assert_eq!(sim.engine.next_wake(), Some(steal + SECOND));
+    sim.tick(steal + SECOND);
+    let action = sim.actions().pop().unwrap();
+    let ActionKind::Evidence(evidence) = action.kind else {
+        panic!("{action:#?}")
+    };
+    assert_eq!(
+        (evidence.from, evidence.to),
+        (steal - 2 * SECOND, steal + SECOND)
+    );
+    let kinds: Vec<_> = evidence.events.iter().map(|event| event.kind).collect();
+    assert_eq!(kinds, [Create, ActiveWindowChanged, Destroy]);
+    assert!(!evidence.truncated);
+}
+
+/// Section 9, third scenario.
+#[test]
+fn a_short_lived_dialog_is_traced() {
+    let rules = "on destroy {
+        when lifetime<300ms {
+            let kind = choose(\"what was it\",
+                inputs=[last_snapshot, events.of(window).last(1s)],
+                options=[tooltip, error_dialog, other]);
+            when kind=error_dialog { save_trace(); }
+        }
+    }";
+    let mut sim = Sim::with_model(rules);
+    use EventKind::*;
+    let (brief, lasting, early) = (window(1, 1), window(2, 1), window(3, 1));
+    sim.happens(0, Present, early, &ordinary("there before"));
+    sim.happens(0, Create, lasting, &ordinary("stays"));
+    sim.happens(100 * MS, Create, brief, &ordinary("Save failed"));
+    sim.happens(250 * MS, Destroy, brief, &[]);
+    assert_eq!(sim.requests().len(), 1);
+    // Nobody knows when this one was created.
+    sim.happens(260 * MS, Destroy, early, &[]);
+    sim.happens(400 * MS, Destroy, lasting, &[]);
+    assert_eq!(sim.requests().len(), 1);
+
+    let effects = sim.choose(5 * SECOND, 1, "error_dialog");
+    let action = effects.iter().find_map(|effect| match effect {
+        Effect::Act(action) => Some(action.clone()),
+        _ => None,
+    });
+    let ActionKind::Evidence(evidence) = action.unwrap().kind else {
+        panic!()
+    };
+    assert_eq!((evidence.from, evidence.to), (0, 250 * MS));
+    let of_brief = evidence.events.iter().filter(|e| e.window == Some(brief));
+    assert_eq!(of_brief.count(), 2);
+    let title = evidence.events[2].facts[&FieldId::WindowTitle].value();
+    assert_eq!(title, Some(&Value::str("Save failed")));
+}
+
+/// Section 9, second scenario: one report per burst.
+#[test]
+fn a_burst_of_resizes_is_reported_once() {
+    let rules = "on configure {
+        let h = events.of(window).kind(configure).last(500ms);
+        when all(h.count()>10, h.distinct_sizes()<=3, h.size_reversals()>=6) {
+            highlight(window);
+        }
+    }";
+    let resize = |sim: &mut Sim, at: Micros, width: i64| {
+        let size = [(FieldId::GeomWidth, Value::Int(width))];
+        sim.happens(at, EventKind::Configure, window(1, 1), &size);
+    };
+    let mut sim = Sim::new(rules, Config::default());
+    sim.happens(0, EventKind::Create, window(1, 1), &ordinary("w"));
+    for i in 0..30 {
+        resize(&mut sim, i * 20 * MS, 600 + (i as i64 % 2) * 40);
+    }
+    assert_eq!(sim.actions().len(), 1);
+    // A second burst is a second report.
+    for i in 0..30 {
+        resize(
+            &mut sim,
+            5 * SECOND + i * 20 * MS,
+            600 + (i as i64 % 2) * 40,
+        );
+    }
+    assert_eq!(sim.actions().len(), 2);
+    let mut sim = Sim::new(rules, Config::default());
+    sim.happens(0, EventKind::Create, window(1, 1), &ordinary("w"));
+    for i in 0..30 {
+        resize(&mut sim, i * 20 * MS, 600 + i as i64);
+    }
+    assert_eq!(sim.actions(), []);
+}
+
+#[test]
+fn rules_gather_evidence_once_until_they_cease_to_hold() {
+    let rules = "window.title=\"*failed*\": capture(before=1s, after=100ms);
+        window.title=\"nothing\": filter;";
+    let mut sim = Sim::new(rules, Config::default());
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Create, key, &ordinary("working"));
+    sim.happens(
+        500 * MS,
+        EventKind::TitleChanged,
+        key,
+        &[title("failed: 1")],
+    );
+    sim.happens(
+        550 * MS,
+        EventKind::TitleChanged,
+        key,
+        &[title("failed: 2")],
+    );
+    sim.tick(600 * MS);
+    let actions = sim.actions();
+    // It holds for a window the view leaves out, and it goes off once.
+    assert!(sim.row(key).is_none());
+    let [action] = &actions[..] else {
+        panic!("{actions:#?}")
+    };
+    assert_eq!(action.event, 2);
+    let ActionKind::Evidence(evidence) = &action.kind else {
+        panic!()
+    };
+    assert_eq!(evidence.events.len(), 3);
+    sim.happens(SECOND, EventKind::TitleChanged, key, &[title("fine")]);
+    sim.happens(2 * SECOND, EventKind::TitleChanged, key, &[title("failed")]);
+    sim.step(2 * SECOND + MS, vec![Input::End]);
+    let action = sim.actions().pop().unwrap();
+    let ActionKind::Evidence(evidence) = &action.kind else {
+        panic!()
+    };
+    assert!(evidence.truncated);
+}
+
+#[test]
+fn view_options_come_before_rules() {
+    let view = ViewOptions {
+        clients_only: true,
+        ..Default::default()
+    };
+    let mut sim = Sim::new(
+        INTENT,
+        Config {
+            model: Some(everything()),
+            view,
+            ..Default::default()
+        },
+    );
+    let (popup, client, frame) = (window(1, 1), window(2, 1), window(3, 1));
+    sim.happens(0, EventKind::Create, popup, &ordinary("menu"));
+    let mut values = ordinary("frame");
+    values[1].1 = Value::sym("frame");
+    sim.happens(0, EventKind::Create, frame, &values);
+    assert!(sim.requests().is_empty());
+    let mut values = ordinary("client");
+    values.push((FieldId::WmManaged, Value::Bool(true)));
+    sim.happens(0, EventKind::Create, client, &values);
+    let listed: Vec<_> = sim.engine.view().iter().map(|row| row.window).collect();
+    assert_eq!(listed, [client]);
+    // Becoming a client brings a window into view, with everything worked out.
+    let managed = [(FieldId::WmManaged, Value::Bool(true))];
+    sim.happens(MS, EventKind::PropertyChanged, popup, &managed);
+    assert_eq!(sim.engine.view().len(), 2);
+    assert_eq!(sim.requests().len(), 2);
+}

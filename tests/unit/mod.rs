@@ -1,3 +1,4 @@
+mod engine_tests;
 pub mod parser_tests;
 pub mod serialization_tests;
 pub mod tokenizer_tests;

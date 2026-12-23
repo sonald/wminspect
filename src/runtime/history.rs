@@ -1,0 +1,228 @@
+//! The recent past: what happened, to which window, and what the window looked like then.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use crate::core::facts::{EventId, EventKind, Micros, Value, WindowEvent, WindowKey};
+use crate::dsl::v2::check::{EventQuery, Measure};
+
+/// Events kept at most, whatever the rules ask for.
+const MAX_EVENTS: usize = 50_000;
+
+#[derive(Debug, Clone)]
+pub struct PastEvent {
+    pub event: Arc<WindowEvent>,
+    pub title: Option<Value>,
+    pub app: Option<String>,
+    /// Size after the event.
+    pub size: Option<(i64, i64)>,
+}
+
+#[derive(Debug, Default)]
+pub struct History {
+    events: VecDeque<PastEvent>,
+    /// Ids up to this one were dropped to stay within the limit.
+    dropped_to: EventId,
+}
+
+/// Which part of the past a question is about.
+#[derive(Debug, Clone, Copy)]
+pub struct Reach {
+    /// The moment to look back from.
+    pub now: Micros,
+    /// The last event that had happened by then.
+    pub upto: EventId,
+}
+
+impl History {
+    pub fn push(&mut self, event: PastEvent) {
+        self.events.push_back(event);
+        while self.events.len() > MAX_EVENTS {
+            let dropped = self.events.pop_front().unwrap();
+            self.dropped_to = dropped.event.id;
+        }
+    }
+
+    /// Forget what happened before `time`.
+    pub fn forget_before(&mut self, time: Micros) {
+        while self.events.front().is_some_and(|e| e.event.at < time) {
+            self.events.pop_front();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// When a window was destroyed, if that is still remembered.
+    pub fn end_of(&self, window: WindowKey) -> Option<Micros> {
+        let mut events = self.events.iter().rev();
+        events
+            .find(|past| past.event.kind == EventKind::Destroy && past.event.window == Some(window))
+            .map(|past| past.event.at)
+    }
+
+    /// Events in a stretch of time, and whether some of them had to be dropped.
+    pub fn between(&self, from: Micros, to: Micros) -> (Vec<Arc<WindowEvent>>, bool) {
+        let events: Vec<_> = self
+            .events
+            .iter()
+            .filter(|past| (from..=to).contains(&past.event.at))
+            .map(|past| past.event.clone())
+            .collect();
+        let first_kept = self.events.front().map_or(0, |past| past.event.at);
+        (events, self.dropped_to > 0 && first_kept > from)
+    }
+
+    /// The events a query selects, oldest first. An event leaves the window exactly
+    /// `query.last` after it happened.
+    pub fn select<'a>(
+        &'a self,
+        query: &EventQuery,
+        window: Option<WindowKey>,
+        reach: Reach,
+    ) -> impl Iterator<Item = &'a PastEvent> + 'a {
+        let (kind, restricted) = (query.kind, query.of.is_some());
+        let last = query.last;
+        let start = self
+            .events
+            .partition_point(move |past| past.event.at + last <= reach.now);
+        self.events
+            .range(start..)
+            .take_while(move |past| past.event.id <= reach.upto)
+            .filter(move |past| kind.is_none_or(|kind| past.event.kind == kind))
+            .filter(move |past| !restricted || (window.is_some() && past.event.window == window))
+    }
+
+    /// A number about the selected events, and when it changes if nothing else happens.
+    pub fn measure(
+        &self,
+        measure: Measure,
+        query: &EventQuery,
+        window: Option<WindowKey>,
+        reach: Reach,
+    ) -> (i64, Option<Micros>) {
+        let mut selected = self.select(query, window, reach).peekable();
+        let expires = selected.peek().map(|past| past.event.at + query.last);
+        let number = match measure {
+            Measure::Count => selected.count(),
+            Measure::DistinctSizes => {
+                let mut sizes: Vec<_> = selected.filter_map(|past| past.size).collect();
+                sizes.sort_unstable();
+                sizes.dedup();
+                sizes.len()
+            }
+            Measure::SizeReversals => {
+                let mut sizes: Vec<_> = selected
+                    .filter(|past| past.event.kind == EventKind::Configure)
+                    .filter_map(|past| past.size)
+                    .collect();
+                sizes.dedup();
+                sizes
+                    .windows(3)
+                    .filter(|three| three[0] == three[2])
+                    .count()
+            }
+        };
+        (number as i64, expires)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::facts::{Facts, MILLISECOND};
+    use crate::dsl::v2::check::Moment;
+
+    fn key(xid: u32) -> WindowKey {
+        WindowKey {
+            session: 1,
+            xid,
+            generation: 1,
+        }
+    }
+
+    fn history(sizes: &[(u64, u32, (i64, i64))]) -> History {
+        let mut history = History::default();
+        for (id, (ms, xid, size)) in sizes.iter().enumerate() {
+            history.push(PastEvent {
+                event: Arc::new(WindowEvent {
+                    id: id as u64 + 1,
+                    at: ms * MILLISECOND,
+                    server_time: None,
+                    kind: EventKind::Configure,
+                    window: Some(key(*xid)),
+                    facts: Facts::new(),
+                    stacking: None,
+                }),
+                title: None,
+                app: None,
+                size: Some(*size),
+            });
+        }
+        history
+    }
+
+    fn query(last_ms: u64) -> EventQuery {
+        EventQuery {
+            of: Some(Moment::Window),
+            kind: Some(EventKind::Configure),
+            last: last_ms * MILLISECOND,
+        }
+    }
+
+    #[test]
+    fn a_window_of_time_moves_on_without_events() {
+        let history = history(&[(0, 1, (1, 1)), (100, 1, (2, 2)), (150, 2, (3, 3))]);
+        let count = |ms: u64| {
+            let reach = Reach {
+                now: ms * MILLISECOND,
+                upto: EventId::MAX,
+            };
+            history.measure(Measure::Count, &query(500), Some(key(1)), reach)
+        };
+        assert_eq!(count(200), (2, Some(500 * MILLISECOND)));
+        assert_eq!(count(499).0, 2);
+        assert_eq!(count(500), (1, Some(600 * MILLISECOND)));
+        assert_eq!(count(600), (0, None));
+    }
+
+    #[test]
+    fn a_question_about_the_past_does_not_see_later_events() {
+        let history = history(&[(0, 1, (1, 1)), (10, 1, (2, 2)), (10, 1, (3, 3))]);
+        let reach = Reach {
+            now: 10 * MILLISECOND,
+            upto: 2,
+        };
+        let (count, _) = history.measure(Measure::Count, &query(500), Some(key(1)), reach);
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn going_back_and_forth_differs_from_dragging() {
+        let measure = |sizes: &[(i64, i64)], measure| {
+            let events: Vec<_> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &size)| (i as u64, 1, size))
+                .collect();
+            let reach = Reach {
+                now: 20 * MILLISECOND,
+                upto: EventId::MAX,
+            };
+            let history = history(&events);
+            history.measure(measure, &query(500), Some(key(1)), reach).0
+        };
+        let (a, b) = ((100, 100), (120, 100));
+        let fight = [a, b, a, b, b, a, b];
+        assert_eq!(measure(&fight, Measure::DistinctSizes), 2);
+        assert_eq!(measure(&fight, Measure::SizeReversals), 4);
+        let drag: Vec<_> = (0..8).map(|i| (100 + i, 100)).collect();
+        assert_eq!(measure(&drag, Measure::DistinctSizes), 8);
+        assert_eq!(measure(&drag, Measure::SizeReversals), 0);
+    }
+}

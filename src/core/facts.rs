@@ -156,6 +156,8 @@ fields! {
     AppObserved = "app.observed", Window, Str, Local;
     AppAlternatives = "app.alternatives", Window, Set, Basic;
     BindingProject = "binding.project", Window, Str, Project;
+    LegacyShown = "legacy.shown", Window, Bool, Basic;
+    LegacyPinned = "legacy.pinned", Window, Bool, Basic;
     MappedFor = "session.mapped_for", Window, Duration, Basic;
     ObservedFor = "session.observed_for", Window, Duration, Basic;
     ActiveId = "session.active.id", Session, Id, Basic;
@@ -174,6 +176,11 @@ fields! {
 impl FieldId {
     pub fn from_name(name: &str) -> Option<FieldId> {
         Self::ALL.iter().copied().find(|field| field.name() == name)
+    }
+
+    /// How version 1 rules judge the window. Rules cannot name these.
+    pub fn is_internal(self) -> bool {
+        matches!(self, FieldId::LegacyShown | FieldId::LegacyPinned)
     }
 
     /// Changes with every tick of the clock rather than with an event.
@@ -343,6 +350,8 @@ pub enum Reason {
     NotAuthorized,
     /// The request budget of this session is used up.
     BudgetExhausted,
+    /// Another decision it builds on has failed.
+    Upstream(String),
     /// The recording leaves out the value this needs.
     Redacted,
     /// The recording holds no answer to this question.
@@ -366,6 +375,7 @@ impl Reason {
             Reason::ModelDisabled => "model_disabled",
             Reason::NotAuthorized => "not_authorized",
             Reason::BudgetExhausted => "budget_exhausted",
+            Reason::Upstream(_) => "upstream",
             Reason::Redacted => "redacted",
             Reason::NotRecorded => "not_recorded",
         }
@@ -375,7 +385,9 @@ impl Reason {
 impl Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Reason::Unreadable(detail) | Reason::MissingContext(detail) => {
+            Reason::Unreadable(detail)
+            | Reason::MissingContext(detail)
+            | Reason::Upstream(detail) => {
                 write!(f, "{}({detail})", self.code())
             }
             Reason::App(status) => write!(f, "app_{status}"),
