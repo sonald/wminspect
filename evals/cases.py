@@ -3,7 +3,7 @@
 
     cases.py add DATASET RECORDING...     take the questions out of recordings
     cases.py label DATASET                say what is right, one question after the other
-    cases.py ask DATASET --url URL        put all questions to a service again
+    cases.py ask DATASET --url URL --model NAME     put the questions to a service again
     cases.py report DATASET               how good the answers were
     cases.py train DATASET                requests with the right answers, for fine-tuning
 
@@ -172,8 +172,7 @@ def ask(options):
             continue
         answer = reply['answers']['q0']
         said = answer['score'] if case['question']['type'] == 'score' else answer['choice']
-        answered(case, options.name or reply.get('model', options.model), said,
-                 answer['confidence'])
+        answered(case, name, said, answer['confidence'])
     save(options.dataset, cases)
     report(options)
 
@@ -283,8 +282,8 @@ def main():
     labelling.add_argument('--decision')
     asking = command(ask, 'put all questions to a service')
     asking.add_argument('--url', required=True)
-    asking.add_argument('--model', default='default')
-    asking.add_argument('--name', help='what to call the model in the dataset')
+    asking.add_argument('--model', required=True, help='what the service calls it')
+    asking.add_argument('--name', help='what to call it in the dataset, if not the same')
     asking.add_argument('--key-variable', metavar='NAME',
                         help='the environment variable that has the key')
     asking.add_argument('--timeout', type=float, default=60)
