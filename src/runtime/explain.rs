@@ -21,6 +21,8 @@ pub struct Explanation {
     pub decisions: Vec<DecisionLine>,
     pub rules: Vec<RuleLine>,
     pub shown: bool,
+    /// Left out by the command line rather than by a rule.
+    pub left_out: bool,
     /// The rule or option that decided that, or `default`.
     pub because: String,
     /// Requests made on behalf of this window.
@@ -147,6 +149,7 @@ impl Engine {
                 })
                 .collect(),
             shown,
+            left_out: left_out.is_some(),
             because,
             model_calls: window.requests,
         })
@@ -258,7 +261,13 @@ impl Display for Explanation {
         let title = fact(FieldId::WindowTitle).map_or("-".to_string(), |(title, _)| title);
         writeln!(f, "window {}  title={title}", self.window)?;
         for line in &self.facts {
-            if line.fact == Fact::Missing(Reason::NotSet) || line.field == FieldId::WindowId {
+            let told = match &line.fact {
+                Fact::Missing(Reason::NotSet) => true,
+                // The status says it once for all of them.
+                Fact::Missing(Reason::App(_)) => true,
+                _ => line.field == FieldId::WindowId,
+            };
+            if told {
                 continue;
             }
             writeln!(

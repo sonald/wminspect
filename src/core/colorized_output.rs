@@ -85,6 +85,17 @@ impl ColorizedFormatter {
         }
     }
 
+    /// Format a derived attribute with appropriate coloring
+    pub fn format_label(&self, name: &str, value: &str) -> String {
+        match self.mode {
+            OutputMode::Colorized if self.is_terminal => {
+                format!("{name}={}", value.bright_yellow())
+            }
+            OutputMode::Concise if self.is_terminal => format!("{name}={}", value.yellow()),
+            _ => format!("{name}={value}"),
+        }
+    }
+
     /// Format a line with diff highlighting
     pub fn format_diff_line(&self, line: &str) -> String {
         match self.mode {

@@ -558,9 +558,12 @@ impl Collector {
         let managed = self.stacking.clients.contains(&window);
         let source = self.stacking.clients_source.clone();
         let is_frame = || {
-            self.windows.iter().any(|(id, other)| {
-                other.frame == Some(window) && self.stacking.clients.contains(id)
-            })
+            // An empty frame is on its way out. It has not turned into a window of its own.
+            let was = tracked.facts.get(&FieldId::WindowKind);
+            was.and_then(Observation::value) == Some(&Value::sym("frame"))
+                || self.windows.iter().any(|(id, other)| {
+                    other.frame == Some(window) && self.stacking.clients.contains(id)
+                })
         };
         let kind = if managed {
             Observation::known(Value::sym("client"), source.clone(), at)

@@ -20,10 +20,13 @@ pub mod engine;
 pub mod explain;
 pub mod history;
 pub mod ledger;
+pub mod legacy;
 pub mod logic;
 pub mod scene;
+pub mod session;
 
 pub use engine::Engine;
+pub use session::{News, Session};
 
 pub type RequestId = u64;
 
@@ -336,6 +339,8 @@ pub struct Row {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Undecided {
     pub rule: String,
+    /// Whether an answer may still settle it.
+    pub open: bool,
     pub causes: Vec<String>,
 }
 

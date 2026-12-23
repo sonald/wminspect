@@ -400,6 +400,10 @@ impl Engine {
         let changed = merge_facts(&mut window.facts, &event.facts);
         window.changed = window.changed.union(changed);
         window.note(event);
+        if event.kind == EventKind::Create && window.times.created.is_none() {
+            // Seen in the snapshot first, but it began after observation did.
+            window.times.created = Some(event.at);
+        }
         match event.kind {
             EventKind::Map => window.times.mapped = Mapped::Since(event.at),
             EventKind::Unmap => window.times.mapped = Mapped::No,
@@ -778,8 +782,10 @@ impl Engine {
             return false;
         };
         let ready = node.since + self.config.settle;
-        if ready > self.now {
-            // Titles often change several times in a row.
+        // Titles often change several times in a row, in particular at the beginning.
+        // What was there before is past that.
+        let fresh = window.times.created.is_some() || node.revision > 1;
+        if ready > self.now && fresh {
             window.wake = Some(window.wake.map_or(ready, |at| at.min(ready)));
             return false;
         }
@@ -848,6 +854,7 @@ impl Engine {
                             }
                             ruling.undecided.push(Undecided {
                                 rule: rule.name.clone(),
+                                open: unknown.can_change(),
                                 causes: self.causes(&unknown.causes),
                             });
                         }

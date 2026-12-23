@@ -1,5 +1,9 @@
+use std::time::Duration;
+
 use clap::{Arg, Command};
 use tracing::info;
+#[cfg(feature = "x11")]
+use wminspect::core::colorized_output::{ColorizedFormatter, OutputMode};
 use wminspect::core::output::emit;
 use wminspect::core::tracing::init_tracing;
 use wminspect::desktop::{DesktopEntry, DesktopIndex};
@@ -55,6 +59,162 @@ fn list_apps(json: bool) {
     }
 }
 
+/// `0x3400021` or its decimal form.
+fn parse_xid(text: &str) -> Result<u32, String> {
+    let number = match text.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => text.parse(),
+    };
+    number.map_err(|_| "not a window id".to_string())
+}
+
+fn parse_binding(text: &str) -> Result<(u32, String), String> {
+    let (xid, project) = text.split_once('=').ok_or("write XID=PROJECT")?;
+    if project.is_empty() {
+        return Err("the project has no name".to_string());
+    }
+    Ok((parse_xid(xid)?, project.to_string()))
+}
+
+/// `500ms`, `5s` or `2m`.
+fn parse_time(text: &str) -> Result<Duration, String> {
+    let split = text.find(|c: char| !c.is_ascii_digit() && c != '.');
+    let (number, unit) = text.split_at(split.unwrap_or(text.len()));
+    let number: f64 = number.parse().map_err(|_| "write 500ms or 5s")?;
+    let seconds = match unit {
+        "ms" => number / 1000.0,
+        "s" => number,
+        "m" => number * 60.0,
+        _ => return Err("write 500ms or 5s".to_string()),
+    };
+    Duration::try_from_secs_f64(seconds).map_err(|err| err.to_string())
+}
+
+fn parse_share(text: &str) -> Result<f64, String> {
+    text.parse()
+        .ok()
+        .filter(|value| (0.0..=1.0).contains(value))
+        .ok_or_else(|| "a number from 0 to 1".to_string())
+}
+
+#[cfg(feature = "x11")]
+fn formatter(matches: &clap::ArgMatches) -> ColorizedFormatter {
+    let mut formatter = ColorizedFormatter::new();
+    if matches.get_flag("no-color") {
+        formatter.set_mode(OutputMode::NoColor);
+    } else if matches.get_flag("concise") {
+        formatter.set_mode(OutputMode::Concise);
+    } else if matches.get_flag("colored") {
+        formatter.set_mode(OutputMode::Colorized);
+    }
+    formatter
+}
+
+/// Options that version 1 knows nothing about. Any of them selects the new runtime, which
+/// evaluates version 1 rules as well.
+#[cfg(feature = "x11")]
+const SEMANTIC_OPTIONS: [&str; 8] = [
+    "explain",
+    "include-frames",
+    "project",
+    "goal",
+    "context",
+    "bind",
+    "pin",
+    "provider",
+];
+
+#[cfg(feature = "x11")]
+fn given(matches: &clap::ArgMatches, name: &str) -> bool {
+    matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine)
+}
+
+#[cfg(feature = "x11")]
+fn semantic_options(
+    matches: &clap::ArgMatches,
+    rules: dsl::RuleSet,
+    formatter: ColorizedFormatter,
+) -> wminspect::driver::Options {
+    use wminspect::context::ContextSource;
+    use wminspect::core::facts::{MILLISECOND, Sensitivity};
+    use wminspect::driver::{Options, ProviderChoice};
+    use wminspect::providers::mock::Script;
+    use wminspect::runtime::{Config, ModelPolicy, ViewOptions};
+
+    let fail = |message: String| -> ! {
+        eprintln!("{message}");
+        std::process::exit(2);
+    };
+    let monitor = matches.get_flag("monitor") || matches.subcommand_matches("monitor").is_some();
+    let path = |name| {
+        matches
+            .get_one::<String>(name)
+            .map(std::path::PathBuf::from)
+    };
+    let provider = matches.get_one::<String>("provider").unwrap();
+    let min_confidence = *matches.get_one::<f64>("min-confidence").unwrap();
+    let (provider, model) = match provider.split_once(':') {
+        None if provider == "none" => (ProviderChoice::None, None),
+        Some(("mock", file)) => {
+            use Sensitivity::*;
+            let script = Script::load(file.as_ref()).unwrap_or_else(|error| fail(error));
+            let policy = ModelPolicy {
+                provider: "mock".to_string(),
+                model: "script".to_string(),
+                // The script is a local file; nothing leaves this process.
+                allowed: [Basic, Title, Project, Local].into(),
+                min_confidence,
+            };
+            (ProviderChoice::Mock(script), Some(policy))
+        }
+        _ => fail(format!(
+            "unknown provider {provider:?}; use none or mock:FILE"
+        )),
+    };
+    Options {
+        rules,
+        provider,
+        config: Config {
+            model,
+            budget: *matches.get_one("model-budget").unwrap(),
+            // A single query looks at one moment, where nothing keeps changing.
+            settle: if monitor { 50 * MILLISECOND } else { 0 },
+            view: ViewOptions {
+                mapped_only: matches.get_flag("only-mapped"),
+                omit_hidden: matches.get_flag("omit-hidden"),
+                clients_only: matches.get_flag("clients-only"),
+                no_override_redirect: matches.get_flag("no-override-redirect"),
+                include_frames: matches.get_flag("include-frames"),
+            },
+            ..Default::default()
+        },
+        context: ContextSource {
+            file: path("context"),
+            directory: path("project"),
+            goal: matches.get_one("goal").cloned(),
+        },
+        monitor,
+        deadline: *matches.get_one("deadline").unwrap(),
+        binds: matches
+            .get_many("bind")
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect(),
+        pins: matches
+            .get_many("pin")
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect(),
+        printer: wminspect::terminal::Printer::new(
+            formatter,
+            matches.get_flag("explain"),
+            matches.get_flag("num"),
+        ),
+    }
+}
+
 pub fn main() {
     init_tracing();
     info!("Application started");
@@ -76,8 +236,11 @@ pub fn main() {
                 .help("Run in monitor mode (watch for window events)").action(clap::ArgAction::SetTrue),
             Arg::new("filter").short('f').long("filter").value_name("RULE")
                 .help("Apply filtering rules to window collection\n(use --show-grammar for rule syntax)"),
+            Arg::new("rules").short('r').long("rules").value_name("FILE")
+                .help("Load rules from a sheet file; can be repeated").action(clap::ArgAction::Append),
             Arg::new("preset").long("preset").value_name("NAME")
-                .help("Load a built-in troubleshooting preset before applying --filter"),
+                .help("Load a built-in preset before applying --filter; can be repeated")
+                .action(clap::ArgAction::Append),
             Arg::new("omit-hidden").short('o').long("omit-hidden")
                 .help("Omit hidden/iconified windows from output").action(clap::ArgAction::SetTrue),
             Arg::new("no-override-redirect").short('O').long("no-override-redirect")
@@ -93,6 +256,38 @@ pub fn main() {
             Arg::new("show-grammar").long("show-grammar")
                 .help("Show detailed grammar for filter rule syntax").action(clap::ArgAction::SetTrue),
         ])
+        .next_help_heading("Semantic rules")
+        .args(&[
+            Arg::new("explain").long("explain")
+                .help("Show where facts come from and why each window is kept or left out")
+                .action(clap::ArgAction::SetTrue),
+            Arg::new("include-frames").long("include-frames")
+                .help("List window manager frames next to the clients inside them")
+                .action(clap::ArgAction::SetTrue),
+            Arg::new("project").long("project").value_name("DIR")
+                .help("The project you are working on; only the directory's name is used"),
+            Arg::new("goal").long("goal").value_name("TEXT")
+                .help("What you are trying to do"),
+            Arg::new("context").long("context").value_name("FILE")
+                .help("Read project name, aliases, goal and topics from a TOML file\n(--project and --goal win over it; changes are picked up while monitoring)"),
+            Arg::new("bind").long("bind").value_name("XID=PROJECT").value_parser(parse_binding)
+                .help("Tie one window to a project; can be repeated").action(clap::ArgAction::Append),
+            Arg::new("pin").long("pin").value_name("XID").value_parser(parse_xid)
+                .help("Pin one window; can be repeated").action(clap::ArgAction::Append),
+        ])
+        .next_help_heading("Model provider (off unless chosen here; rules cannot turn it on)")
+        .args(&[
+            Arg::new("provider").long("provider").value_name("PROVIDER")
+                .help("Who answers the questions of rules: none, or mock:FILE for scripted replies")
+                .default_value("none"),
+            Arg::new("model-budget").long("model-budget").value_name("N").default_value("200")
+                .help("Requests this session may make").value_parser(clap::value_parser!(u32)),
+            Arg::new("min-confidence").long("min-confidence").value_name("P").default_value("0.5")
+                .help("Take answers below this confidence as no answer").value_parser(parse_share),
+            Arg::new("deadline").long("deadline").value_name("TIME").default_value("10s")
+                .help("When a single query stops waiting for answers").value_parser(parse_time),
+        ])
+        .next_help_heading(None::<&str>)
         .subcommand(
             Command::new("monitor")
                 .about("Run in monitor mode (equivalent to -m flag)")
@@ -172,7 +367,7 @@ pub fn main() {
         return;
     }
 
-    let mut f = dsl::Filter::new();
+    let mut rules = dsl::RuleSet::default();
 
     if let Some(sub) = matches.subcommand_matches("sheet") {
         if let Some(builtin) = sub.subcommand_matches("builtin") {
@@ -227,11 +422,11 @@ pub fn main() {
         }
 
         if let Some(val) = sub.get_one::<String>("load") {
-            or_exit(val, f.load_sheet(val));
+            or_exit(val, rules.add_file(val));
         }
     }
 
-    if let Some(name) = matches.get_one::<String>("preset") {
+    for name in matches.get_many::<String>("preset").into_iter().flatten() {
         let Some(preset) = dsl::builtin_sheet_preset(name) else {
             eprintln!(
                 "unknown built-in preset {:?}; available presets: {}",
@@ -245,41 +440,45 @@ pub fn main() {
             std::process::exit(1);
         };
 
-        or_exit(
-            name,
-            f.extend_with(preset.rule_text, dsl::SheetFormat::Plain),
-        );
+        or_exit(name, rules.add_text(preset.rule_text));
+    }
+
+    for path in matches.get_many::<String>("rules").into_iter().flatten() {
+        or_exit(path, rules.add_file(path));
     }
 
     if let Some(rule) = matches.get_one::<String>("filter") {
-        or_exit(
-            "invalid --filter",
-            f.extend_with(rule, dsl::SheetFormat::Plain),
-        );
+        or_exit("invalid --filter", rules.add_text(rule));
     }
 
     #[cfg(feature = "x11")]
     {
         use std::sync::Arc;
-        use wminspect::core::colorized_output::{ColorizedFormatter, OutputMode};
         use wminspect::core::types::Condition;
         use wminspect::platform::x11::{Context, XServer, monitor};
+
+        if rules.is_semantic() || SEMANTIC_OPTIONS.iter().any(|name| given(&matches, name)) {
+            if matches.get_flag("no-special") {
+                eprintln!(
+                    "--no-special drops windows by a guess before any rule sees them, so it cannot be combined with version 2 rules or --explain; use a rule on wm.type instead"
+                );
+                std::process::exit(2);
+            }
+            or_exit("invalid rules", rules.compile());
+            let options = semantic_options(&matches, rules, formatter(&matches));
+            if let Err(error) = wminspect::driver::run(options) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+            return;
+        }
 
         let server = XServer::connect(None).unwrap_or_else(|err| {
             eprintln!("{err}");
             std::process::exit(1);
         });
 
-        let mut formatter = ColorizedFormatter::new();
-        if matches.get_flag("no-color") {
-            formatter.set_mode(OutputMode::NoColor);
-        } else if matches.get_flag("concise") {
-            formatter.set_mode(OutputMode::Concise);
-        } else if matches.get_flag("colored") {
-            formatter.set_mode(OutputMode::Colorized);
-        }
-
-        let mut ctx = Context::new(Arc::new(server), f, formatter);
+        let mut ctx = Context::new(Arc::new(server), rules.legacy, formatter(&matches));
         for (flag, condition) in [
             ("only-mapped", Condition::MappedOnly),
             ("omit-hidden", Condition::OmitHidden),

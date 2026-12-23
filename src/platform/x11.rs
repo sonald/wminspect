@@ -164,7 +164,10 @@ impl XServer {
                 Err(_) => bytes.iter().map(|&byte| byte as char).collect(),
             });
         }
-        Some(String::from_utf8_lossy(bytes).into_owned())
+        if reply.type_ == self.atoms.UTF8_STRING {
+            return Some(String::from_utf8_lossy(bytes).into_owned());
+        }
+        Some(decode_compound_text(bytes))
     }
 
     /// The instance and class of a `WM_CLASS` property: exactly two strings, each ended by
@@ -322,6 +325,29 @@ impl XServer {
 pub enum ClientSource {
     Ewmh,
     WmState,
+}
+
+/// COMPOUND_TEXT the way Xlib writes it today: Latin-1 with stretches of UTF-8 between
+/// `ESC % G` and `ESC % @`. The older switches to national character sets are left as
+/// they are.
+fn decode_compound_text(bytes: &[u8]) -> String {
+    const BEGIN: &[u8] = b"\x1b%G";
+    const END: &[u8] = b"\x1b%@";
+    let find = |bytes: &[u8], mark: &[u8]| bytes.windows(mark.len()).position(|w| w == mark);
+    let plain = |bytes: &[u8]| match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => bytes.iter().map(|&byte| byte as char).collect(),
+    };
+    let mut text = String::new();
+    let mut rest = bytes;
+    while let Some(begin) = find(rest, BEGIN) {
+        text += &plain(&rest[..begin]);
+        rest = &rest[begin + BEGIN.len()..];
+        let end = find(rest, END).unwrap_or(rest.len());
+        text += &String::from_utf8_lossy(&rest[..end]);
+        rest = rest.get(end + END.len()..).unwrap_or_default();
+    }
+    text + &plain(rest)
 }
 
 fn map_attributes(attrs: &GetWindowAttributesReply) -> Attributes {
@@ -837,6 +863,15 @@ mod tests {
         // Test mapped override-redirect window - should be excluded (fails ClientsOnly)
         let popup_window = create_test_window("popup", MapState::Viewable, true, 200, 100);
         assert!(!ctx.check(&popup_window));
+    }
+
+    #[test]
+    fn compound_text_may_contain_utf8() {
+        let decode = decode_compound_text;
+        assert_eq!(decode(b"a.yml \x1b%G\xe2\x80\x94\x1b%@ x"), "a.yml — x");
+        assert_eq!(decode("\u{1b}%G文件".as_bytes()), "文件");
+        assert_eq!(decode(b"caf\xe9"), "café");
+        assert_eq!(decode(b"plain"), "plain");
     }
 
     #[test]

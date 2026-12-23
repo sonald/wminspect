@@ -21,9 +21,11 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # Frozen on purpose: v1 `.bin` sheets are bincode 1.x bytes and have to stay readable.
 bincode = "1.3"
 thiserror = "2"
+toml = "1"
 freedesktop-desktop-entry = { version = "0.8", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ctrlc = { version = "3", features = ["termination"], optional = true }
 notify = { version = "9", optional = true }
 rustix = { version = "1", features = ["event", "system"], optional = true }
 x11rb = { version = "0.14", optional = true }
@@ -40,7 +42,7 @@ tempfile = "3"
 
 [features]
 default = ["x11", "gui"]
-x11 = ["dep:x11rb", "dep:rustix", "dep:notify"]
+x11 = ["dep:x11rb", "dep:rustix", "dep:notify", "dep:ctrlc"]
 gui = ["dep:crossterm", "dep:ratatui"]
 platform-linux = []
 platform-windows = []

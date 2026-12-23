@@ -1,7 +1,12 @@
+pub mod context;
 pub mod core;
 pub mod desktop;
+#[cfg(feature = "x11")]
+pub mod driver;
 pub mod dsl;
+pub mod providers;
 pub mod runtime;
+pub mod terminal;
 
 #[cfg(feature = "gui")]
 pub mod ui;
