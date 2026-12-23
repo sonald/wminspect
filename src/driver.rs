@@ -422,24 +422,9 @@ fn watch_context(context: &ContextSource, sender: Sender<Message>) -> Option<imp
 
 /// Counters, on stderr so that they do not end up among the windows.
 fn report(state: &Session, always: bool) {
-    let stats = state.engine.stats();
-    let undecided = state
-        .engine
-        .view()
-        .iter()
-        .filter(|row| !row.undecided.is_empty())
-        .count();
-    if !always && stats.requests == 0 && undecided == 0 {
-        return;
+    let engine = &state.engine;
+    let undecided = engine.view().iter().any(|row| !row.undecided.is_empty());
+    if always || undecided || engine.stats().requests > 0 {
+        eprintln!("{}", engine.summary());
     }
-    eprintln!(
-        "{} events, {undecided} windows undecided, {} questions asked, {} answers reused, {} late, {} turned away, {} failed, {} cancelled",
-        stats.events,
-        stats.requests,
-        stats.cache_hits,
-        stats.late,
-        stats.overloaded,
-        stats.failures,
-        stats.cancelled
-    );
 }

@@ -405,10 +405,10 @@ fn replay(matches: &clap::ArgMatches, formatter: ColorizedFormatter) -> Result<b
         printer.list(&replay.engine);
     }
     match replay.differs_at {
-        None => eprintln!(
-            "{} events in {steps} steps, all as recorded; nothing was asked or done",
-            replay.engine.stats().events
-        ),
+        None => {
+            eprintln!("{}", replay.engine.summary());
+            eprintln!("{steps} steps, all as recorded; nothing was asked or done");
+        }
         Some(step) => eprintln!(
             "step {step} did not turn out as recorded by wminspect {}",
             recording.header.program

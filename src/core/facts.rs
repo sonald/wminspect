@@ -138,6 +138,7 @@ fields! {
     WmState = "wm.state", Window, Set, Basic;
     WmModal = "wm.modal", Window, Bool, Basic;
     WmTransientFor = "wm.transient_for", Window, Id, Basic;
+    WmSizeHints = "wm.size_hints", Window, Str, Basic;
     WmGtkId = "wm.gtk_id", Window, Str, Basic;
     WmKdeFile = "wm.kde_file", Window, Str, Local;
     WmPid = "wm.pid", Window, Int, Local;

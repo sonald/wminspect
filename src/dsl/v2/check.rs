@@ -917,6 +917,8 @@ impl Checker {
                 self.error(path.at, format!("compare a number: {path}.count()"));
                 None
             }
+            // The name of a `let` that failed, which has been reported.
+            Ok(Named::Record(inputs)) if inputs.is_empty() => None,
             Ok(Named::Record(_) | Named::Window(_)) => {
                 let message = format!("`{path}` has several fields; name one of them");
                 self.error(path.at, message);
@@ -1605,6 +1607,21 @@ mod tests {
             panic!("{:?}", block.body);
         };
         assert_eq!(*latch, Some(0));
+    }
+
+    #[test]
+    fn one_mistake_gives_one_message() {
+        let errors = check(
+            "on configure {
+                 let cause = choose(\"?\", inputs=[current], options=[a, b]);
+                 when cause=a { pin(window); }
+             }",
+        )
+        .unwrap_err();
+        assert_eq!(
+            errors.lines().collect::<Vec<_>>(),
+            ["line 2:50: `current` only exists in `on active_window_changed`"]
+        );
     }
 
     #[test]

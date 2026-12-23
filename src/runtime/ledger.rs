@@ -86,6 +86,8 @@ pub struct Ledger {
     settled: VecDeque<Key>,
     requests: BTreeMap<RequestId, Asked>,
     last_request: RequestId,
+    /// How long each answer took. The budget limits how many there can be.
+    waits: Vec<Micros>,
     pub stats: Stats,
 }
 
@@ -101,6 +103,7 @@ impl Ledger {
             settled: VecDeque::new(),
             requests: BTreeMap::new(),
             last_request: 0,
+            waits: Vec::new(),
             stats: Stats::default(),
         }
     }
@@ -123,6 +126,14 @@ impl Ledger {
 
     pub fn is_spent(&self) -> bool {
         self.spent >= self.budget
+    }
+
+    /// The time within which this share of the answers came.
+    pub fn answered_within(&self, share: f64) -> Option<Micros> {
+        let mut waits = self.waits.clone();
+        waits.sort_unstable();
+        let rank = (waits.len() as f64 * share).ceil() as usize;
+        waits.get(rank.saturating_sub(1)).copied()
     }
 
     /// No more questions, and no more waiting for answers.
@@ -206,6 +217,7 @@ impl Ledger {
                 cancelled: false,
             },
         );
+        self.stats.most_open = self.stats.most_open.max(self.requests.len() as u64);
         let attempts = attempts + 1;
         self.entries.insert(
             question.key.clone(),
@@ -251,12 +263,14 @@ impl Ledger {
         };
         match outcome {
             Ok((state, answer)) => {
+                let took = now.saturating_sub(asked.submitted);
+                self.waits.push(took);
                 let entry = Entry::Settled(Settled {
                     request: id,
                     state,
                     confidence: answer.confidence,
                     model: answer.model,
-                    took: now.saturating_sub(asked.submitted),
+                    took,
                 });
                 self.entries.insert(asked.key.clone(), entry);
                 self.settled.push_back(asked.key.clone());
@@ -406,6 +420,7 @@ impl Question {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::facts::MILLISECOND;
     use crate::dsl::v2::check::CompiledQuery;
 
     fn ledger(budget: u32) -> Ledger {
@@ -580,6 +595,31 @@ mod tests {
         ask(&mut ledger, 0, &other).unwrap();
         // The first question may be put again later, but not any more.
         assert_eq!(ledger.state(&one.key, 60 * SECOND).0, exhausted);
+    }
+
+    #[test]
+    fn waiting_is_measured() {
+        let mut ledger = ledger(100);
+        assert_eq!(ledger.answered_within(0.5), None);
+        let questions: Vec<_> = (1..=20)
+            .map(|i| question(Ask::Decide, &i.to_string()))
+            .collect();
+        let ids: Vec<_> = questions
+            .iter()
+            .map(|question| ask(&mut ledger, 0, question).unwrap())
+            .collect();
+        for (i, request) in ids.into_iter().enumerate() {
+            let outcome = Outcome::Answer(Answer {
+                verdict: Verdict::Bool(true),
+                confidence: None,
+                model: None,
+            });
+            let at = (i as u64 + 1) * MILLISECOND;
+            ledger.receive(at, Completion { request, outcome });
+        }
+        assert_eq!(ledger.answered_within(0.5), Some(10 * MILLISECOND));
+        assert_eq!(ledger.answered_within(0.95), Some(19 * MILLISECOND));
+        assert_eq!(ledger.stats.most_open, 20);
     }
 
     #[test]

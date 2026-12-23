@@ -14,7 +14,7 @@ use super::ledger::{Asker, Key, Ledger, Question, Subscriber};
 use super::logic::{Next, Truth};
 use super::scene::{Mapped, Reads, Scene, Standing, Times, text_of};
 use super::*;
-use crate::core::facts::{FieldId, FieldSet, Observation, Stacking, merge_facts};
+use crate::core::facts::{FieldId, FieldSet, MILLISECOND, Observation, Stacking, merge_facts};
 use crate::dsl::v2::ast::OnUnknown;
 use crate::dsl::v2::check::{Compiled, CompiledAction, NodeId};
 
@@ -167,6 +167,34 @@ impl Engine {
 
     pub fn stats(&self) -> Stats {
         self.ledger.stats
+    }
+
+    /// What it took to get here, in one line.
+    pub fn summary(&self) -> String {
+        let stats = self.stats();
+        let view = self.view();
+        let undecided = view.iter().filter(|row| !row.undecided.is_empty());
+        let mut text = format!(
+            "{} events, {} windows undecided, {} questions asked, {} answers reused, {} late, {} turned away, {} failed, {} cancelled",
+            stats.events,
+            undecided.count(),
+            stats.requests,
+            stats.cache_hits,
+            stats.late,
+            stats.overloaded,
+            stats.failures,
+            stats.cancelled
+        );
+        let within = |share| self.ledger.answered_within(share);
+        if let (Some(half), Some(most)) = (within(0.5), within(0.95)) {
+            text += &format!(
+                "; answers took {} ms (median), {} ms (P95), at most {} waited at once",
+                half / MILLISECOND,
+                most / MILLISECOND,
+                stats.most_open
+            );
+        }
+        text
     }
 
     pub fn now(&self) -> Micros {
@@ -1065,7 +1093,7 @@ impl Via {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::facts::{MILLISECOND, SECOND};
+    use crate::core::facts::SECOND;
     use crate::dsl::v2::{check, parse};
     use crate::runtime::record::{FORMAT, Header, Recorder, Redactor};
     use crate::runtime::replay::Recording;

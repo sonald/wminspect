@@ -462,12 +462,16 @@ fn a_dialog_that_flashes_by_is_kept_as_evidence() {
         r#"{"replies": [{"contains": "Save failed", "answer": "error_dialog", "delay_ms": 200}]}"#,
     );
     display.client.open(&dialog("there before"));
-    let monitor = display.monitor(&["-m", "-r", &rules, "--provider", &mock]);
-    monitor.read_until("the list", |line| line.contains("(there before)"));
+    let monitor = display.monitor(&["-m", "-r", &rules, "--provider", &mock, "--explain"]);
+    monitor.read_until("the list", |line| line.contains("there before"));
     let window = display.client.open(&dialog("Save failed"));
     // A window that is gone before its title can be read leaves only its coming and going.
     monitor.read_until("the dialog", |line| line.contains("(Save failed)"));
     display.client.destroy(window);
+    // Explained, every answer is there to read, whether or not something is done about it.
+    let seen = monitor.read_until("the answer", |line| line.starts_with(". answer"));
+    let answer = format!("0x{window:x}#1 kind=error_dialog");
+    assert!(seen.last().unwrap().ends_with(&answer), "{seen:#?}");
     let seen = monitor.read_until("the trace", |line| {
         line.contains("destroy 0x") && line.contains("ms")
     });

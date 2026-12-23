@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use wminspect::core::facts::*;
 use wminspect::platform::collector::Collector;
 use wminspect::platform::x11::XServer;
+use x11rb::properties::{WmSizeHints, WmSizeHintsSpecification};
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
 use x11rb::wrapper::ConnectionExt as _;
 
@@ -235,6 +236,55 @@ fn properties_that_are_missing_or_broken_say_so() {
         seen.value(private_type, FieldId::WmTypes),
         "[_KDE_NET_WM_WINDOW_TYPE_OVERRIDE, UTILITY]"
     );
+}
+
+#[test]
+fn size_hints_are_read_as_limits() {
+    let Some(display) = TestDisplay::start() else {
+        return;
+    };
+    let client = &display.client;
+    let [terminal, fixed, placed, wrong] = [(); 4].map(|()| client.open(&WindowSpec::default()));
+    let set = |window, hints: WmSizeHints| {
+        let request = hints.set_normal_hints(&client.conn, window).unwrap();
+        request.check().unwrap();
+    };
+    let terminal_hints = WmSizeHints {
+        min_size: Some((80, 24)),
+        base_size: Some((4, 4)),
+        size_increment: Some((8, 16)),
+        ..Default::default()
+    };
+    set(terminal, terminal_hints);
+    let fixed_hints = WmSizeHints {
+        min_size: Some((300, 200)),
+        max_size: Some((300, 200)),
+        size_increment: Some((1, 1)),
+        ..Default::default()
+    };
+    set(fixed, fixed_hints);
+    // Where a window wants to be does not limit its size.
+    let placed_hints = WmSizeHints {
+        position: Some((WmSizeHintsSpecification::ProgramSpecified, 5, 5)),
+        ..Default::default()
+    };
+    set(placed, placed_hints);
+    client.set_text(wrong, "WM_NORMAL_HINTS", "big");
+
+    let mut session = Session::start(&display);
+    let of_terminal = "\"min 80x24, base 4x4, step 8x16\"";
+    for (id, value) in [
+        (terminal, of_terminal),
+        (fixed, "\"fixed 300x200\""),
+        (placed, "?not_set"),
+        (wrong, "?unreadable(not size hints)"),
+    ] {
+        assert_eq!(session.seen.value(id, FieldId::WmSizeHints), value);
+    }
+    set(placed, terminal_hints);
+    session.until("new hints", |seen| {
+        seen.value(placed, FieldId::WmSizeHints) == of_terminal
+    });
 }
 
 #[test]

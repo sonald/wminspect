@@ -308,7 +308,7 @@ mod cli_integration_tests {
             .assert()
             .success()
             .stdout(predicate::str::contains(
-                "verified 5 sheet(s): 5 valid, 0 invalid",
+                "verified 10 sheet(s): 10 valid, 0 invalid",
             ));
     }
 

@@ -107,7 +107,11 @@ impl Printer {
                     }
                 }
                 Effect::Label(label) if label.place == Place::History => {
-                    self.print(late(label));
+                    self.print(answer("late answer", label, short(&label.state)));
+                }
+                // The action a block takes tells its reasons; without one there is only this.
+                Effect::Label(label) if label.place == Place::Block && self.explain => {
+                    self.print(answer("answer", label, label.state.to_string()));
                 }
                 Effect::Act(action) => self.print(self.action(action)),
                 Effect::Label(_) | Effect::Ask(_) | Effect::Cancel(_) => {}
@@ -300,13 +304,11 @@ fn short(state: &State) -> String {
     }
 }
 
-fn late(label: &Label) -> String {
+fn answer(what: &str, label: &Label, state: String) -> String {
     let window = label.window.map(|key| key.to_string()).unwrap_or_default();
     format!(
-        ". late answer for event {} {window} {}={}",
-        label.event,
-        label.name,
-        short(&label.state)
+        ". {what} for event {} {window} {}={state}",
+        label.event, label.name
     )
 }
 

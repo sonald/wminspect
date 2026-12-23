@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use wminspect::core::facts::*;
+use wminspect::dsl::builtin_sheet_preset;
 use wminspect::dsl::v2::{check, parse};
 use wminspect::runtime::*;
 
@@ -699,21 +700,16 @@ fn what_comes_and_goes_within_one_batch_is_never_listed() {
     assert_eq!(effects, []);
 }
 
-const FOCUS: &str = "on active_window_changed {
-        let h = events.last(2s);
-        let why = choose(\"explain the switch\",
-            inputs=[previous, current, h, session.user_time_hint],
-            options=[user_switch, suspected_focus_steal, other]);
-        when why=suspected_focus_steal {
-            capture(before=2s, after=1s);
-            highlight(current);
-        }
-    }";
+/// A built-in sheet without its version line, which `Sim` adds.
+fn sheet(name: &str) -> &'static str {
+    let preset = builtin_sheet_preset(name).unwrap();
+    preset.rule_text.strip_prefix("version 2;").unwrap()
+}
 
 /// Section 9, first scenario.
 #[test]
 fn a_stolen_focus_leaves_evidence() {
-    let mut sim = Sim::with_model(FOCUS);
+    let mut sim = Sim::with_model(sheet("focus-changes"));
     let (editor, updater) = (window(1, 1), window(2, 1));
     let active = |id: u32| (FieldId::ActiveId, Value::Id(id));
     sim.happens(0, EventKind::Create, editor, &ordinary("Editor"));
@@ -779,15 +775,7 @@ fn a_stolen_focus_leaves_evidence() {
 /// Section 9, third scenario.
 #[test]
 fn a_short_lived_dialog_is_traced() {
-    let rules = "on destroy {
-        when lifetime<300ms {
-            let kind = choose(\"what was it\",
-                inputs=[last_snapshot, events.of(window).last(1s)],
-                options=[tooltip, error_dialog, other]);
-            when kind=error_dialog { save_trace(); }
-        }
-    }";
-    let mut sim = Sim::with_model(rules);
+    let mut sim = Sim::with_model(sheet("brief-windows"));
     use EventKind::*;
     let (brief, lasting, early) = (window(1, 1), window(2, 1), window(3, 1));
     sim.happens(0, Present, early, &ordinary("there before"));
@@ -849,6 +837,84 @@ fn a_burst_of_resizes_is_reported_once() {
         resize(&mut sim, i * 20 * MS, 600 + i as i64);
     }
     assert_eq!(sim.actions(), []);
+}
+
+/// The same scenario as a sheet: the numbers mark the window, the answer only explains it.
+#[test]
+fn a_resize_loop_is_marked_before_it_is_explained() {
+    let mut sim = Sim::with_model(sheet("resize-loops"));
+    let key = window(1, 1);
+    let mut facts = ordinary("w");
+    facts.push((FieldId::WmSizeHints, Value::str("step 8x16")));
+    sim.happens(0, EventKind::Create, key, &facts);
+    for i in 0..14 {
+        let size = [(FieldId::GeomWidth, Value::Int(600 + i % 2 * 40))];
+        sim.happens(i as u64 * 20 * MS, EventKind::Configure, key, &size);
+    }
+    let kinds = |sim: &Sim| -> Vec<&str> {
+        let actions = sim.actions();
+        actions.iter().map(|action| action.kind.name()).collect()
+    };
+    assert_eq!(kinds(&sim), ["highlight"]);
+    let request = sim.requests().pop().unwrap();
+    let hints = request.inputs.iter().find(|i| i.name == "wm.size_hints");
+    assert_eq!(
+        hints.unwrap().content,
+        Content::Fact(Fact::Known(Value::str("step 8x16")))
+    );
+    sim.tick(2 * SECOND);
+    assert_eq!(kinds(&sim), ["highlight", "evidence"]);
+    assert!(sim.row(key).unwrap().pinned_by.is_none());
+    sim.choose(3 * SECOND, request.id, "suspected_layout_conflict");
+    assert!(sim.row(key).unwrap().pinned_by.is_some());
+}
+
+/// Sections 6 and 7: a sheet that marks windows for a task, step by step.
+#[test]
+fn windows_are_marked_by_what_they_have_to_do_with_the_task() {
+    use FieldId::*;
+    let editor = |name: &str| {
+        let mut facts = ordinary(name);
+        facts.push((WmType, Value::sym("NORMAL")));
+        facts.push((WmTypeSource, Value::sym("explicit")));
+        facts
+    };
+    let mut dialog = ordinary("Discard changes to tide.rs?");
+    dialog.push((WmType, Value::sym("DIALOG")));
+    let project = [
+        (ProjectName, Value::str("tidepool")),
+        (ProjectGoal, Value::str("find the lost wake-up")),
+    ];
+
+    // Without a project the two questions about it are never asked.
+    let mut sim = Sim::with_model(sheet("project-windows"));
+    let (code, question) = (window(1, 1), window(2, 1));
+    sim.happens(0, EventKind::Create, code, &editor("tide.rs"));
+    sim.happens(0, EventKind::Create, question, &dialog);
+    let asked = |sim: &Sim| -> Vec<String> {
+        let requests = sim.requests();
+        let mut names: Vec<_> = requests.iter().map(|r| r.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    assert_eq!(asked(&sim), ["purpose"]);
+
+    let mut sim = Sim::with_model(sheet("project-windows"));
+    sim.context(0, &project);
+    sim.happens(0, EventKind::Create, code, &editor("tide.rs"));
+    sim.happens(0, EventKind::Create, question, &dialog);
+    assert_eq!(asked(&sim), ["purpose", "related"]);
+    for request in sim.requests() {
+        let answer = match request.name.as_str() {
+            "purpose" => Verdict::Choice("debugging".into()),
+            _ => Verdict::Bool(true),
+        };
+        sim.answer(SECOND, request.id, answer);
+    }
+    assert!(sim.row(code).unwrap().highlighted_by.is_some());
+    assert!(sim.row(code).unwrap().pinned_by.is_none());
+    assert!(sim.row(question).unwrap().pinned_by.is_some());
 }
 
 #[test]

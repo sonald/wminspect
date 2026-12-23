@@ -15,6 +15,7 @@ use std::time::Instant;
 use rustix::event::{PollFd, PollFlags, poll};
 use x11rb::connection::Connection as _;
 use x11rb::errors::ConnectionError;
+use x11rb::properties::{AspectRatio, WmSizeHints};
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     self, AtomEnum, ConfigureNotifyEvent, ConnectionExt as _, EventMask, GetPropertyReply,
@@ -38,6 +39,7 @@ const PROPERTY_FIELDS: &[FieldId] = &[
     FieldId::WmState,
     FieldId::WmModal,
     FieldId::WmTransientFor,
+    FieldId::WmSizeHints,
     FieldId::WmGtkId,
     FieldId::WmKdeFile,
     FieldId::WmPid,
@@ -364,7 +366,7 @@ impl Collector {
         })
     }
 
-    fn property_atoms(&self) -> [u32; 10] {
+    fn property_atoms(&self) -> [u32; 11] {
         let atoms = &self.x.atoms;
         [
             atoms._NET_WM_NAME,
@@ -373,6 +375,7 @@ impl Collector {
             atoms._NET_WM_WINDOW_TYPE,
             atoms._NET_WM_STATE,
             AtomEnum::WM_TRANSIENT_FOR.into(),
+            AtomEnum::WM_NORMAL_HINTS.into(),
             atoms._GTK_APPLICATION_ID,
             atoms._KDE_NET_WM_DESKTOP_FILE,
             atoms._NET_WM_PID,
@@ -449,6 +452,15 @@ impl Collector {
             known_or_unset(transient_for.map(Value::Id)),
             "WM_TRANSIENT_FOR",
         );
+
+        let hints = match properties.get(AtomEnum::WM_NORMAL_HINTS.into()) {
+            None => Fact::Missing(Reason::NotSet),
+            Some(reply) => match WmSizeHints::from_reply(reply) {
+                Ok(Some(hints)) => known_or_unset(size_limits(&hints).map(Value::Str)),
+                _ => Fact::Missing(Reason::Unreadable("not size hints".into())),
+            },
+        };
+        put(FieldId::WmSizeHints, hints, "WM_NORMAL_HINTS");
 
         let types = properties
             .get(atoms._NET_WM_WINDOW_TYPE)
@@ -962,6 +974,29 @@ impl Collector {
 
 fn known_or_unset(value: Option<Value>) -> Fact {
     value.map_or(Fact::Missing(Reason::NotSet), Fact::Known)
+}
+
+/// The limits a client puts on its size, such as `min 80x24, step 8x16`. What it says about
+/// its position or its initial size does not limit anything.
+fn size_limits(hints: &WmSizeHints) -> Option<String> {
+    let mut limits = Vec::new();
+    let mut limit = |name: &str, size: Option<(i32, i32)>| {
+        limits.extend(size.map(|(width, height)| format!("{name} {width}x{height}")));
+    };
+    match (hints.min_size, hints.max_size) {
+        (Some(min), Some(max)) if min == max => limit("fixed", Some(min)),
+        (min, max) => {
+            limit("min", min);
+            limit("max", max);
+        }
+    }
+    limit("base", hints.base_size);
+    limit("step", hints.size_increment.filter(|&step| step != (1, 1)));
+    limits.extend(hints.aspect.map(|(min, max)| {
+        let ratio = |r: AspectRatio| format!("{}/{}", r.numerator, r.denominator);
+        format!("aspect {} to {}", ratio(min), ratio(max))
+    }));
+    (!limits.is_empty()).then(|| limits.join(", "))
 }
 
 fn only(facts: &Facts, fields: FieldSet) -> Facts {

@@ -1,0 +1,16 @@
+version 2;
+
+# Why did the focus move? Every switch is judged together with what happened before it.
+# "suspected" is meant literally: whether the user clicked is not something X11 tells.
+
+on active_window_changed {
+    let h = events.last(2s);
+    let why = choose("解释这次活动窗口切换，证据不足则弃权",
+        inputs=[previous, current, h, session.user_time_hint],
+        options=[user_switch, dialog, suspected_focus_steal,
+                 closed, wm_recovery, other]);
+    when why=suspected_focus_steal {
+        capture(before=2s, after=1s);
+        highlight(current);
+    }
+}

@@ -1,0 +1,13 @@
+version 2;
+
+# Windows that vanish before anyone can read them. Only windows whose creation was observed
+# have a known lifetime.
+
+on destroy {
+    when lifetime<300ms {
+        let kind = choose("识别短暂窗口",
+            inputs=[last_snapshot, events.of(window).last(1s)],
+            options=[tooltip, menu, notification, error_dialog, other]);
+        when kind=error_dialog { save_trace(); }
+    }
+}

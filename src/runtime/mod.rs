@@ -417,6 +417,8 @@ pub struct Stats {
     pub overloaded: u64,
     pub failures: u64,
     pub cancelled: u64,
+    /// The most requests that waited for an answer at one time.
+    pub most_open: u64,
     /// Decisions that were worked out again.
     pub evaluations: u64,
 }

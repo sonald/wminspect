@@ -7,7 +7,7 @@ pub struct BuiltinSheetPreset {
     pub rule_text: &'static str,
 }
 
-const BUILTIN_PRESETS: [BuiltinSheetPreset; 5] = [
+const BUILTIN_PRESETS: [BuiltinSheetPreset; 10] = [
     BuiltinSheetPreset {
         name: "mapped-clients",
         summary: "Only WM-managed, viewable client windows",
@@ -32,6 +32,31 @@ const BUILTIN_PRESETS: [BuiltinSheetPreset; 5] = [
         name: "hidden-or-unviewable",
         summary: "Inspect hidden or non-viewable windows",
         rule_text: include_str!("../../sheets/hidden-or-unviewable.rule"),
+    },
+    BuiltinSheetPreset {
+        name: "semantic-clean",
+        summary: "Work windows recognised by what clients declare (version 2)",
+        rule_text: include_str!("../../sheets/semantic-clean.rule"),
+    },
+    BuiltinSheetPreset {
+        name: "project-windows",
+        summary: "Mark windows that belong to, or distract from, the current task (version 2)",
+        rule_text: include_str!("../../sheets/project-windows.rule"),
+    },
+    BuiltinSheetPreset {
+        name: "focus-changes",
+        summary: "Explain focus switches and keep evidence of suspected theft (version 2)",
+        rule_text: include_str!("../../sheets/focus-changes.rule"),
+    },
+    BuiltinSheetPreset {
+        name: "brief-windows",
+        summary: "Identify windows that vanish within 300 ms (version 2)",
+        rule_text: include_str!("../../sheets/brief-windows.rule"),
+    },
+    BuiltinSheetPreset {
+        name: "resize-loops",
+        summary: "Find windows whose size keeps jumping back and forth (version 2)",
+        rule_text: include_str!("../../sheets/resize-loops.rule"),
     },
 ];
 
@@ -83,7 +108,12 @@ mod tests {
                 "clean-monitor",
                 "large-windows",
                 "special-windows",
-                "hidden-or-unviewable"
+                "hidden-or-unviewable",
+                "semantic-clean",
+                "project-windows",
+                "focus-changes",
+                "brief-windows",
+                "resize-loops"
             ]
         );
     }

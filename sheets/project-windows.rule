@@ -1,0 +1,48 @@
+version 2;
+
+# Marks windows by what they have to do with the task at hand. Say what that is with
+# --project and --goal, or with a file given to --context; nothing is hidden.
+
+enum Role { application, dialog, notification, tooltip,
+            menu, desktop, dock, overlay, other }
+
+decision role: Role {
+    when wm.type=DOCK         => dock;
+    when wm.type=DESKTOP      => desktop;
+    when wm.type=DIALOG       => dialog;
+    when wm.type=TOOLTIP      => tooltip;
+    when wm.type=NOTIFICATION => notification;
+    when any(wm.type=MENU, wm.type=POPUP_MENU,
+             wm.type=DROPDOWN_MENU) => menu;
+    when all(wm.type=NORMAL, wm.type_source=explicit,
+             attrs.override_redirect=false) => application;
+
+    otherwise choose("判断窗口在桌面上的角色",
+        inputs=[window.title, wm.class, wm.instance,
+                attrs.override_redirect, app.categories],
+        options=Role);
+}
+
+enum Purpose { programming, debugging, reading,
+               communication, entertainment, other }
+
+decision purpose: Purpose = choose("判断窗口当前的主要用途",
+    inputs=[role, window.title, app.categories, app.keywords],
+    options=Purpose);
+
+decision related: Bool requires context.project {
+    when binding.project=context.project.name => true;
+    otherwise decide("现有证据能否支持与本次项目有关？证据不足则弃权",
+        inputs=[window.title, app.categories, context.project]);
+}
+
+decision distraction: Score requires context.project =
+    score("估计该窗口打断当前任务的程度",
+        inputs=[purpose, session.previous_active.title,
+                window.title, context.project.goal]);
+
+all(role=application, any(purpose=programming,
+    purpose=debugging)): highlight;
+all(related=true, role=dialog): pin;
+# 0.8 is only an example. Compare scores with your own judgement before relying on it.
+all(attrs.map_state=Viewable, distraction>0.8): highlight;

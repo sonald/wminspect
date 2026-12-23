@@ -1,0 +1,18 @@
+version 2;
+
+# Windows whose size keeps jumping between a few values. The count alone only makes a window
+# a candidate, and a layout conflict stays a suspicion until the window manager's own log
+# confirms it: from outside, only the outcome of each request is visible.
+
+on configure {
+    let sizes = events.of(window).kind(configure).last(500ms);
+    when all(sizes.count()>10, sizes.distinct_sizes()<=4,
+             sizes.size_reversals()>=4) {
+        highlight(window);
+        capture(before=1s, after=500ms);
+        let cause = choose("解释窗口尺寸为何反复变化，证据不足则弃权",
+            inputs=[window, wm.size_hints, sizes],
+            options=[user_drag, animation, suspected_layout_conflict, other]);
+        when cause=suspected_layout_conflict { pin(window); }
+    }
+}
