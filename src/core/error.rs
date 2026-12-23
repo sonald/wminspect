@@ -2,14 +2,11 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum WmError {
-    #[error("XCB connection error: {0}")]
-    XcbConnection(String),
+    #[error("cannot connect to the X11 server {0}")]
+    X11Connection(String),
 
-    #[error("XCB query error: {0}")]
-    XcbQuery(String),
-
-    #[error("XCB error: {0}")]
-    XcbError(String),
+    #[error("X11 request failed: {0}")]
+    X11Request(String),
 
     #[error("Window not found: {0:#x}")]
     WindowNotFound(u32),
@@ -50,14 +47,6 @@ pub type WmResult<T> = Result<T, WmError>;
 
 /// Result type alias for core operations
 pub type CoreResult<T> = Result<T, WmError>;
-
-#[cfg(feature = "x11")]
-// Commented out due to XCB API changes
-// impl From<xcb::Error> for WmError {
-//     fn from(err: xcb::Error) -> Self {
-//         WmError::XcbError(err.to_string())
-//     }
-// }
 
 /// Result type alias for DSL operations
 pub type DslResult<T> = Result<T, WmError>;

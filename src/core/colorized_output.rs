@@ -260,20 +260,25 @@ impl ColorizedFormatter {
 
     /// Get terminal width for formatting
     pub fn get_terminal_width(&self) -> usize {
-        if let Some((width, _)) = term_size::dimensions() {
-            width
-        } else {
-            80 // Default width
+        #[cfg(feature = "gui")]
+        if let Ok((width, _)) = crossterm::terminal::size() {
+            return width as usize;
         }
+        std::env::var("COLUMNS")
+            .ok()
+            .and_then(|columns| columns.parse().ok())
+            .unwrap_or(80)
     }
 
     /// Truncate text to fit terminal width
     pub fn truncate_to_width(&self, text: &str, max_width: Option<usize>) -> String {
         let width = max_width.unwrap_or_else(|| self.get_terminal_width());
-        if text.len() <= width {
+        // Titles are routinely non-ASCII: cut between characters, not bytes.
+        if text.chars().count() <= width {
             text.to_string()
         } else {
-            format!("{}...", &text[..width.saturating_sub(3)])
+            let kept: String = text.chars().take(width.saturating_sub(3)).collect();
+            format!("{kept}...")
         }
     }
 }
@@ -420,5 +425,11 @@ mod tests {
 
         assert_eq!(truncated.len(), 20);
         assert!(truncated.ends_with("..."));
+
+        // Used to slice at a byte offset and panic inside a character.
+        assert_eq!(
+            formatter.truncate_to_width("窗口标题很长很长", Some(6)),
+            "窗口标..."
+        );
     }
 }

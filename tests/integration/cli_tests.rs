@@ -1,3 +1,4 @@
+use crate::common::TestDisplay;
 use assert_cmd::Command;
 use predicates::prelude::*;
 use serde_json::Value;
@@ -8,9 +9,16 @@ use tempfile::tempdir;
 mod cli_integration_tests {
     use super::*;
 
+    /// The binary without any display: these commands must not need one.
+    fn wminspect() -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wminspect"));
+        cmd.env_remove("DISPLAY");
+        cmd
+    }
+
     #[test]
     fn test_help_command() {
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
+        let mut cmd = wminspect();
         cmd.arg("--help")
             .assert()
             .success()
@@ -19,7 +27,7 @@ mod cli_integration_tests {
 
     #[test]
     fn test_version_command() {
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
+        let mut cmd = wminspect();
         cmd.arg("--version")
             .assert()
             .success()
@@ -28,7 +36,7 @@ mod cli_integration_tests {
 
     #[test]
     fn test_show_grammar_flag() {
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
+        let mut cmd = wminspect();
         cmd.arg("--show-grammar")
             .assert()
             .success()
@@ -37,6 +45,9 @@ mod cli_integration_tests {
 
     #[test]
     fn test_cli_flag_matrix() {
+        let Some(display) = TestDisplay::start() else {
+            return;
+        };
         let flags = vec![
             "--only-mapped",
             "--colored",
@@ -49,26 +60,32 @@ mod cli_integration_tests {
 
         // Test individual flags
         for flag in &flags {
-            let mut cmd = Command::cargo_bin("wminspect").unwrap();
+            let mut cmd = display.wminspect();
             cmd.arg(flag).assert().success();
         }
 
         // Test combination of flags
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
-        cmd.args(&["--only-mapped", "--colored", "--omit-hidden"])
+        let mut cmd = display.wminspect();
+        cmd.args(["--only-mapped", "--colored", "--omit-hidden"])
             .assert()
             .success();
     }
 
     #[test]
     fn test_filter_flag() {
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
-        cmd.args(&["--filter", "name = test"]).assert().success();
+        let Some(display) = TestDisplay::start() else {
+            return;
+        };
+        let mut cmd = display.wminspect();
+        cmd.args(["--filter", "name = test"]).assert().success();
     }
 
     #[test]
     fn test_monitor_flag() {
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
+        let Some(display) = TestDisplay::start() else {
+            return;
+        };
+        let mut cmd = display.wminspect();
         cmd.env("WMINSPECT_MONITOR_ONCE", "1")
             .arg("--monitor")
             .assert()
@@ -77,7 +94,10 @@ mod cli_integration_tests {
 
     #[test]
     fn test_monitor_subcommand() {
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
+        let Some(display) = TestDisplay::start() else {
+            return;
+        };
+        let mut cmd = display.wminspect();
         cmd.env("WMINSPECT_MONITOR_ONCE", "1")
             .arg("monitor")
             .assert()
@@ -93,8 +113,8 @@ mod cli_integration_tests {
         // Create a test rule file
         fs::write(&rule_file, "name = test: pin").unwrap();
 
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
-        cmd.args(&[
+        let mut cmd = wminspect();
+        cmd.args([
             "sheet",
             "--compile",
             rule_file.to_str().unwrap(),
@@ -109,14 +129,17 @@ mod cli_integration_tests {
 
     #[test]
     fn test_sheet_load_subcommand() {
+        let Some(display) = TestDisplay::start() else {
+            return;
+        };
         let temp_dir = tempdir().unwrap();
         let json_file = temp_dir.path().join("test.json");
 
         // Create a test JSON file
         fs::write(&json_file, r#"[{"action":"Pin","rule":"ClientsOnly"}]"#).unwrap();
 
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
-        cmd.args(&["sheet", "--load", json_file.to_str().unwrap()])
+        let mut cmd = display.wminspect();
+        cmd.args(["sheet", "--load", json_file.to_str().unwrap()])
             .assert()
             .success();
     }
@@ -127,8 +150,8 @@ mod cli_integration_tests {
         let rule_file = temp_dir.path().join("valid.rule");
         fs::write(&rule_file, "name = test: pin").unwrap();
 
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
-        cmd.args(&["sheet", "verify", rule_file.to_str().unwrap()])
+        let mut cmd = wminspect();
+        cmd.args(["sheet", "verify", rule_file.to_str().unwrap()])
             .assert()
             .success()
             .stdout(predicate::str::contains(
@@ -143,8 +166,8 @@ mod cli_integration_tests {
         let rule_file = temp_dir.path().join("valid.rule");
         fs::write(&rule_file, "name = test: pin").unwrap();
 
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
-        cmd.args(&["sheet", "verify", rule_file.to_str().unwrap(), "--detail"])
+        let mut cmd = wminspect();
+        cmd.args(["sheet", "verify", rule_file.to_str().unwrap(), "--detail"])
             .assert()
             .success()
             .stdout(predicate::str::contains("rule_count: 1"))
@@ -157,9 +180,8 @@ mod cli_integration_tests {
         let rule_file = temp_dir.path().join("valid.rule");
         fs::write(&rule_file, "name = test: pin").unwrap();
 
-        let output = Command::cargo_bin("wminspect")
-            .unwrap()
-            .args(&["sheet", "verify", rule_file.to_str().unwrap(), "--json"])
+        let output = wminspect()
+            .args(["sheet", "verify", rule_file.to_str().unwrap(), "--json"])
             .output()
             .unwrap();
 
@@ -173,10 +195,8 @@ mod cli_integration_tests {
 
     #[test]
     fn test_sheet_builtin_list() {
-        Command::cargo_bin("wminspect")
-            .unwrap()
-            .env_remove("DISPLAY")
-            .args(&["sheet", "builtin", "list"])
+        wminspect()
+            .args(["sheet", "builtin", "list"])
             .assert()
             .success()
             .stdout(predicate::str::contains("mapped-clients"))
@@ -186,10 +206,8 @@ mod cli_integration_tests {
 
     #[test]
     fn test_sheet_builtin_show() {
-        Command::cargo_bin("wminspect")
-            .unwrap()
-            .env_remove("DISPLAY")
-            .args(&["sheet", "builtin", "show", "clean-monitor"])
+        wminspect()
+            .args(["sheet", "builtin", "show", "clean-monitor"])
             .assert()
             .success()
             .stdout(predicate::str::contains("clients: filter;"))
@@ -198,10 +216,8 @@ mod cli_integration_tests {
 
     #[test]
     fn test_sheet_builtin_show_invalid_name() {
-        Command::cargo_bin("wminspect")
-            .unwrap()
-            .env_remove("DISPLAY")
-            .args(&["sheet", "builtin", "show", "does-not-exist"])
+        wminspect()
+            .args(["sheet", "builtin", "show", "does-not-exist"])
             .assert()
             .failure()
             .stderr(predicate::str::contains("unknown built-in preset"))
@@ -227,8 +243,8 @@ mod cli_integration_tests {
         let invalid_rule = nested.join("invalid.rule");
         fs::write(&invalid_rule, "attrs.map_state = broken").unwrap();
 
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
-        cmd.args(&["sheet", "verify", temp_dir.path().to_str().unwrap()])
+        let mut cmd = wminspect();
+        cmd.args(["sheet", "verify", temp_dir.path().to_str().unwrap()])
             .assert()
             .failure()
             .stdout(predicate::str::contains(
@@ -239,8 +255,8 @@ mod cli_integration_tests {
 
     #[test]
     fn test_sheet_verify_missing_path() {
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
-        cmd.args(&["sheet", "verify", "./does-not-exist"])
+        let mut cmd = wminspect();
+        cmd.args(["sheet", "verify", "./does-not-exist"])
             .assert()
             .failure()
             .stdout(predicate::str::contains("target does not exist"));
@@ -252,8 +268,8 @@ mod cli_integration_tests {
         let path = temp_dir.path().join("unsupported.txt");
         fs::write(&path, "name = test").unwrap();
 
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
-        cmd.args(&["sheet", "verify", path.to_str().unwrap()])
+        let mut cmd = wminspect();
+        cmd.args(["sheet", "verify", path.to_str().unwrap()])
             .assert()
             .failure()
             .stdout(predicate::str::contains("unsupported sheet format"));
@@ -266,10 +282,8 @@ mod cli_integration_tests {
         let json_file = temp_dir.path().join("valid.json");
         fs::write(&rule_file, "name = test: pin").unwrap();
 
-        Command::cargo_bin("wminspect")
-            .unwrap()
-            .env_remove("DISPLAY")
-            .args(&[
+        wminspect()
+            .args([
                 "sheet",
                 "--compile",
                 rule_file.to_str().unwrap(),
@@ -278,10 +292,8 @@ mod cli_integration_tests {
             .assert()
             .success();
 
-        Command::cargo_bin("wminspect")
-            .unwrap()
-            .env_remove("DISPLAY")
-            .args(&["sheet", "verify", rule_file.to_str().unwrap()])
+        wminspect()
+            .args(["sheet", "verify", rule_file.to_str().unwrap()])
             .assert()
             .success()
             .stdout(predicate::str::contains(
@@ -291,10 +303,8 @@ mod cli_integration_tests {
 
     #[test]
     fn test_builtin_sheet_directory_verifies_cleanly() {
-        Command::cargo_bin("wminspect")
-            .unwrap()
-            .env_remove("DISPLAY")
-            .args(&["sheet", "verify", "./sheets"])
+        wminspect()
+            .args(["sheet", "verify", "./sheets"])
             .assert()
             .success()
             .stdout(predicate::str::contains(
@@ -304,19 +314,20 @@ mod cli_integration_tests {
 
     #[test]
     fn test_preset_flag_can_be_combined_with_filter() {
-        Command::cargo_bin("wminspect")
-            .unwrap()
-            .args(&["--preset", "mapped-clients", "--filter", "geom.width>=400"])
+        let Some(display) = TestDisplay::start() else {
+            return;
+        };
+        display
+            .wminspect()
+            .args(["--preset", "mapped-clients", "--filter", "geom.width>=400"])
             .assert()
             .success();
     }
 
     #[test]
     fn test_preset_flag_invalid_name() {
-        Command::cargo_bin("wminspect")
-            .unwrap()
-            .env_remove("DISPLAY")
-            .args(&["--preset", "does-not-exist"])
+        wminspect()
+            .args(["--preset", "does-not-exist"])
             .assert()
             .failure()
             .stderr(predicate::str::contains("unknown built-in preset"))
@@ -325,16 +336,22 @@ mod cli_integration_tests {
 
     #[test]
     fn test_invalid_filter_expression() {
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
-        cmd.args(&["--filter", "invalid syntax here"])
+        let Some(display) = TestDisplay::start() else {
+            return;
+        };
+        let mut cmd = display.wminspect();
+        cmd.args(["--filter", "invalid syntax here"])
             .assert()
             .success(); // Should not crash even with invalid syntax
     }
 
     #[test]
     fn test_complex_filter_expression() {
-        let mut cmd = Command::cargo_bin("wminspect").unwrap();
-        cmd.args(&[
+        let Some(display) = TestDisplay::start() else {
+            return;
+        };
+        let mut cmd = display.wminspect();
+        cmd.args([
             "--filter",
             "any(name = test*, all(geom.width > 400, geom.height > 300)): pin",
         ])

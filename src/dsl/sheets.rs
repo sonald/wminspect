@@ -462,11 +462,12 @@ impl Filter {
             return;
         }
 
-        if let Some(dir) = out.parent() {
-            if !dir.exists() && create_dir_all(dir).is_err() {
-                wm_error!("create {:?} failed", dir);
-                return;
-            }
+        if let Some(dir) = out.parent()
+            && !dir.exists()
+            && create_dir_all(dir).is_err()
+        {
+            wm_error!("create {:?} failed", dir);
+            return;
         }
 
         let Some(output_format) = detect_sheet_format(out) else {

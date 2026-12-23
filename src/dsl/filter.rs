@@ -27,7 +27,7 @@ impl std::fmt::Debug for ActionFuncPair {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Filter {
     pub rules: Vec<ActionFuncPair>,
 }
@@ -161,7 +161,7 @@ pub fn wild_match(pat: &str, s: &str) -> bool {
     // non recursive algorithm
     fn mat2(pat: &[char], s: &[char]) -> bool {
         let (mut i, mut j) = (0, 0);
-        let mut star = usize::max_value();
+        let mut star = usize::MAX;
         let mut k = 0;
         while j < s.len() {
             if pat.get(i).unwrap_or(&'\0') == &'?' || pat.get(i).unwrap_or(&'\0') == &s[j] {
@@ -209,22 +209,19 @@ pub fn wild_match(pat: &str, s: &str) -> bool {
         } else if pat[i] == '*' {
             mat_star(pat, i, s, j)
         } else {
-            return false;
+            false
         }
     }
 
-    let res;
     if is_wild_string(pat) {
         //res = mat(&pat.chars().collect::<Vec<_>>(), 0, &s.chars().collect::<Vec<_>>(), 0);
-        res = mat2(
+        mat2(
             &pat.chars().collect::<Vec<_>>(),
             &s.chars().collect::<Vec<_>>(),
-        );
+        )
     } else {
-        res = s.contains(pat);
+        s.contains(pat)
     }
-
-    res
 }
 
 fn is_wild_string(pattern: &str) -> bool {
@@ -233,8 +230,8 @@ fn is_wild_string(pattern: &str) -> bool {
 
 fn parse_id(id_str: &str) -> u32 {
     let id_str = id_str.to_lowercase();
-    if id_str.starts_with("0x") {
-        u32::from_str_radix(&id_str[2..], 16).unwrap_or(0)
+    if let Some(hex) = id_str.strip_prefix("0x") {
+        u32::from_str_radix(hex, 16).unwrap_or(0)
     } else {
         id_str.parse::<u32>().unwrap_or(0)
     }
@@ -259,14 +256,10 @@ impl FilterRule {
         match self {
             &Adhoc => Box::new(|_w| true),
             &ClientsOnly => FilterRule::clients_only_gen_closure(),
-            &Single {
-                ref pred,
-                ref op,
-                ref matcher,
-            } => FilterRule::single_gen_closure(pred, op, matcher),
-            &All(ref rules) => FilterRule::all_gen_closure(rules),
-            &Any(ref rules) => FilterRule::any_gen_closure(rules),
-            &Not(ref rule) => FilterRule::not_gen_closure(rule),
+            Single { pred, op, matcher } => FilterRule::single_gen_closure(pred, op, matcher),
+            All(rules) => FilterRule::all_gen_closure(rules),
+            Any(rules) => FilterRule::any_gen_closure(rules),
+            Not(rule) => FilterRule::not_gen_closure(rule),
         }
     }
 
@@ -281,7 +274,7 @@ impl FilterRule {
             closures.push(r.gen_closure())
         }
 
-        Box::new(move |ref w| {
+        Box::new(move |w| {
             for f in &closures {
                 if f(w) {
                     return true;
@@ -294,7 +287,7 @@ impl FilterRule {
 
     fn not_gen_closure(rule: &BoxedRule) -> FilterFunction {
         let f = rule.gen_closure();
-        Box::new(move |ref w| !f(w))
+        Box::new(move |w| !f(w))
     }
 
     fn all_gen_closure(rules: &Vec<BoxedRule>) -> FilterFunction {
@@ -303,7 +296,7 @@ impl FilterRule {
             closures.push(r.gen_closure())
         }
 
-        Box::new(move |ref w| {
+        Box::new(move |w| {
             for f in &closures {
                 if !f(w) {
                     return false;
@@ -316,50 +309,46 @@ impl FilterRule {
 
     fn single_gen_closure(pred: &Predicate, op: &Op, matcher: &Matcher) -> FilterFunction {
         match (pred, op, matcher) {
-            (&Predicate::Name, op, &Matcher::Wildcard(ref pat)) => {
+            (&Predicate::Name, op, Matcher::Wildcard(pat)) => {
                 let pat = pat.clone();
                 match *op {
-                    Op::Eq => Box::new(move |ref w| {
-                        OptimizedWildcardMatcher::match_pattern(&pat, &w.name)
-                    }),
-                    Op::Neq => Box::new(move |ref w| {
-                        !OptimizedWildcardMatcher::match_pattern(&pat, &w.name)
-                    }),
+                    Op::Eq => {
+                        Box::new(move |w| OptimizedWildcardMatcher::match_pattern(&pat, &w.name))
+                    }
+                    Op::Neq => {
+                        Box::new(move |w| !OptimizedWildcardMatcher::match_pattern(&pat, &w.name))
+                    }
                     _ => {
                         panic!("name can only use Eq|Neq as op")
                     }
                 }
             }
-            (&Predicate::Id, &Op::Eq, &Matcher::Wildcard(ref id)) => {
+            (&Predicate::Id, &Op::Eq, Matcher::Wildcard(id)) => {
                 let id = id.clone();
                 if is_wild_string(&id) {
-                    Box::new(move |ref w| {
+                    Box::new(move |w| {
                         OptimizedWildcardMatcher::match_pattern(&id, &format!("0x{:x}", w.id))
                     })
                 } else {
                     let i = parse_id(&id);
-                    Box::new(move |ref w| w.id == i)
+                    Box::new(move |w| w.id == i)
                 }
             }
-            (&Predicate::Attr(ref attr), op, &Matcher::MapStateValue(ref st))
-                if attr == "map_state" =>
-            {
+            (Predicate::Attr(attr), op, Matcher::MapStateValue(st)) if attr == "map_state" => {
                 let state = *st;
                 match *op {
-                    Op::Eq => Box::new(move |ref w| w.attrs.map_state == state),
-                    Op::Neq => Box::new(move |ref w| w.attrs.map_state != state),
+                    Op::Eq => Box::new(move |w| w.attrs.map_state == state),
+                    Op::Neq => Box::new(move |w| w.attrs.map_state != state),
                     _ => {
                         panic!("map_state can only use Eq|Neq as op")
                     }
                 }
             }
-            (&Predicate::Attr(ref attr), op, &Matcher::BoolValue(ref b))
-                if attr == "override_redirect" =>
-            {
+            (Predicate::Attr(attr), op, Matcher::BoolValue(b)) if attr == "override_redirect" => {
                 let or = *b;
                 match *op {
-                    Op::Eq => Box::new(move |ref w| w.attrs.override_redirect == or),
-                    Op::Neq => Box::new(move |ref w| w.attrs.override_redirect != or),
+                    Op::Eq => Box::new(move |w| w.attrs.override_redirect == or),
+                    Op::Neq => Box::new(move |w| w.attrs.override_redirect != or),
                     _ => {
                         panic!("override_redirect can only use Eq|Neq as op")
                     }
@@ -375,30 +364,30 @@ impl FilterRule {
 
             // Handle Id with IntegralValue matcher
             (&Predicate::Id, op, &Matcher::IntegralValue(i)) => match *op {
-                Op::Eq => Box::new(move |ref w| w.id == (i as u32)),
-                Op::Neq => Box::new(move |ref w| w.id != (i as u32)),
-                Op::GT => Box::new(move |ref w| w.id > (i as u32)),
-                Op::LT => Box::new(move |ref w| w.id < (i as u32)),
-                Op::GE => Box::new(move |ref w| w.id >= (i as u32)),
-                Op::LE => Box::new(move |ref w| w.id <= (i as u32)),
+                Op::Eq => Box::new(move |w| w.id == (i as u32)),
+                Op::Neq => Box::new(move |w| w.id != (i as u32)),
+                Op::GT => Box::new(move |w| w.id > (i as u32)),
+                Op::LT => Box::new(move |w| w.id < (i as u32)),
+                Op::GE => Box::new(move |w| w.id >= (i as u32)),
+                Op::LE => Box::new(move |w| w.id <= (i as u32)),
             },
 
             // Handle Name with IntegralValue matcher (convert to string comparison)
             (&Predicate::Name, op, &Matcher::IntegralValue(i)) => {
                 let s = i.to_string();
                 match *op {
-                    Op::Eq => Box::new(move |ref w| w.name == s),
-                    Op::Neq => Box::new(move |ref w| w.name != s),
+                    Op::Eq => Box::new(move |w| w.name == s),
+                    Op::Neq => Box::new(move |w| w.name != s),
                     _ => Box::new(|_w| false), // Other ops don't make sense for names
                 }
             }
 
             // Handle Geom with Wildcard matcher (convert to string comparison)
-            (&Predicate::Geom(ref g), op, &Matcher::Wildcard(ref pat)) => {
+            (Predicate::Geom(g), op, Matcher::Wildcard(pat)) => {
                 let pat = pat.clone();
                 let geo_attr = g.clone();
                 match *op {
-                    Op::Eq => Box::new(move |ref w| {
+                    Op::Eq => Box::new(move |w| {
                         let value_str = match geo_attr.as_str() {
                             "x" => w.geom.x.to_string(),
                             "y" => w.geom.y.to_string(),
@@ -408,7 +397,7 @@ impl FilterRule {
                         };
                         OptimizedWildcardMatcher::match_pattern(&pat, &value_str)
                     }),
-                    Op::Neq => Box::new(move |ref w| {
+                    Op::Neq => Box::new(move |w| {
                         let value_str = match geo_attr.as_str() {
                             "x" => w.geom.x.to_string(),
                             "y" => w.geom.y.to_string(),
@@ -773,9 +762,7 @@ fn parse_cond(tokens: &mut Tokens, diagnostics: &mut ParseDiagnostics) -> Option
                     return None;
                 }
 
-                let Some(cond) = parse_cond(tokens, diagnostics) else {
-                    return None;
-                };
+                let cond = parse_cond(tokens, diagnostics)?;
                 rules.push(Box::new(cond));
 
                 match peek_token(tokens) {
@@ -980,7 +967,7 @@ pub fn scan_tokens<S: AsRef<str>>(rule: S) -> Tokens {
 }
 
 pub fn filter_grammar() -> &'static str {
-    return "grammar:
+    "grammar:
     top -> ( item ( ';' item )* )?
     item -> cond ( ':' action)? 
         | 'clients'
@@ -1000,7 +987,7 @@ pred could be:
     geom.(x|y|width|height)
     id
     name
-";
+"
 }
 
 #[cfg(test)]
@@ -1147,29 +1134,28 @@ mod tests {
 
     #[test]
     fn test_scan_tokens1() {
-        let tokens = scan_tokens("not(attrs.map_state = Viewable): pin;".to_string());
+        let tokens = scan_tokens("not(attrs.map_state = Viewable): pin;");
         println!("{:?}", tokens);
         assert_eq!(tokens.len(), 12);
     }
 
     #[test]
     fn test_scan_tokens2() {
-        let tokens = scan_tokens("not(geom.x > 2, geom.width < 500): filter;".to_string());
+        let tokens = scan_tokens("not(geom.x > 2, geom.width < 500): filter;");
         println!("{:?}", tokens);
         assert_eq!(tokens.len(), 18);
     }
 
     #[test]
     fn test_scan_tokens3() {
-        let tokens =
-            scan_tokens("any(name =dde?osd, all(geom.x > 2, geom.width < 500));".to_string());
+        let tokens = scan_tokens("any(name =dde?osd, all(geom.x > 2, geom.width < 500));");
         println!("{:?}", tokens);
         assert_eq!(tokens.len(), 23);
     }
 
     #[test]
     fn test_scan_tokens4() {
-        let tokens = scan_tokens("not(name =dde?osd): pin; attrs.map_state=Viewable;".to_string());
+        let tokens = scan_tokens("not(name =dde?osd): pin; attrs.map_state=Viewable;");
         println!("{:?}", tokens);
         assert_eq!(tokens.len(), 16);
     }
@@ -1177,16 +1163,14 @@ mod tests {
     #[test]
     fn test_scan_tokens5() {
         // compound string literal
-        let tokens =
-            scan_tokens("any(name = 'inside, this', name = \"name ; any\"): pin".to_string());
+        let tokens = scan_tokens("any(name = 'inside, this', name = \"name ; any\"): pin");
         println!("{:?}", tokens);
         assert_eq!(tokens.len(), 13);
     }
 
     #[test]
     fn test_parse_flow() {
-        let mut tokens =
-            scan_tokens("any(name =dde?osd*, all(geom.x > 2, geom.width < 500));".to_string());
+        let mut tokens = scan_tokens("any(name =dde?osd*, all(geom.x > 2, geom.width < 500));");
         println!("tokens: {:?}", tokens);
         assert_eq!(tokens.len(), 23);
 
@@ -1203,37 +1187,37 @@ mod tests {
         assert!(is_wild_string("dde?desktop"));
         assert!(!is_wild_string("dde-desktop"));
 
-        assert_eq!(wild_match("dd?", "dde"), true);
-        assert_eq!(wild_match("dd*", "dde"), true);
-        assert_eq!(wild_match("dde*", "dde-osd"), true);
-        assert_eq!(wild_match("dde*osd", "dde-osd"), true);
-        assert_eq!(wild_match("dde*-osd", "dde-osd"), true);
-        assert_eq!(wild_match("dd*?osd", "dde-osd"), true);
-        assert_eq!(wild_match("dd*?", "dde-osd"), true);
-        assert_eq!(wild_match("dd?*", "dde-osd"), true);
-        assert_eq!(wild_match("*dde*", "dde-osd"), true);
-        assert_eq!(wild_match("*dde*", "dde-desktop"), true);
-        assert_eq!(wild_match("*?", "dde-osd"), true);
-        assert_eq!(wild_match("?*", "dde-osd"), true);
-        assert_eq!(wild_match("*", "dde-osd"), true);
-        assert_eq!(wild_match("?*d", "dde-osd"), true);
-        assert_eq!(wild_match("*d", "dde-osd"), true);
-        assert_eq!(wild_match("???*sd", "dde-osd"), true);
-        assert_eq!(wild_match("??*-*", "deepin-wm-switcher"), true);
-        assert_eq!(wild_match("??*-*-??", "deepin-wm-switcher"), false);
-        assert_eq!(wild_match("??*-wm-*", "deepin-wm-switcher"), true);
+        assert!(wild_match("dd?", "dde"));
+        assert!(wild_match("dd*", "dde"));
+        assert!(wild_match("dde*", "dde-osd"));
+        assert!(wild_match("dde*osd", "dde-osd"));
+        assert!(wild_match("dde*-osd", "dde-osd"));
+        assert!(wild_match("dd*?osd", "dde-osd"));
+        assert!(wild_match("dd*?", "dde-osd"));
+        assert!(wild_match("dd?*", "dde-osd"));
+        assert!(wild_match("*dde*", "dde-osd"));
+        assert!(wild_match("*dde*", "dde-desktop"));
+        assert!(wild_match("*?", "dde-osd"));
+        assert!(wild_match("?*", "dde-osd"));
+        assert!(wild_match("*", "dde-osd"));
+        assert!(wild_match("?*d", "dde-osd"));
+        assert!(wild_match("*d", "dde-osd"));
+        assert!(wild_match("???*sd", "dde-osd"));
+        assert!(wild_match("??*-*", "deepin-wm-switcher"));
+        assert!(!wild_match("??*-*-??", "deepin-wm-switcher"));
+        assert!(wild_match("??*-wm-*", "deepin-wm-switcher"));
 
-        assert_eq!(
-            wild_match("*dde*", "ClutterActor: Clutter Reference Manual"),
-            false
-        );
+        assert!(!wild_match(
+            "*dde*",
+            "ClutterActor: Clutter Reference Manual"
+        ));
     }
 
     #[test]
     fn test_whole() {
         use super::super::sheets::SheetFormat;
         let mut filter = Filter::new();
-        filter.extend_with("name = dde*;".to_string(), SheetFormat::Plain);
+        filter.extend_with("name = dde*;", SheetFormat::Plain);
         assert_eq!(filter.rules.len(), 1);
     }
 
@@ -1251,7 +1235,7 @@ mod tests {
         let act2 = serde_json::from_str::<Action>(&serialized).unwrap();
         assert_eq!(act, act2);
 
-        let mut tokens = scan_tokens("all(name = dde*, geom.x > 100);".to_string());
+        let mut tokens = scan_tokens("all(name = dde*, geom.x > 100);");
         if let Some(top) = parse_rule(&mut tokens) {
             let serialized = serde_json::to_string(&top).unwrap();
             println!("serialized = {}", serialized);
@@ -1260,7 +1244,7 @@ mod tests {
 
     #[test]
     fn test_store2() {
-        let mut tokens = scan_tokens("name = dde*;".to_string());
+        let mut tokens = scan_tokens("name = dde*;");
         if let Some(top) = parse_rule(&mut tokens) {
             let serialized = serde_json::to_string(&top).unwrap();
             println!("serialized = {}", serialized);
@@ -1270,7 +1254,7 @@ mod tests {
             //let top2: Vec<FilterItem> = deserialize(&mut format).unwrap();
 
             let act2 = serde_json::from_str::<Vec<FilterItem>>(&serialized).unwrap();
-            println!("deserialized = {:?}", &act2);
+            println!("deserialized = {:?}", act2);
             assert_eq!(top, act2);
         }
     }
@@ -1282,13 +1266,13 @@ mod tests {
             all(name = dde*, geom.x > 100)): filter;
         not(attr.map_state == unmapped)
         "#;
-        let mut tokens = scan_tokens(r.to_string());
+        let mut tokens = scan_tokens(r);
         if let Some(top) = parse_rule(&mut tokens) {
             let serialized = serde_json::to_string(&top).unwrap();
             println!("serialized = {}", serialized);
 
             let act2 = serde_json::from_str::<Vec<FilterItem>>(&serialized).unwrap();
-            println!("deserialized = {:?}", &act2);
+            println!("deserialized = {:?}", act2);
             assert_eq!(top, act2);
         }
     }

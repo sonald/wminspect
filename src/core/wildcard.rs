@@ -1,99 +1,73 @@
-use globset::{Glob, GlobSet, GlobSetBuilder};
-use once_cell::sync::Lazy;
+//! Wildcard matching: `*` is any run of characters, `?` is exactly one character,
+//! everything else is literal.
+
+use regex::{Regex, RegexSet};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
-/// Cache for compiled glob patterns
-static GLOB_CACHE: Lazy<Mutex<HashMap<String, CompiledGlob>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
-
-/// Wrapper for compiled glob patterns
-#[derive(Debug, Clone)]
-struct CompiledGlob {
-    globset: GlobSet,
-    #[allow(dead_code)]
-    original_pattern: String,
-}
+/// Cache for compiled wildcard patterns
+static GLOB_CACHE: LazyLock<Mutex<HashMap<String, Regex>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Optimized wildcard matcher using pre-compiled patterns
 pub struct OptimizedWildcardMatcher;
 
+/// Regex equivalent of a wildcard pattern. Works on characters, so `?` matches one
+/// character of a non-ASCII title, and brackets or braces have no special meaning.
+fn wildcard_to_regex(pattern: &str) -> String {
+    let mut out = String::from(r"(?s)\A");
+    for ch in pattern.chars() {
+        match ch {
+            '*' => out.push_str(".*"),
+            '?' => out.push('.'),
+            other => out.push_str(&regex::escape(other.encode_utf8(&mut [0; 4]))),
+        }
+    }
+    out.push_str(r"\z");
+    out
+}
+
 impl OptimizedWildcardMatcher {
-    /// Match a string against a pattern with caching
+    /// Match a string against a pattern with caching. A pattern without wildcards
+    /// matches anywhere in the text.
     pub fn match_pattern(pattern: &str, text: &str) -> bool {
-        // Handle edge cases
         if pattern.is_empty() {
             return text.is_empty();
         }
-
-        // For simple patterns without wildcards, use direct comparison
         if !Self::is_wildcard_pattern(pattern) {
             return text.contains(pattern);
         }
 
-        // Try to get from cache first
-        let compiled_glob = {
+        let compiled = {
             let mut cache = GLOB_CACHE.lock().unwrap();
-
-            if let Some(cached) = cache.get(pattern) {
-                cached.clone()
-            } else {
-                // Compile new pattern
-                match Self::compile_pattern(pattern) {
+            match cache.get(pattern) {
+                Some(cached) => cached.clone(),
+                None => match Regex::new(&wildcard_to_regex(pattern)) {
                     Ok(compiled) => {
                         cache.insert(pattern.to_string(), compiled.clone());
                         compiled
                     }
-                    Err(_) => {
-                        // Fallback to original implementation for invalid patterns
-                        return crate::dsl::filter::wild_match(pattern, text);
-                    }
-                }
+                    // Only a pattern beyond the regex size limit gets here.
+                    Err(_) => return crate::dsl::filter::wild_match(pattern, text),
+                },
             }
         };
-
-        compiled_glob.globset.is_match(text)
+        compiled.is_match(text)
     }
 
     /// Check if pattern contains wildcard characters
     fn is_wildcard_pattern(pattern: &str) -> bool {
-        pattern.chars().any(|c| c == '*' || c == '?')
-    }
-
-    /// Compile a wildcard pattern into a GlobSet
-    fn compile_pattern(pattern: &str) -> Result<CompiledGlob, Box<dyn std::error::Error>> {
-        let mut builder = GlobSetBuilder::new();
-
-        // Convert shell-style wildcards to glob patterns
-        let glob_pattern = Self::shell_to_glob_pattern(pattern);
-        let glob = Glob::new(&glob_pattern)?;
-        builder.add(glob);
-
-        let globset = builder.build()?;
-
-        Ok(CompiledGlob {
-            globset,
-            original_pattern: pattern.to_string(),
-        })
-    }
-
-    /// Convert shell-style wildcards to glob patterns
-    fn shell_to_glob_pattern(pattern: &str) -> String {
-        // For most cases, the pattern is already in glob format
-        // We just need to handle special cases
-        pattern.to_string()
+        pattern.contains(['*', '?'])
     }
 
     /// Clear the pattern cache (useful for testing and memory management)
     pub fn clear_cache() {
-        let mut cache = GLOB_CACHE.lock().unwrap();
-        cache.clear();
+        GLOB_CACHE.lock().unwrap().clear();
     }
 
     /// Get cache statistics
     pub fn cache_stats() -> usize {
-        let cache = GLOB_CACHE.lock().unwrap();
-        cache.len()
+        GLOB_CACHE.lock().unwrap().len()
     }
 
     /// Batch match multiple patterns against a single text
@@ -105,27 +79,17 @@ impl OptimizedWildcardMatcher {
     }
 
     /// Create a matcher for multiple patterns that can be reused
-    pub fn create_batch_matcher(
-        patterns: &[&str],
-    ) -> Result<BatchMatcher, Box<dyn std::error::Error>> {
-        let mut builder = GlobSetBuilder::new();
-
-        for pattern in patterns {
+    pub fn create_batch_matcher(patterns: &[&str]) -> Result<BatchMatcher, regex::Error> {
+        let set = RegexSet::new(patterns.iter().map(|pattern| {
             if Self::is_wildcard_pattern(pattern) {
-                let glob_pattern = Self::shell_to_glob_pattern(pattern);
-                let glob = Glob::new(&glob_pattern)?;
-                builder.add(glob);
+                wildcard_to_regex(pattern)
             } else {
-                // For non-wildcard patterns, create a simple contains check
-                let glob = Glob::new(&format!("*{}*", pattern))?;
-                builder.add(glob);
+                regex::escape(pattern)
             }
-        }
-
-        let globset = builder.build()?;
+        }))?;
 
         Ok(BatchMatcher {
-            globset,
+            set,
             patterns: patterns.iter().map(|s| s.to_string()).collect(),
         })
     }
@@ -133,19 +97,19 @@ impl OptimizedWildcardMatcher {
 
 /// A batch matcher for multiple patterns
 pub struct BatchMatcher {
-    globset: GlobSet,
+    set: RegexSet,
     patterns: Vec<String>,
 }
 
 impl BatchMatcher {
     /// Match text against all patterns and return which ones matched
     pub fn match_all(&self, text: &str) -> Vec<usize> {
-        self.globset.matches(text)
+        self.set.matches(text).into_iter().collect()
     }
 
     /// Check if text matches any pattern
     pub fn matches_any(&self, text: &str) -> bool {
-        self.globset.is_match(text)
+        self.set.is_match(text)
     }
 
     /// Get the patterns this matcher was created with
@@ -262,6 +226,32 @@ mod tests {
             !result5,
             "Non-matching patterns should return false correctly"
         );
+    }
+
+    #[test]
+    fn test_only_star_and_question_mark_are_special() {
+        // These used to be read as a character class and an alternation.
+        assert!(OptimizedWildcardMatcher::match_pattern(
+            "[1/3] *",
+            "[1/3] Copying"
+        ));
+        assert!(!OptimizedWildcardMatcher::match_pattern(
+            "*{a,b}*", "only a"
+        ));
+        assert!(OptimizedWildcardMatcher::match_pattern(
+            "*{a,b}*",
+            "literal {a,b} here"
+        ));
+        assert!(OptimizedWildcardMatcher::match_pattern("a\\*", "a\\b"));
+    }
+
+    #[test]
+    fn test_question_mark_is_one_character_not_one_byte() {
+        assert!(OptimizedWildcardMatcher::match_pattern(
+            "新建文?",
+            "新建文档"
+        ));
+        assert!(!OptimizedWildcardMatcher::match_pattern("新建??", "新建文"));
     }
 
     #[test]

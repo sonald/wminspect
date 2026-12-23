@@ -1,3 +1,4 @@
+#[cfg(feature = "x11")]
 pub mod x11;
 
 #[cfg(feature = "x11")]

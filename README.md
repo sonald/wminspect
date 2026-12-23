@@ -17,13 +17,10 @@ wminspect is designed to provide deep insights into X11 window manager behavior 
 
 ### Prerequisites
 
-- Rust 1.70 or later
-- X11 development libraries:
-  - `libxcb-dev` (Ubuntu/Debian)
-  - `xcb-devel` (RHEL/CentOS/Fedora)
-  - `libxcb` (Arch Linux)
-- XCB utility libraries:
-  - `libxcb-ewmh-dev`, `libxcb-icccm4-dev`, `libxcb-keysyms1-dev` (Ubuntu/Debian)
+- Rust 1.88 or later
+- An X11 session to inspect. No X11 development libraries are needed: the X11
+  protocol code is pure Rust.
+- `Xvfb` and `openbox`, only for the integration tests (they are skipped when missing)
 
 ### Building from Source
 

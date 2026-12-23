@@ -95,8 +95,8 @@ mod tests {
         assert_eq!(clean.pin_rule_count, 0);
 
         let special = builtin_sheet_preset_summary("special-windows").unwrap();
-        assert_eq!(special.rule_count, 1);
-        assert_eq!(special.filter_rule_count, 1);
+        assert_eq!(special.rule_count, 2);
+        assert_eq!(special.filter_rule_count, 2);
         assert_eq!(special.pin_rule_count, 0);
     }
 

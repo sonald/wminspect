@@ -35,17 +35,6 @@ impl Display for Geometry {
     }
 }
 
-impl Geometry {
-    // Commented out due to XCB API changes
-    // #[cfg(feature = "x11")]
-    // pub fn update_with_configure(&mut self, cne: &xcb::x::ConfigureNotifyEvent) {
-    //     self.x = cne.x();
-    //     self.y = cne.y();
-    //     self.width = cne.width();
-    //     self.height = cne.height();
-    // }
-}
-
 #[derive(Serialize, Deserialize, Debug, Copy, Clone, Eq)]
 pub enum MapState {
     Unmapped,
@@ -163,12 +152,3 @@ impl Debug for Message {
         }
     }
 }
-
-// Commented out due to XCB API changes
-// #[cfg(feature = "x11")]
-// pub enum XcbRequest<'a> {
-//     GWA(xcb::x::GetWindowAttributesCookie),
-//     GE(xcb::x::GetGeometryCookie),
-//     GP(xcb::x::GetPropertyCookie),
-//     GWN(xcb_util::ewmh::GetWmNameCookie<'a>),
-// }

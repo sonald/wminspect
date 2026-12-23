@@ -23,17 +23,17 @@ pub fn gui_functionality() {
     while !should_quit {
         terminal
             .draw(|f| {
-                let size = f.size();
+                let size = f.area();
                 let block = Block::default().title("wminspect").borders(Borders::ALL);
                 f.render_widget(block, size);
             })
             .expect("draw failed");
 
         if event::poll(Duration::from_millis(10)).unwrap_or(false) {
-            if let event::Event::Key(k) = event::read().unwrap() {
-                if let event::KeyCode::Char('q') = k.code {
-                    should_quit = true;
-                }
+            if let event::Event::Key(k) = event::read().unwrap()
+                && let event::KeyCode::Char('q') = k.code
+            {
+                should_quit = true;
             }
         } else {
             // In automated environments with no input, exit immediately

@@ -1,6 +1,9 @@
 pub mod core;
 pub mod dsl;
 
+#[cfg(feature = "gui")]
+pub mod ui;
+
 #[cfg(any(
     feature = "x11",
     feature = "platform-linux",

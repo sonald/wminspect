@@ -22,11 +22,6 @@ jobs:
         toolchain: stable
         override: true
     
-    - name: Install system dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y libxcb1-dev libxcb-util0-dev libxcb-ewmh-dev libxcb-keysyms1-dev libxcb-icccm4-dev
-    
     - name: Build release
       run: cargo build --release --verbose
     

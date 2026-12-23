@@ -1,15 +1,5 @@
 # Use the official Rust image as base
-FROM rust:1.82-slim as builder
-
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    libxcb1-dev \
-    libxcb-util0-dev \
-    libxcb-ewmh-dev \
-    libxcb-keysyms1-dev \
-    libxcb-icccm4-dev \
-    pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+FROM rust:1-slim-trixie AS builder
 
 # Set the working directory inside the container
 WORKDIR /usr/src/app
@@ -19,22 +9,14 @@ COPY Cargo.toml Cargo.lock ./
 
 # Copy the source code
 COPY src ./src
-COPY build.rs ./
+COPY sheets ./sheets
+COPY benches ./benches
 
 # Build the application
-RUN cargo build --release
+RUN cargo build --release --locked
 
 # Use a smaller base image for the final stage
-FROM debian:bookworm-slim
-
-# Install runtime dependencies
-RUN apt-get update && apt-get install -y \
-    libxcb1 \
-    libxcb-util1 \
-    libxcb-ewmh2 \
-    libxcb-keysyms1 \
-    libxcb-icccm4 \
-    && rm -rf /var/lib/apt/lists/*
+FROM debian:trixie-slim
 
 # Copy the binary from the builder stage
 COPY --from=builder /usr/src/app/target/release/wminspect /usr/local/bin/wminspect

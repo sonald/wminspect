@@ -18,7 +18,7 @@ wminspect is a powerful X11 window manager inspector and monitoring tool with a 
 
 ### Building and Testing
 ```bash
-# Build the project (requires X11 development libraries)
+# Build the project (pure Rust, no X11 development libraries needed)
 cargo build
 
 # Build release version
@@ -51,9 +51,8 @@ cargo bench
 ```
 
 ### macOS Development Notes
-- The project supports macOS with X11 through XQuartz or Homebrew XCB libraries
-- See `.cargo/config.toml` for cross-architecture build configuration (Apple Silicon + Intel)
-- XQuartz (/opt/X11/lib) and Homebrew (/opt/homebrew/lib) library paths are pre-configured
+- X11 access goes through `x11rb`, which speaks the protocol itself: no XCB libraries to link
+- Run against XQuartz; its `DISPLAY` socket path is understood
 
 ### Running the Application
 ```bash

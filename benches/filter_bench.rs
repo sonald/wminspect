@@ -1,4 +1,5 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 use wminspect::dsl::filter::{Filter, parse_rule, scan_tokens, wild_match};
 
 fn benchmark_tokenizer(c: &mut Criterion) {

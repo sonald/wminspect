@@ -1,2 +1,2 @@
-pub mod cli_tests;
-pub mod x11_tests;
+mod cli_tests;
+mod x11_tests;

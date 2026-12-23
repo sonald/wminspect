@@ -1,11 +1,13 @@
 pub use tracing::{Level, debug, error, event, info, instrument, span, trace, warn};
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
-/// Initialize tracing for the application
+/// Initialize tracing for the application. Warnings and errors go to stderr;
+/// `RUST_LOG` (for example `RUST_LOG=wminspect=debug`) overrides that.
 pub fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::registry()
         .with(fmt::layer().with_writer(std::io::stderr))
-        .with(EnvFilter::from_default_env().add_directive("wminspect=debug".parse().unwrap()))
+        .with(filter)
         .init();
 }
 

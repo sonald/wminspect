@@ -1,23 +1,55 @@
-/// x11-specific functionality
-#[cfg(feature = "x11")]
-use xcb::xproto;
-#[cfg(feature = "x11")]
-use xcb_util::ewmh;
+//! X11 access: one connection, the requests wminspect needs, and the v1 view.
+//!
+//! wminspect only observes. It selects the non-exclusive event masks and never
+//! asks for `SubstructureRedirect`, which belongs to the window manager.
 
-#[cfg(feature = "x11")]
-use crate::core::state::*;
-#[cfg(feature = "x11")]
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use x11rb::connection::Connection as _;
+use x11rb::protocol::Event;
+use x11rb::protocol::xproto::{
+    self, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, GetGeometryReply,
+    GetPropertyReply, GetWindowAttributesReply,
+};
+use x11rb::rust_connection::RustConnection;
+
+use crate::core::colorized_output::ColorizedFormatter;
+use crate::core::error::{WmError, WmResult};
+use crate::core::state::{StateRef, create_state_ref};
 use crate::core::types::{
     Attributes, Condition, Geometry, MapState, Window as CoreWindow, WindowListView,
 };
-#[cfg(feature = "x11")]
 use crate::dsl::Filter;
-#[cfg(feature = "x11")]
 use crate::{wm_info, wm_trace};
 
-// XCB event handling functions removed due to API changes
+x11rb::atom_manager! {
+    /// Every atom wminspect reads, interned once per connection.
+    pub Atoms: AtomsCookie {
+        UTF8_STRING,
+        WM_STATE,
+        _NET_SUPPORTING_WM_CHECK,
+        _NET_CLIENT_LIST,
+        _NET_CLIENT_LIST_STACKING,
+        _NET_ACTIVE_WINDOW,
+        _NET_WM_NAME,
+        _NET_WM_PID,
+        _NET_WM_STATE,
+        _NET_WM_USER_TIME,
+        _NET_WM_USER_TIME_WINDOW,
+        _NET_WM_WINDOW_TYPE,
+        _GTK_APPLICATION_ID,
+        _KDE_NET_WM_DESKTOP_FILE,
+    }
+}
 
-#[cfg(feature = "x11")]
+/// How deep below a root child a client may sit. Reparenting window managers
+/// use one or two levels (KWin: frame, wrapper, client).
+const MAX_FRAME_DEPTH: usize = 6;
+
+/// Longest property wminspect reads, in 32-bit units (64 KiB).
+const MAX_PROPERTY_LEN: u32 = 16 * 1024;
+
 fn geometry_from_components(
     relative_x: i16,
     relative_y: i16,
@@ -35,189 +67,342 @@ fn geometry_from_components(
     }
 }
 
-#[cfg(feature = "x11")]
-pub struct Context<'a> {
-    pub c: &'a ewmh::Connection,
+/// A connection to the X server plus everything resolved once at startup.
+pub struct XServer {
+    pub conn: RustConnection,
     pub root: u32,
-    state: StateRef,
-    formatter: crate::core::colorized_output::ColorizedFormatter,
+    pub atoms: Atoms,
+    atom_names: std::sync::Mutex<HashMap<u32, String>>,
 }
 
-#[cfg(feature = "x11")]
-impl<'a> Context<'a> {
-    pub fn new(c: &'a ewmh::Connection, f: Filter) -> Context<'a> {
-        let screen = c.get_setup().roots().next().unwrap();
-        let state = create_state_ref(f);
-
-        Context {
-            c,
-            root: screen.root(),
-            state,
-            formatter: crate::core::colorized_output::ColorizedFormatter::new(),
-        }
+impl XServer {
+    pub fn connect(display: Option<&str>) -> WmResult<Self> {
+        let (conn, screen) = RustConnection::connect(display).map_err(|err| {
+            let name = display
+                .map(str::to_string)
+                .or_else(|| std::env::var("DISPLAY").ok())
+                .unwrap_or_else(|| "(DISPLAY is not set)".to_string());
+            WmError::X11Connection(format!("{name}: {err}"))
+        })?;
+        let root = conn
+            .setup()
+            .roots
+            .get(screen)
+            .ok_or_else(|| WmError::X11Connection(format!("the server has no screen {screen}")))?
+            .root;
+        let atoms = Atoms::new(&conn)
+            .map_err(|err| WmError::X11Request(err.to_string()))?
+            .reply()
+            .map_err(|err| WmError::X11Request(err.to_string()))?;
+        Ok(Self {
+            conn,
+            root,
+            atoms,
+            atom_names: Default::default(),
+        })
     }
 
-    pub fn new_with_formatter(
-        c: &'a ewmh::Connection,
-        f: Filter,
-        formatter: crate::core::colorized_output::ColorizedFormatter,
-    ) -> Context<'a> {
-        let screen = c.get_setup().roots().next().unwrap();
-        let state = create_state_ref(f);
+    /// Select `mask` on a window for this connection only.
+    pub fn select(&self, window: u32, mask: EventMask) -> bool {
+        self.conn
+            .change_window_attributes(window, &ChangeWindowAttributesAux::new().event_mask(mask))
+            .ok()
+            .and_then(|cookie| cookie.check().ok())
+            .is_some()
+    }
 
+    /// Direct children of `window`, bottom to top.
+    pub fn children(&self, window: u32) -> Option<Vec<u32>> {
+        let reply = self.conn.query_tree(window).ok()?.reply().ok()?;
+        Some(reply.children)
+    }
+
+    pub fn property(&self, window: u32, property: u32) -> Option<GetPropertyReply> {
+        self.conn
+            .get_property(
+                false,
+                window,
+                property,
+                xproto::AtomEnum::ANY,
+                0,
+                MAX_PROPERTY_LEN,
+            )
+            .ok()?
+            .reply()
+            .ok()
+            .filter(|reply| reply.type_ != x11rb::NONE)
+    }
+
+    pub fn property_u32s(&self, window: u32, property: u32) -> Option<Vec<u32>> {
+        Some(self.property(window, property)?.value32()?.collect())
+    }
+
+    /// Text of a string property, whichever of the usual encodings it is in.
+    pub fn decode_text(&self, reply: &GetPropertyReply) -> Option<String> {
+        if reply.format != 8 {
+            return None;
+        }
+        let bytes = reply.value.strip_suffix(b"\0").unwrap_or(&reply.value);
+        if reply.type_ == u32::from(xproto::AtomEnum::STRING) {
+            // STRING is Latin-1, but many clients put UTF-8 there: prefer it when valid.
+            return Some(match std::str::from_utf8(bytes) {
+                Ok(text) => text.to_string(),
+                Err(_) => bytes.iter().map(|&byte| byte as char).collect(),
+            });
+        }
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    pub fn text(&self, window: u32, property: u32) -> Option<String> {
+        let reply = self.property(window, property)?;
+        self.decode_text(&reply)
+    }
+
+    /// `_NET_WM_NAME`, falling back to `WM_NAME`, with the property that supplied it.
+    pub fn window_title(&self, window: u32) -> Option<(String, &'static str)> {
+        if let Some(title) = self.text(window, self.atoms._NET_WM_NAME) {
+            return Some((title, "_NET_WM_NAME"));
+        }
+        let title = self.text(window, xproto::AtomEnum::WM_NAME.into())?;
+        Some((title, "WM_NAME"))
+    }
+
+    pub fn atom_name(&self, atom: u32) -> Option<String> {
+        if let Some(name) = self.atom_names.lock().unwrap().get(&atom) {
+            return Some(name.clone());
+        }
+        let reply = self.conn.get_atom_name(atom).ok()?.reply().ok()?;
+        let name = String::from_utf8_lossy(&reply.name).into_owned();
+        self.atom_names.lock().unwrap().insert(atom, name.clone());
+        Some(name)
+    }
+
+    pub fn atom_list(&self, window: u32, property: u32) -> Option<Vec<String>> {
+        let atoms = self.property_u32s(window, property)?;
+        Some(
+            atoms
+                .into_iter()
+                .filter_map(|atom| self.atom_name(atom))
+                .collect(),
+        )
+    }
+
+    /// The root child that contains `window`: the window itself when it is not
+    /// reparented, its decoration frame otherwise.
+    pub fn top_level(&self, window: u32) -> Option<u32> {
+        let mut current = window;
+        for _ in 0..=MAX_FRAME_DEPTH {
+            let parent = self.conn.query_tree(current).ok()?.reply().ok()?.parent;
+            if parent == self.root {
+                return Some(current);
+            }
+            if parent == x11rb::NONE {
+                return None;
+            }
+            current = parent;
+        }
+        None
+    }
+
+    /// Managed client windows and where the list came from. EWMH window managers
+    /// publish `_NET_CLIENT_LIST`; without one, ICCCM `WM_STATE` marks clients.
+    pub fn clients(&self) -> (Vec<u32>, ClientSource) {
+        if let Some(clients) = self.property_u32s(self.root, self.atoms._NET_CLIENT_LIST) {
+            return (clients, ClientSource::Ewmh);
+        }
+        let mut clients = Vec::new();
+        for child in self.children(self.root).unwrap_or_default() {
+            if let Some(client) = self.find_client_below(child, MAX_FRAME_DEPTH) {
+                clients.push(client);
+            }
+        }
+        (clients, ClientSource::WmState)
+    }
+
+    fn find_client_below(&self, window: u32, depth: usize) -> Option<u32> {
+        if self.property(window, self.atoms.WM_STATE).is_some() {
+            return Some(window);
+        }
+        if depth == 0 {
+            return None;
+        }
+        self.children(window)?
+            .into_iter()
+            .find_map(|child| self.find_client_below(child, depth - 1))
+    }
+
+    /// Geometry in root coordinates and the attributes v1 rules look at.
+    pub fn geometry_and_attributes(&self, window: u32) -> Option<(Geometry, Attributes)> {
+        let attributes = self.conn.get_window_attributes(window).ok()?;
+        let geometry = self.conn.get_geometry(window).ok()?;
+        let translated = self
+            .conn
+            .translate_coordinates(window, self.root, 0, 0)
+            .ok()?;
+
+        let attributes = attributes.reply();
+        let geometry = geometry.reply();
+        let translated = translated.reply();
+        let (attributes, geometry) = (attributes.ok()?, geometry.ok()?);
+
+        let absolute = translated
+            .ok()
+            .filter(|reply| reply.same_screen)
+            .map(|reply| (reply.dst_x, reply.dst_y));
+        Some((
+            map_geometry(&geometry, absolute),
+            map_attributes(&attributes),
+        ))
+    }
+
+    /// The v1 window record. `None` when the window is gone.
+    pub fn window(&self, id: u32) -> Option<CoreWindow> {
+        let (geom, attrs) = self.geometry_and_attributes(id)?;
+        Some(CoreWindow {
+            id,
+            name: self
+                .window_title(id)
+                .map(|(title, _)| title)
+                .unwrap_or_default(),
+            attrs,
+            geom,
+            valid: true,
+        })
+    }
+}
+
+/// Where the list of managed clients came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientSource {
+    Ewmh,
+    WmState,
+}
+
+fn map_attributes(attrs: &GetWindowAttributesReply) -> Attributes {
+    Attributes {
+        override_redirect: attrs.override_redirect,
+        map_state: match attrs.map_state {
+            xproto::MapState::UNMAPPED => MapState::Unmapped,
+            xproto::MapState::UNVIEWABLE => MapState::Unviewable,
+            _ => MapState::Viewable,
+        },
+    }
+}
+
+fn map_geometry(geom: &GetGeometryReply, absolute_position: Option<(i16, i16)>) -> Geometry {
+    geometry_from_components(geom.x, geom.y, geom.width, geom.height, absolute_position)
+}
+
+/// Window types that `--no-special` leaves out.
+const SPECIAL_TYPES: [&str; 6] = [
+    "_NET_WM_WINDOW_TYPE_DOCK",
+    "_NET_WM_WINDOW_TYPE_PANEL",
+    "_NET_WM_WINDOW_TYPE_DESKTOP",
+    "_NET_WM_WINDOW_TYPE_SPLASH",
+    "_NET_WM_WINDOW_TYPE_TOOLBAR",
+    "_NET_WM_WINDOW_TYPE_MENU",
+];
+
+/// Detect special windows (docks, panels, tooltips, etc.) without type metadata.
+fn is_special_window(window: &CoreWindow) -> bool {
+    // Override-redirect windows are typically special (tooltips, popups, etc.)
+    if window.attrs.override_redirect {
+        return true;
+    }
+
+    // Very small windows are often special (1x1 tracking windows, etc.)
+    if window.geom.width <= 1 || window.geom.height <= 1 {
+        return true;
+    }
+
+    // Windows with certain name patterns are often special
+    let name_lower = window.name.to_lowercase();
+    name_lower.contains("dock")
+        || name_lower.contains("panel")
+        || name_lower.contains("toolbar")
+        || name_lower.contains("desktop")
+        || name_lower.contains("notification")
+        || name_lower.starts_with("xfce4-")
+        || name_lower.starts_with("gnome-")
+}
+
+/// Does a window pass the command-line conditions? `types` supplies the declared
+/// `_NET_WM_WINDOW_TYPE` list and is only asked when `--no-special` needs it.
+fn passes_conditions(
+    options: &[Condition],
+    window: &CoreWindow,
+    types: impl FnOnce() -> Vec<String>,
+) -> bool {
+    let has = |condition: Condition| options.contains(&condition);
+
+    if has(Condition::MappedOnly) && window.attrs.map_state != MapState::Viewable {
+        return false;
+    }
+    if has(Condition::OmitHidden) && window.attrs.map_state == MapState::Unviewable {
+        return false;
+    }
+    if window.attrs.override_redirect
+        && (has(Condition::ClientsOnly) || has(Condition::NoOverrideRedirect))
+    {
+        return false;
+    }
+    if has(Condition::NoSpecial)
+        && (is_special_window(window)
+            || types()
+                .iter()
+                .any(|name| SPECIAL_TYPES.contains(&name.as_str())))
+    {
+        return false;
+    }
+
+    true
+}
+
+/// The v1 view: every root child (or every client with `-C`), filtered by
+/// command-line conditions and v1 rules.
+pub struct Context {
+    x: Arc<XServer>,
+    state: StateRef,
+    formatter: ColorizedFormatter,
+}
+
+impl Context {
+    pub fn new(x: Arc<XServer>, filter: Filter, formatter: ColorizedFormatter) -> Self {
         Context {
-            c,
-            root: screen.root(),
-            state,
+            x,
+            state: create_state_ref(filter),
             formatter,
         }
     }
 
-    pub fn set_mapped_only(&mut self) {
-        self.state.add_option(Condition::MappedOnly);
+    pub fn state(&self) -> &StateRef {
+        &self.state
     }
 
-    pub fn set_colorful(&mut self) {
-        self.state.add_option(Condition::Colorful);
+    pub fn add_option(&mut self, condition: Condition) {
+        self.state.add_option(condition);
     }
 
-    pub fn set_omit_hidden(&mut self) {
-        self.state.add_option(Condition::OmitHidden);
-    }
-
-    pub fn set_no_special(&mut self) {
-        self.state.add_option(Condition::NoSpecial);
-    }
-
-    pub fn set_show_diff(&mut self) {
-        self.state.add_option(Condition::ShowDiff);
-    }
-
-    pub fn set_clients_only(&mut self) {
-        self.state.add_option(Condition::ClientsOnly);
-    }
-
-    pub fn set_no_override_redirect(&mut self) {
-        self.state.add_option(Condition::NoOverrideRedirect);
-    }
-
-    pub fn set_show_sequence_numbers(&mut self) {
-        self.state.add_option(Condition::ShowSequenceNumbers);
-    }
-
-    /// Check if a window should be included based on command-line conditions
-    fn check_window_conditions(&self, window: &CoreWindow, attrs: &Attributes) -> bool {
-        // Check MappedOnly condition - only show mapped windows
-        if self.state.has_option(&Condition::MappedOnly) && attrs.map_state != MapState::Viewable {
-            return false;
-        }
-
-        // Check OmitHidden condition - exclude hidden/iconified windows
-        if self.state.has_option(&Condition::OmitHidden) && attrs.map_state == MapState::Unviewable
-        {
-            return false;
-        }
-
-        // Check NoSpecial condition - ignore special windows (docks, panels, etc.)
-        if self.state.has_option(&Condition::NoSpecial)
-            && (self.is_special_window(window, attrs) || self.is_special_window_type(window.id))
-        {
-            return false;
-        }
-
-        // Check ClientsOnly condition - only include client-managed windows
-        if self.state.has_option(&Condition::ClientsOnly) && attrs.override_redirect {
-            return false;
-        }
-
-        // Check NoOverrideRedirect condition - ignore override-redirect windows
-        if self.state.has_option(&Condition::NoOverrideRedirect) && attrs.override_redirect {
-            return false;
-        }
-
-        true
-    }
-
-    /// Detect special windows (docks, panels, tooltips, etc.)
-    fn is_special_window(&self, window: &CoreWindow, attrs: &Attributes) -> bool {
-        // Override-redirect windows are typically special (tooltips, popups, etc.)
-        if attrs.override_redirect {
-            return true;
-        }
-
-        // Very small windows are often special (1x1 tracking windows, etc.)
-        if window.geom.width <= 1 || window.geom.height <= 1 {
-            return true;
-        }
-
-        // Windows with certain name patterns are often special
-        let name_lower = window.name.to_lowercase();
-        if name_lower.contains("dock")
-            || name_lower.contains("panel")
-            || name_lower.contains("toolbar")
-            || name_lower.contains("desktop")
-            || name_lower.contains("notification")
-            || name_lower.starts_with("xfce4-")
-            || name_lower.starts_with("gnome-")
-        {
-            return true;
-        }
-
-        false
-    }
-
-    /// Get client window list from the window manager.
-    fn get_client_windows(&self) -> Vec<u32> {
-        ewmh::get_client_list(self.c, 0)
-            .get_reply()
-            .map(|reply| reply.windows().to_vec())
-            .unwrap_or_default()
-    }
-
-    /// Detect special windows by EWMH type metadata.
-    fn is_special_window_type(&self, window_id: u32) -> bool {
-        let Ok(reply) = ewmh::get_wm_window_type(self.c, window_id).get_reply() else {
-            return false;
-        };
-
-        for atom in reply.atoms() {
-            let Ok(atom_name_reply) = xproto::get_atom_name(self.c, *atom).get_reply() else {
-                continue;
-            };
-            let name = atom_name_reply.name();
-            if name.contains("_NET_WM_WINDOW_TYPE_DOCK")
-                || name.contains("_NET_WM_WINDOW_TYPE_PANEL")
-                || name.contains("_NET_WM_WINDOW_TYPE_DESKTOP")
-                || name.contains("_NET_WM_WINDOW_TYPE_SPLASH")
-                || name.contains("_NET_WM_WINDOW_TYPE_TOOLBAR")
-                || name.contains("_NET_WM_WINDOW_TYPE_MENU")
-            {
-                return true;
-            }
-        }
-
-        false
+    fn passes(&self, window: &CoreWindow) -> bool {
+        passes_conditions(&self.state.read_options(), window, || {
+            self.x
+                .atom_list(window.id, self.x.atoms._NET_WM_WINDOW_TYPE)
+                .unwrap_or_default()
+        })
     }
 
     pub fn refresh_windows(&self) {
         wm_info!("Refreshing windows...");
 
-        let tree_cookie = xproto::query_tree(self.c, self.root);
-        let tree = match tree_cookie.get_reply() {
-            Ok(tree) => tree,
-            Err(e) => {
-                wm_trace!("Failed to query window tree: {}", e);
-                return;
-            }
+        let Some(children) = self.x.children(self.x.root) else {
+            wm_trace!("Failed to query window tree");
+            return;
         };
-        let children = tree.children();
 
-        let mut windows = Vec::new();
-        for win in children {
-            if let Some(window) = self.fetch_window_info(*win) {
-                windows.push(window);
-            }
-        }
+        let windows: Vec<CoreWindow> = children
+            .into_iter()
+            .filter_map(|id| self.x.window(id))
+            .collect();
 
         {
             let mut layout = self.state.write_layout();
@@ -244,149 +429,26 @@ impl<'a> Context<'a> {
 
         let filtered_view = {
             let layout = self.state.read_layout();
-            let window_ids_to_check = if clients_only {
-                self.get_client_windows()
+            let candidates = if clients_only {
+                self.x.clients().0
             } else {
                 layout.stack_view.clone()
             };
 
-            let mut filtered_view = Vec::new();
-            for window_id in &window_ids_to_check {
-                let window = layout
-                    .windows
-                    .get(window_id)
-                    .cloned()
-                    .or_else(|| self.fetch_window_info(*window_id));
-
-                if let Some(window) = window {
-                    if !self.check_window_conditions(&window, &window.attrs) {
-                        continue;
-                    }
-                    if filter.rule_count() > 0 && !filter.apply_to(&window) {
-                        continue;
-                    }
-                    filtered_view.push(*window_id);
-                }
-            }
-
-            filtered_view
+            candidates
+                .into_iter()
+                .filter(|id| {
+                    let window = layout
+                        .windows
+                        .get(id)
+                        .cloned()
+                        .or_else(|| self.x.window(*id));
+                    window.is_some_and(|w| self.passes(&w) && filter.apply_to(&w))
+                })
+                .collect()
         };
 
-        let mut layout = self.state.write_layout();
-        layout.filtered_view = filtered_view;
-    }
-
-    /// Fetch complete window information with graceful error handling
-    fn fetch_window_info(&self, win: u32) -> Option<CoreWindow> {
-        let attrs_cookie = xproto::get_window_attributes(self.c, win);
-        let geom_cookie = xproto::get_geometry(self.c, win);
-        let translate_cookie = xproto::translate_coordinates(self.c, win, self.root, 0, 0);
-
-        let attrs_result = attrs_cookie.get_reply();
-        let geom_result = geom_cookie.get_reply();
-        let translate_result = translate_cookie.get_reply();
-
-        let mut has_critical_data = true;
-        if let Err(e) = &attrs_result {
-            wm_trace!("Failed to get attributes for window 0x{:x}: {}", win, e);
-            has_critical_data = false;
-        }
-        if let Err(e) = &geom_result {
-            wm_trace!("Failed to get geometry for window 0x{:x}: {}", win, e);
-            has_critical_data = false;
-        }
-        if let Err(e) = &translate_result {
-            wm_trace!(
-                "Failed to translate coordinates for window 0x{:x}, falling back to relative geometry: {}",
-                win,
-                e
-            );
-        }
-
-        if !has_critical_data {
-            return None;
-        }
-
-        let attrs = attrs_result.ok()?;
-        let geom = geom_result.ok()?;
-        let name = self.get_window_name(win).unwrap_or_default();
-        let absolute_position = translate_result.ok().and_then(|reply| {
-            if reply.same_screen() {
-                Some((reply.dst_x(), reply.dst_y()))
-            } else {
-                None
-            }
-        });
-
-        let attributes = self.map_attributes(&attrs);
-        let geometry = self.map_geometry(&geom, absolute_position);
-
-        Some(CoreWindow {
-            id: win,
-            name,
-            attrs: attributes,
-            geom: geometry,
-            valid: true,
-        })
-    }
-
-    fn get_window_name(&self, window_id: u32) -> Option<String> {
-        self.get_ewmh_window_name(window_id)
-            .or_else(|| self.get_wm_name(window_id))
-    }
-
-    fn get_ewmh_window_name(&self, window_id: u32) -> Option<String> {
-        ewmh::get_wm_name(self.c, window_id)
-            .get_reply()
-            .ok()
-            .map(|reply| reply.string().to_string())
-    }
-
-    fn get_wm_name(&self, window_id: u32) -> Option<String> {
-        let reply = xproto::get_property(
-            self.c,
-            false,
-            window_id,
-            xproto::ATOM_WM_NAME,
-            xproto::ATOM_STRING,
-            0,
-            1024,
-        )
-        .get_reply()
-        .ok()?;
-
-        if reply.value_len() == 0 {
-            return None;
-        }
-
-        String::from_utf8(reply.value().to_vec()).ok()
-    }
-
-    /// Map X11 attributes to internal representation with proper defaults
-    fn map_attributes(&self, attrs: &xproto::GetWindowAttributesReply) -> Attributes {
-        Attributes {
-            override_redirect: attrs.override_redirect(),
-            map_state: match attrs.map_state() as u32 {
-                xproto::MAP_STATE_UNMAPPED => MapState::Unmapped,
-                xproto::MAP_STATE_UNVIEWABLE => MapState::Unviewable,
-                _ => MapState::Viewable,
-            },
-        }
-    }
-
-    /// Map X11 geometry to internal representation
-    fn map_geometry(
-        &self,
-        geom: &xproto::GetGeometryReply,
-        absolute_position: Option<(i16, i16)>,
-    ) -> Geometry {
-        geometry_from_components(
-            geom.x(),
-            geom.y(),
-            geom.width(),
-            geom.height(),
-            absolute_position,
-        )
+        self.state.write_layout().filtered_view = filtered_view;
     }
 
     pub fn dump_windows(&self, changes: Option<WindowListView>) {
@@ -398,23 +460,42 @@ impl<'a> Context<'a> {
                 .windows
                 .get(wid)
                 .cloned()
-                .or_else(|| self.fetch_window_info(*wid));
+                .or_else(|| self.x.window(*wid));
 
             if let Some(w) = window {
-                let geom_str = format!("{}", w.geom);
-                let attrs_str = format!("{}", w.attrs);
-                let is_diff =
-                    show_diff && changes.is_some() && changes.as_ref().unwrap().contains(wid);
-                let formatted_output = self
-                    .formatter
-                    .format_window_entry(i, w.id, &w.name, &geom_str, &attrs_str, is_diff);
-                println!("{}", formatted_output);
+                let is_diff = show_diff && changes.as_ref().is_some_and(|c| c.contains(wid));
+                println!(
+                    "{}",
+                    self.formatter.format_window_entry(
+                        i,
+                        w.id,
+                        &w.name,
+                        &w.geom.to_string(),
+                        &w.attrs.to_string(),
+                        is_diff
+                    )
+                );
             }
         }
     }
 }
 
-#[cfg(feature = "x11")]
+/// One line about an event the monitor reacts to; `None` for the rest.
+fn describe_event(event: &Event) -> Option<String> {
+    Some(match event {
+        Event::ConfigureNotify(e) => format!(
+            "Window configured: 0x{:x} {}x{}+{}+{}",
+            e.window, e.width, e.height, e.x, e.y
+        ),
+        Event::MapNotify(e) => format!("Window mapped: 0x{:x}", e.window),
+        Event::UnmapNotify(e) => format!("Window unmapped: 0x{:x}", e.window),
+        Event::CreateNotify(e) => format!("Window created: 0x{:x}", e.window),
+        Event::DestroyNotify(e) => format!("Window destroyed: 0x{:x}", e.window),
+        Event::PropertyNotify(e) => format!("Window property changed: 0x{:x}", e.window),
+        _ => return None,
+    })
+}
+
 pub fn monitor(ctx: &Context) {
     wm_info!("Starting monitor mode...");
     let show_sequence = ctx.state.has_option(&Condition::ShowSequenceNumbers);
@@ -431,13 +512,9 @@ pub fn monitor(ctx: &Context) {
         return;
     }
 
-    let event_mask = xproto::EVENT_MASK_STRUCTURE_NOTIFY
-        | xproto::EVENT_MASK_PROPERTY_CHANGE
-        | xproto::EVENT_MASK_SUBSTRUCTURE_NOTIFY;
-
-    let change_attrs =
-        xcb::change_window_attributes(ctx.c, ctx.root, &[(xproto::CW_EVENT_MASK, event_mask)]);
-    if change_attrs.request_check().is_err() {
+    let event_mask =
+        EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE | EventMask::SUBSTRUCTURE_NOTIFY;
+    if !ctx.x.select(ctx.x.root, event_mask) {
         wm_info!("Failed to set event mask");
         return;
     }
@@ -445,47 +522,9 @@ pub fn monitor(ctx: &Context) {
     wm_info!("Monitor mode active - watching for window events...");
 
     loop {
-        match ctx.c.wait_for_event() {
-            Some(event) => {
-                let description = match event.response_type() & !0x80 {
-                    xproto::CONFIGURE_NOTIFY => {
-                        let notify: &xproto::ConfigureNotifyEvent =
-                            unsafe { xcb::cast_event(&event) };
-                        Some(format!(
-                            "Window configured: 0x{:x} {}x{}+{}+{}",
-                            notify.window(),
-                            notify.width(),
-                            notify.height(),
-                            notify.x(),
-                            notify.y()
-                        ))
-                    }
-                    xproto::MAP_NOTIFY => {
-                        let notify: &xproto::MapNotifyEvent = unsafe { xcb::cast_event(&event) };
-                        Some(format!("Window mapped: 0x{:x}", notify.window()))
-                    }
-                    xproto::UNMAP_NOTIFY => {
-                        let notify: &xproto::UnmapNotifyEvent = unsafe { xcb::cast_event(&event) };
-                        Some(format!("Window unmapped: 0x{:x}", notify.window()))
-                    }
-                    xproto::CREATE_NOTIFY => {
-                        let notify: &xproto::CreateNotifyEvent = unsafe { xcb::cast_event(&event) };
-                        Some(format!("Window created: 0x{:x}", notify.window()))
-                    }
-                    xproto::DESTROY_NOTIFY => {
-                        let notify: &xproto::DestroyNotifyEvent =
-                            unsafe { xcb::cast_event(&event) };
-                        Some(format!("Window destroyed: 0x{:x}", notify.window()))
-                    }
-                    xproto::PROPERTY_NOTIFY => {
-                        let notify: &xproto::PropertyNotifyEvent =
-                            unsafe { xcb::cast_event(&event) };
-                        Some(format!("Window property changed: 0x{:x}", notify.window()))
-                    }
-                    _ => None,
-                };
-
-                if let Some(description) = description {
+        match ctx.x.conn.wait_for_event() {
+            Ok(event) => {
+                if let Some(description) = describe_event(&event) {
                     event_count += 1;
                     wm_trace!("event received: {}", description);
                     if show_sequence {
@@ -495,8 +534,8 @@ pub fn monitor(ctx: &Context) {
                     ctx.dump_windows(None);
                 }
             }
-            None => {
-                wm_info!("X11 connection lost, exiting monitor mode");
+            Err(err) => {
+                wm_info!("X11 connection lost ({}), exiting monitor mode", err);
                 break;
             }
         }
@@ -504,93 +543,28 @@ pub fn monitor(ctx: &Context) {
     wm_info!("Monitor mode ended");
 }
 
-#[cfg(not(feature = "x11"))]
-pub fn x11_specific_functionality() {
-    // placeholder for non-X11 builds
-}
-
-#[cfg(all(test, feature = "x11"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::types::{Attributes, Geometry, MapState};
-    use crate::dsl::Filter;
 
-    // Helper struct to test window conditions without requiring real XCB connection
+    /// Exercises the real condition logic with a window that declares no type.
     struct TestContext {
         state: StateRef,
     }
 
     impl TestContext {
         fn new() -> Self {
-            let filter = Filter::new();
-            let state = crate::core::state::create_state_ref(filter);
-            Self { state }
+            Self {
+                state: create_state_ref(Filter::new()),
+            }
         }
 
         fn add_condition(&self, condition: Condition) {
             self.state.add_option(condition);
         }
 
-        fn has_option(&self, condition: &Condition) -> bool {
-            self.state.has_option(condition)
-        }
-
-        // Test version of check_window_conditions
-        fn check_window_conditions(&self, window: &CoreWindow, attrs: &Attributes) -> bool {
-            // Check MappedOnly condition - only show mapped windows
-            if self.has_option(&Condition::MappedOnly) && attrs.map_state != MapState::Viewable {
-                return false;
-            }
-
-            // Check OmitHidden condition - exclude hidden/iconified windows
-            if self.has_option(&Condition::OmitHidden) && attrs.map_state == MapState::Unviewable {
-                return false;
-            }
-
-            // Check NoSpecial condition - ignore special windows (docks, panels, etc.)
-            if self.has_option(&Condition::NoSpecial) && self.is_special_window(window, attrs) {
-                return false;
-            }
-
-            // Check ClientsOnly condition - only include client-managed windows
-            if self.has_option(&Condition::ClientsOnly) && attrs.override_redirect {
-                return false;
-            }
-
-            // Check NoOverrideRedirect condition - exclude override-redirect windows (popups, tooltips)
-            if self.has_option(&Condition::NoOverrideRedirect) && attrs.override_redirect {
-                return false;
-            }
-
-            true
-        }
-
-        // Test version of is_special_window
-        fn is_special_window(&self, window: &CoreWindow, attrs: &Attributes) -> bool {
-            // Override-redirect windows are typically special (tooltips, popups, etc.)
-            if attrs.override_redirect {
-                return true;
-            }
-
-            // Very small windows are often special (1x1 tracking windows, etc.)
-            if window.geom.width <= 1 || window.geom.height <= 1 {
-                return true;
-            }
-
-            // Windows with certain name patterns are often special
-            let name_lower = window.name.to_lowercase();
-            if name_lower.contains("dock")
-                || name_lower.contains("panel")
-                || name_lower.contains("toolbar")
-                || name_lower.contains("desktop")
-                || name_lower.contains("notification")
-                || name_lower.starts_with("xfce4-")
-                || name_lower.starts_with("gnome-")
-            {
-                return true;
-            }
-
-            false
+        fn check(&self, window: &CoreWindow) -> bool {
+            passes_conditions(&self.state.read_options(), window, Vec::new)
         }
     }
 
@@ -600,8 +574,8 @@ mod tests {
         override_redirect: bool,
         width: u16,
         height: u16,
-    ) -> (CoreWindow, Attributes) {
-        let window = CoreWindow {
+    ) -> CoreWindow {
+        CoreWindow {
             id: 1,
             name: name.to_string(),
             attrs: Attributes {
@@ -615,14 +589,7 @@ mod tests {
                 height,
             },
             valid: true,
-        };
-
-        let attrs = Attributes {
-            map_state,
-            override_redirect,
-        };
-
-        (window, attrs)
+        }
     }
 
     #[test]
@@ -653,14 +620,12 @@ mod tests {
         ctx.add_condition(Condition::MappedOnly);
 
         // Test mapped window - should be included
-        let (mapped_window, mapped_attrs) =
-            create_test_window("test", MapState::Viewable, false, 100, 100);
-        assert!(ctx.check_window_conditions(&mapped_window, &mapped_attrs));
+        let mapped_window = create_test_window("test", MapState::Viewable, false, 100, 100);
+        assert!(ctx.check(&mapped_window));
 
         // Test unmapped window - should be excluded
-        let (unmapped_window, unmapped_attrs) =
-            create_test_window("test", MapState::Unmapped, false, 100, 100);
-        assert!(!ctx.check_window_conditions(&unmapped_window, &unmapped_attrs));
+        let unmapped_window = create_test_window("test", MapState::Unmapped, false, 100, 100);
+        assert!(!ctx.check(&unmapped_window));
     }
 
     #[test]
@@ -671,14 +636,12 @@ mod tests {
         ctx.add_condition(Condition::OmitHidden);
 
         // Test viewable window - should be included
-        let (viewable_window, viewable_attrs) =
-            create_test_window("test", MapState::Viewable, false, 100, 100);
-        assert!(ctx.check_window_conditions(&viewable_window, &viewable_attrs));
+        let viewable_window = create_test_window("test", MapState::Viewable, false, 100, 100);
+        assert!(ctx.check(&viewable_window));
 
         // Test unviewable (hidden) window - should be excluded
-        let (hidden_window, hidden_attrs) =
-            create_test_window("test", MapState::Unviewable, false, 100, 100);
-        assert!(!ctx.check_window_conditions(&hidden_window, &hidden_attrs));
+        let hidden_window = create_test_window("test", MapState::Unviewable, false, 100, 100);
+        assert!(!ctx.check(&hidden_window));
     }
 
     #[test]
@@ -689,14 +652,12 @@ mod tests {
         ctx.add_condition(Condition::ClientsOnly);
 
         // Test client window (not override-redirect) - should be included
-        let (client_window, client_attrs) =
-            create_test_window("test", MapState::Viewable, false, 100, 100);
-        assert!(ctx.check_window_conditions(&client_window, &client_attrs));
+        let client_window = create_test_window("test", MapState::Viewable, false, 100, 100);
+        assert!(ctx.check(&client_window));
 
         // Test override-redirect window - should be excluded
-        let (popup_window, popup_attrs) =
-            create_test_window("test", MapState::Viewable, true, 100, 100);
-        assert!(!ctx.check_window_conditions(&popup_window, &popup_attrs));
+        let popup_window = create_test_window("test", MapState::Viewable, true, 100, 100);
+        assert!(!ctx.check(&popup_window));
     }
 
     #[test]
@@ -707,30 +668,24 @@ mod tests {
         ctx.add_condition(Condition::NoSpecial);
 
         // Test normal window - should be included
-        let (normal_window, normal_attrs) =
-            create_test_window("firefox", MapState::Viewable, false, 800, 600);
-        assert!(ctx.check_window_conditions(&normal_window, &normal_attrs));
+        let normal_window = create_test_window("firefox", MapState::Viewable, false, 800, 600);
+        assert!(ctx.check(&normal_window));
 
         // Test dock window - should be excluded
-        let (dock_window, dock_attrs) =
-            create_test_window("xfce4-panel", MapState::Viewable, false, 800, 30);
-        assert!(!ctx.check_window_conditions(&dock_window, &dock_attrs));
+        let dock_window = create_test_window("xfce4-panel", MapState::Viewable, false, 800, 30);
+        assert!(!ctx.check(&dock_window));
 
         // Test override-redirect window - should be excluded
-        let (or_window, or_attrs) =
-            create_test_window("tooltip", MapState::Viewable, true, 100, 50);
-        assert!(!ctx.check_window_conditions(&or_window, &or_attrs));
+        let or_window = create_test_window("tooltip", MapState::Viewable, true, 100, 50);
+        assert!(!ctx.check(&or_window));
 
         // Test tiny window - should be excluded
-        let (tiny_window, tiny_attrs) =
-            create_test_window("tracking", MapState::Viewable, false, 1, 1);
-        assert!(!ctx.check_window_conditions(&tiny_window, &tiny_attrs));
+        let tiny_window = create_test_window("tracking", MapState::Viewable, false, 1, 1);
+        assert!(!ctx.check(&tiny_window));
     }
 
     #[test]
     fn test_special_window_detection() {
-        let ctx = TestContext::new();
-
         // Test various special window patterns
         let test_cases = vec![
             ("xfce4-panel", MapState::Viewable, false, 800, 30, true), // XFCE panel
@@ -745,8 +700,8 @@ mod tests {
         ];
 
         for (name, map_state, or, width, height, should_be_special) in test_cases {
-            let (window, attrs) = create_test_window(name, map_state, or, width, height);
-            let is_special = ctx.is_special_window(&window, &attrs);
+            let window = create_test_window(name, map_state, or, width, height);
+            let is_special = is_special_window(&window);
             assert_eq!(
                 is_special, should_be_special,
                 "Window '{}' special detection failed: expected {}, got {}",
@@ -764,19 +719,16 @@ mod tests {
         ctx.add_condition(Condition::ClientsOnly);
 
         // Test window that meets both conditions - should be included
-        let (good_window, good_attrs) =
-            create_test_window("firefox", MapState::Viewable, false, 800, 600);
-        assert!(ctx.check_window_conditions(&good_window, &good_attrs));
+        let good_window = create_test_window("firefox", MapState::Viewable, false, 800, 600);
+        assert!(ctx.check(&good_window));
 
         // Test unmapped client window - should be excluded (fails MappedOnly)
-        let (unmapped_window, unmapped_attrs) =
-            create_test_window("firefox", MapState::Unmapped, false, 800, 600);
-        assert!(!ctx.check_window_conditions(&unmapped_window, &unmapped_attrs));
+        let unmapped_window = create_test_window("firefox", MapState::Unmapped, false, 800, 600);
+        assert!(!ctx.check(&unmapped_window));
 
         // Test mapped override-redirect window - should be excluded (fails ClientsOnly)
-        let (popup_window, popup_attrs) =
-            create_test_window("popup", MapState::Viewable, true, 200, 100);
-        assert!(!ctx.check_window_conditions(&popup_window, &popup_attrs));
+        let popup_window = create_test_window("popup", MapState::Viewable, true, 200, 100);
+        assert!(!ctx.check(&popup_window));
     }
 
     #[test]
@@ -785,19 +737,16 @@ mod tests {
         ctx.add_condition(Condition::NoOverrideRedirect);
 
         // Test normal client window (not override-redirect) - should be included
-        let (client_window, client_attrs) =
-            create_test_window("firefox", MapState::Viewable, false, 800, 600);
-        assert!(ctx.check_window_conditions(&client_window, &client_attrs));
+        let client_window = create_test_window("firefox", MapState::Viewable, false, 800, 600);
+        assert!(ctx.check(&client_window));
 
         // Test override-redirect window (popup) - should be excluded
-        let (popup_window, popup_attrs) =
-            create_test_window("popup", MapState::Viewable, true, 200, 100);
-        assert!(!ctx.check_window_conditions(&popup_window, &popup_attrs));
+        let popup_window = create_test_window("popup", MapState::Viewable, true, 200, 100);
+        assert!(!ctx.check(&popup_window));
 
         // Test tooltip (override-redirect) - should be excluded
-        let (tooltip_window, tooltip_attrs) =
-            create_test_window("tooltip", MapState::Viewable, true, 150, 30);
-        assert!(!ctx.check_window_conditions(&tooltip_window, &tooltip_attrs));
+        let tooltip_window = create_test_window("tooltip", MapState::Viewable, true, 150, 30);
+        assert!(!ctx.check(&tooltip_window));
     }
 
     #[test]
@@ -808,8 +757,8 @@ mod tests {
         ctx.add_condition(Condition::ShowSequenceNumbers);
 
         // ShowSequenceNumbers doesn't affect window filtering, so any window should pass
-        let (window, attrs) = create_test_window("test", MapState::Viewable, false, 400, 300);
-        assert!(ctx.check_window_conditions(&window, &attrs));
+        let window = create_test_window("test", MapState::Viewable, false, 400, 300);
+        assert!(ctx.check(&window));
 
         // Verify the condition is stored
         let options = ctx.state.read_options();

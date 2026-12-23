@@ -1,28 +1,7 @@
 use clap::{Arg, Command};
 use tracing::info;
-pub mod core;
-pub mod dsl;
-
-use crate::core::tracing::init_tracing;
-
-#[cfg(feature = "gui")]
-mod ui;
-
-#[cfg(any(
-    feature = "x11",
-    feature = "platform-linux",
-    feature = "platform-windows",
-    feature = "platform-macos"
-))]
-mod platform;
-
-// For compatibility with existing code, we still export a temporary wm module
-pub mod wm {
-    pub use crate::core::*;
-    pub use crate::dsl::*;
-    #[cfg(feature = "x11")]
-    pub use crate::platform::*;
-}
+use wminspect::core::tracing::init_tracing;
+use wminspect::dsl;
 
 pub fn main() {
     init_tracing();
@@ -208,58 +187,44 @@ pub fn main() {
     }
 
     #[cfg(feature = "x11")]
-    let (c, _) = xcb::Connection::connect(None).unwrap();
-    #[cfg(feature = "x11")]
-    let ewmh = xcb_util::ewmh::Connection::connect(c).unwrap_or_else(|_| {
-        eprintln!("Failed to connect to X11 server");
-        std::process::exit(1);
-    });
-
-    #[cfg(feature = "x11")]
     {
-        let mut formatter = core::colorized_output::ColorizedFormatter::new();
+        use std::sync::Arc;
+        use wminspect::core::colorized_output::{ColorizedFormatter, OutputMode};
+        use wminspect::core::types::Condition;
+        use wminspect::platform::x11::{Context, XServer, monitor};
 
-        // Configure output mode
+        let server = XServer::connect(None).unwrap_or_else(|err| {
+            eprintln!("{err}");
+            std::process::exit(1);
+        });
+
+        let mut formatter = ColorizedFormatter::new();
         if matches.get_flag("no-color") {
-            formatter.set_mode(core::colorized_output::OutputMode::NoColor);
+            formatter.set_mode(OutputMode::NoColor);
         } else if matches.get_flag("concise") {
-            formatter.set_mode(core::colorized_output::OutputMode::Concise);
+            formatter.set_mode(OutputMode::Concise);
         } else if matches.get_flag("colored") {
-            formatter.set_mode(core::colorized_output::OutputMode::Colorized);
+            formatter.set_mode(OutputMode::Colorized);
         }
 
-        let mut ctx = wm::Context::new_with_formatter(&ewmh, f, formatter);
-
-        if matches.get_flag("only-mapped") {
-            ctx.set_mapped_only();
-        }
-        if matches.get_flag("omit-hidden") {
-            ctx.set_omit_hidden();
-        }
-        if matches.get_flag("no-special") {
-            ctx.set_no_special();
-        }
-        if matches.get_flag("no-override-redirect") {
-            ctx.set_no_override_redirect();
-        }
-        if matches.get_flag("diff") {
-            ctx.set_show_diff();
-        }
-        if matches.get_flag("clients-only") {
-            ctx.set_clients_only();
-        }
-        if matches.get_flag("num") {
-            ctx.set_show_sequence_numbers();
-        }
-        if matches.get_flag("colored") {
-            ctx.set_colorful();
-        }
-        if matches.get_flag("num") {
-            ctx.set_show_sequence_numbers();
+        let mut ctx = Context::new(Arc::new(server), f, formatter);
+        for (flag, condition) in [
+            ("only-mapped", Condition::MappedOnly),
+            ("omit-hidden", Condition::OmitHidden),
+            ("no-special", Condition::NoSpecial),
+            ("no-override-redirect", Condition::NoOverrideRedirect),
+            ("diff", Condition::ShowDiff),
+            ("clients-only", Condition::ClientsOnly),
+            ("num", Condition::ShowSequenceNumbers),
+            ("colored", Condition::Colorful),
+        ] {
+            if matches.get_flag(flag) {
+                ctx.add_option(condition);
+            }
         }
 
         if matches.get_flag("monitor") || matches.subcommand_matches("monitor").is_some() {
-            wm::monitor(&ctx);
+            monitor(&ctx);
         } else {
             ctx.refresh_windows();
             ctx.dump_windows(None);
