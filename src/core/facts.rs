@@ -131,6 +131,7 @@ fields! {
     MapState = "attrs.map_state", Window, Sym(MAP_STATES), Basic;
     OverrideRedirect = "attrs.override_redirect", Window, Bool, Basic;
     WmInstance = "wm.instance", Window, Str, Basic;
+    InputOnly = "attrs.input_only", Window, Bool, Basic;
     WmClass = "wm.class", Window, Str, Basic;
     WmType = "wm.type", Window, Sym(WINDOW_TYPES), Basic;
     WmTypes = "wm.types", Window, Set, Basic;

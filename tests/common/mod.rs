@@ -221,6 +221,7 @@ pub struct WindowSpec<'a> {
     pub gtk_id: Option<&'a str>,
     pub kde_file: Option<&'a str>,
     pub unmapped: bool,
+    pub input_only: bool,
     /// Use this id again, as a client may after destroying a window.
     pub id: Option<u32>,
 }
@@ -297,7 +298,10 @@ impl TestClient {
                 width,
                 height,
                 0,
-                WindowClass::INPUT_OUTPUT,
+                match spec.input_only {
+                    true => WindowClass::INPUT_ONLY,
+                    false => WindowClass::INPUT_OUTPUT,
+                },
                 0,
                 &CreateWindowAux::new()
                     .override_redirect(u32::from(spec.override_redirect))

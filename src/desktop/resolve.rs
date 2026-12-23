@@ -126,7 +126,13 @@ pub fn resolve(index: &DesktopIndex, identity: &Identity) -> Resolution {
     } else if let Some(first) = startup.iter().find(|lookup| !lookup.found.is_empty()) {
         resolution.source = first.evidence.clone();
         resolution.observed = Some(first.observed.clone());
-        match first.found.as_slice() {
+        // Some applications install a second entry that menus do not show, as Chrome does
+        // under the name portals know it by.
+        let mut found = first.found.clone();
+        if found.iter().filter(|entry| !entry.no_display).count() == 1 {
+            found.retain(|entry| !entry.no_display);
+        }
+        match found.as_slice() {
             [entry] => resolution.accept(entry.clone()),
             several => {
                 resolution.status = AppStatus::Ambiguous;
@@ -463,6 +469,26 @@ mod tests {
             ]
         );
         assert_eq!(results[0], results[1]);
+    }
+
+    #[test]
+    fn a_second_entry_that_menus_do_not_show_gives_way() {
+        let hidden = "StartupWMClass=google-chrome\nNoDisplay=true";
+        let files = [
+            ("com.google.Chrome.desktop", hidden),
+            ("google-chrome.desktop", "StartupWMClass=google-chrome"),
+        ];
+        let browser = class("google-chrome", "Google-chrome");
+        let (_dir, both) = index(&files);
+        let found = resolve(&both, &browser);
+        assert_eq!(matched(&found), Some("google-chrome.desktop"));
+        assert_eq!(
+            alternatives(&found),
+            ["com.google.Chrome.desktop [StartupWMClass(instance)]"]
+        );
+        let (_dir, alone) = index(&files[..1]);
+        let found = resolve(&alone, &browser);
+        assert_eq!(matched(&found), Some("com.google.Chrome.desktop"));
     }
 
     #[test]

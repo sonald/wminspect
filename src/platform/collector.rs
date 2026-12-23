@@ -106,6 +106,7 @@ struct Shape {
     height: u16,
     relative: (i16, i16),
     override_redirect: bool,
+    input_only: bool,
     map_state: xproto::MapState,
 }
 
@@ -274,6 +275,7 @@ impl Collector {
                     FieldId::GeomHeight,
                     FieldId::MapState,
                     FieldId::OverrideRedirect,
+                    FieldId::InputOnly,
                 ];
                 for &field in PROPERTY_FIELDS.iter().chain(&shape) {
                     facts.entry(field).or_insert_with(|| {
@@ -362,6 +364,7 @@ impl Collector {
             height: geometry.height,
             relative: (geometry.x, geometry.y),
             override_redirect: attributes.override_redirect,
+            input_only: attributes.class == xproto::WindowClass::INPUT_ONLY,
             map_state: attributes.map_state,
         })
     }
@@ -1039,6 +1042,10 @@ fn shape_facts(shape: &Shape, at: Micros) -> Facts {
     facts.insert(
         FieldId::OverrideRedirect,
         Observation::known(Value::Bool(shape.override_redirect), source, at),
+    );
+    facts.insert(
+        FieldId::InputOnly,
+        Observation::known(Value::Bool(shape.input_only), source, at),
     );
     facts
 }

@@ -447,6 +447,7 @@ Durations are written `300ms`, `2s` or `1m`. Comments start with `#`.
 | `attrs.map_state` | `Unmapped`, `Viewable`, `Unviewable` | |
 | `attrs.override_redirect` | yes/no | |
 | `wm.instance`, `wm.class` | text | The two parts of `WM_CLASS` |
+| `attrs.input_only` | yes/no | A window that takes input and can show nothing, such as the borders KWin puts around frames |
 | `wm.type` | `NORMAL`, `DIALOG`, `DOCK`, ... | The window type without `_NET_WM_WINDOW_TYPE_`; what EWMH prescribes when a client does not say |
 | `wm.type_source` | `explicit`, `inferred` | Whether the client said so |
 | `wm.types`, `wm.state` | set | All declared types; states such as `HIDDEN` |
@@ -455,7 +456,7 @@ Durations are written `300ms`, `2s` or `1m`. Comments start with `#`.
 | `wm.size_hints` | text | Limits a client puts on its size: `min 80x24, step 8x16` |
 | `wm.gtk_id`, `wm.kde_file` | text | Application ids declared for GTK and KDE |
 | `wm.pid`, `wm.host` | number, text | May be wrong for remote clients and containers |
-| `app.status` | `matched`, `ambiguous`, `unresolved`, `entry_missing`, `not_applicable` | How the search for a desktop entry ended |
+| `app.status` | `matched`, `ambiguous`, `unresolved`, `entry_missing`, `not_applicable` | How the search for a desktop entry ended. An entry that menus do not show gives way to one of the same class that they do |
 | `app.id`, `app.name`, `app.generic_name`, `app.comment`, `app.icon`, `app.path` | text | From the desktop entry |
 | `app.categories`, `app.keywords` | set | From the desktop entry |
 | `app.source`, `app.observed`, `app.alternatives` | text, text, set | What matched, and which other entries would have |
