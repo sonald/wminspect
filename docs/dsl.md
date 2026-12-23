@@ -560,7 +560,11 @@ Definitions that several sheets share word for word count once, so presets can b
 | `--provider jev` | The hosted service. The key comes from `TYPESAFE_API_KEY` or from `--env-file FILE` |
 | `--provider mock:FILE` | Scripted answers, for tests |
 | `--allow-remote basic,title,project` | What a service on another machine may see. Required for one, and nothing else is sent. Paths, process ids and host names never are |
-| `--model-budget`, `--min-confidence`, `--deadline` | How many questions a session may put, from which confidence on an answer counts, and how long a single query waits |
+| `--model-budget N` | How many questions a session may put, 200 by default |
+| `--min-confidence P` | From which confidence on the answer to `choose` or `decide` counts, 0.5 by default. Scores are taken as they are |
+| `--deadline TIME` | How long a single query waits, 10 seconds by default |
+
+A model that is not sure gives a score near the middle, so compare with values towards the ends, and look at the scores of your own windows with `--explain` before you choose one. Every listed window can raise several questions. Adding `--preset semantic-clean` keeps their number small, but also leaves out dialogs.
 
 Titles and desktop entries are written by other programs, and a window can claim to be anything. Do not let answers decide about anything that matters for security.
 

@@ -344,10 +344,12 @@ impl Ledger {
             }
             (_, ask) => return protocol(format!("not an answer to {}()", ask.name())),
         };
-        let required = self
-            .model
-            .as_ref()
-            .map_or(0.0, |model| model.min_confidence);
+        // The confidence of a score tells how narrow it is, which is another scale than how
+        // sure a choice is. A vague score needs no limit: it lies near the middle by itself.
+        let required = match (&self.model, asked.query.ask) {
+            (Some(model), Ask::Choose | Ask::Decide) => model.min_confidence,
+            _ => 0.0,
+        };
         let state = match answer.confidence {
             Some(confidence) if confidence < required => {
                 State::Unknown(Reason::LowConfidence((confidence * 100.0) as u8))
@@ -530,6 +532,12 @@ mod tests {
             ledger.receive(1, reply(id, verdict, confidence));
             assert_eq!(ledger.state(&question.key, 1).0, State::Unknown(reason));
         }
+        // A vague score is still a score: it says "somewhere in the middle".
+        let question = question(Ask::Score, "x");
+        let id = ask(&mut ledger, 0, &question).unwrap();
+        ledger.receive(1, reply(id, Verdict::Score(0.55), Some(0.0)));
+        let state = ledger.state(&question.key, 1).0;
+        assert_eq!(state, State::Ready(Value::Num(0.55)));
     }
 
     #[test]

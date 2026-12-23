@@ -551,7 +551,7 @@ fn a_recorded_session_replays_the_same_every_time() {
 
     let (ok, first, errors) = offline(&files, &["replay", &recording]);
     assert!(ok, "{errors}");
-    assert!(errors.contains("all as recorded; nothing was asked or done"));
+    assert!(errors.contains("all as recorded; replaying asked nobody and did nothing"));
     for part in [
         "role=dialog",
         "role=other",

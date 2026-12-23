@@ -407,7 +407,7 @@ fn replay(matches: &clap::ArgMatches, formatter: ColorizedFormatter) -> Result<b
     match replay.differs_at {
         None => {
             eprintln!("{}", replay.engine.summary());
-            eprintln!("{steps} steps, all as recorded; nothing was asked or done");
+            eprintln!("{steps} steps, all as recorded; replaying asked nobody and did nothing");
         }
         Some(step) => eprintln!(
             "step {step} did not turn out as recorded by wminspect {}",
@@ -699,7 +699,7 @@ pub fn main() {
             Arg::new("model-budget").long("model-budget").value_name("N").default_value("200")
                 .help("Requests this session may make").value_parser(clap::value_parser!(u32)),
             Arg::new("min-confidence").long("min-confidence").value_name("P").default_value("0.5")
-                .help("Take answers below this confidence as no answer").value_parser(parse_share),
+                .help("Take choices below this confidence as no answer; scores are taken as they are").value_parser(parse_share),
             Arg::new("deadline").long("deadline").value_name("TIME").default_value("10s")
                 .help("When a single query stops waiting for answers").value_parser(parse_time),
         ])
