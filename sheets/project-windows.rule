@@ -38,14 +38,17 @@ decision related: Bool requires context.project {
         inputs=[window.title, app.categories, context.project]);
 }
 
+# The window used before is left out on purpose: it would ask this again about every window at
+# each switch of the focus, and move the score of a window that has not changed.
 decision distraction: Score requires context.project =
     score("估计该窗口打断当前任务的程度",
-        inputs=[purpose, session.previous_active.title,
-                window.title, context.project.goal]);
+        inputs=[purpose, window.title, context.project.goal]);
 
-all(role=application, any(purpose=programming,
+# Toolkits keep dozens of windows that nobody sees. Only the ones the window manager looks
+# after are worth a question.
+all(wm.managed=true, role=application, any(purpose=programming,
     purpose=debugging)): highlight;
-all(related=true, role=dialog): pin;
-# 0.6 parts films and games from work on a made-up desktop. Compare scores with your own
-# judgement before relying on it.
-all(attrs.map_state=Viewable, distraction>0.6): highlight;
+all(wm.managed=true, related=true, role=dialog): pin;
+# 0.5 parts films and games from work nearly always, on a made-up desktop and with a few real
+# applications. Compare scores with your own judgement before relying on it.
+all(wm.managed=true, attrs.map_state=Viewable, distraction>0.5): highlight;

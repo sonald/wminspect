@@ -934,12 +934,16 @@ fn windows_are_marked_by_what_they_have_to_do_with_the_task() {
     use FieldId::*;
     let editor = |name: &str| {
         let mut facts = ordinary(name);
+        facts.push((WmManaged, Value::Bool(true)));
         facts.push((WmType, Value::sym("NORMAL")));
         facts.push((WmTypeSource, Value::sym("explicit")));
         facts
     };
     let mut dialog = ordinary("Discard changes to tide.rs?");
+    dialog.push((WmManaged, Value::Bool(true)));
     dialog.push((WmType, Value::sym("DIALOG")));
+    let mut helper = ordinary("Qt Selection Owner for editor");
+    helper.push((WmManaged, Value::Bool(false)));
     let project = [
         (ProjectName, Value::str("tidepool")),
         (ProjectGoal, Value::str("find the lost wake-up")),
@@ -961,9 +965,12 @@ fn windows_are_marked_by_what_they_have_to_do_with_the_task() {
 
     let mut sim = Sim::with_model(sheet("project-windows"));
     sim.context(0, &project);
+    sim.happens(0, EventKind::Create, window(3, 1), &helper);
     sim.happens(0, EventKind::Create, code, &editor("tide.rs"));
     sim.happens(0, EventKind::Create, question, &dialog);
     assert_eq!(asked(&sim), ["purpose", "related"]);
+    let about_helper = |request: &Request| format!("{request:?}").contains("Qt Selection");
+    assert!(!sim.requests().iter().any(about_helper));
     for request in sim.requests() {
         let answer = match request.name.as_str() {
             "purpose" => Verdict::Choice("debugging".into()),
