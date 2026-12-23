@@ -163,11 +163,20 @@ def play(desk, steps):
             desk.click(*step)
 
 
+# No built-in sheet asks for a score. Questions like this one are here to see what the scores of
+# a model are worth.
+DISTRACTION = """
+decision distraction: Score requires context.project =
+    score("估计该窗口打断当前任务的程度",
+        inputs=[purpose, window.title, context.project.goal]);
+"""
+
+
 def about_windows(sheets):
     """One sheet for each decision, so that no rule keeps a window from being asked about."""
     text = (sheets / 'project-windows.rule').read_text()
-    start, last = text.index('enum Role'), text.index('decision distraction')
-    head = 'version 2;\n' + text[start:text.index(';\n', last) + 2]
+    start, last = text.index('enum Role'), text.index('decision related')
+    head = f'version 2;\n{text[start:text.index("}\n", last) + 2]}{DISTRACTION}'
     wanted = {'role': 'role=application', 'purpose': 'purpose=other', 'related': 'related=true',
               'distraction': 'all(role=application, distraction>0.9)'}
     return {name: f'{head}{condition}: highlight;\n' for name, condition in wanted.items()}

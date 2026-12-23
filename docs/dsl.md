@@ -540,7 +540,7 @@ on destroy {
 | Preset | Purpose |
 |---|---|
 | `semantic-clean` | Work windows and dialogs, recognised by what clients declare |
-| `project-windows` | Marks windows that belong to, or distract from, the task given with `--project` and `--goal` |
+| `project-windows` | Marks windows for the work and dialogs of the project given with `--project` and `--goal`, and entertainment |
 | `focus-changes` | Keeps what happened around each focus switch, for you to judge |
 | `brief-windows` | Identifies windows that vanish within 300 ms |
 | `resize-loops` | Finds windows whose size keeps jumping between a few values |

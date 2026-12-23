@@ -949,7 +949,7 @@ fn windows_are_marked_by_what_they_have_to_do_with_the_task() {
         (ProjectGoal, Value::str("find the lost wake-up")),
     ];
 
-    // Without a project the two questions about it are never asked.
+    // Without a project the question about it is never asked.
     let mut sim = Sim::with_model(sheet("project-windows"));
     let (code, question) = (window(1, 1), window(2, 1));
     sim.happens(0, EventKind::Create, code, &editor("tide.rs"));
@@ -968,17 +968,26 @@ fn windows_are_marked_by_what_they_have_to_do_with_the_task() {
     sim.happens(0, EventKind::Create, window(3, 1), &helper);
     sim.happens(0, EventKind::Create, code, &editor("tide.rs"));
     sim.happens(0, EventKind::Create, question, &dialog);
+    let (game, letter) = (window(4, 1), window(5, 1));
+    sim.happens(0, EventKind::Create, game, &editor("Puddle Racer"));
+    sim.happens(0, EventKind::Create, letter, &editor("Inbox"));
     assert_eq!(asked(&sim), ["purpose", "related"]);
     let about_helper = |request: &Request| format!("{request:?}").contains("Qt Selection");
     assert!(!sim.requests().iter().any(about_helper));
     for request in sim.requests() {
+        let title = format!("{request:?}");
         let answer = match request.name.as_str() {
+            "purpose" if title.contains("Puddle") => Verdict::Choice("entertainment".into()),
+            "purpose" if title.contains("Inbox") => Verdict::Choice("communication".into()),
             "purpose" => Verdict::Choice("debugging".into()),
             _ => Verdict::Bool(true),
         };
         sim.answer(SECOND, request.id, answer);
     }
-    assert!(sim.row(code).unwrap().highlighted_by.is_some());
+    let because = |key| sim.row(key).unwrap().highlighted_by.clone();
+    assert!(because(code).is_some() && because(game).is_some());
+    assert_ne!(because(code), because(game));
+    assert_eq!(because(letter), None);
     assert!(sim.row(code).unwrap().pinned_by.is_none());
     assert!(sim.row(question).unwrap().pinned_by.is_some());
 }
