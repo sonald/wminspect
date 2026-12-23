@@ -571,12 +571,12 @@ wminspect -m --preset semantic-clean --record session.jsonl
 wminspect replay session.jsonl --explain
 wminspect replay session.jsonl --rules candidate.rule --rejudge
 wminspect teach 0x3400021 role=overlay
-wminspect teach --suggest
+wminspect teach role=overlay --suggest
 ```
 
 A recording leaves out titles, project texts and paths unless `--record-keep title,project,local` names them. In their place it has tokens, and which patterns of the rules matched, so that the same rules decide the same way when it is replayed. Replaying asks nobody and does nothing outside.
 
-`teach` saves what a window looked like together with the right result. Once several corrections have something in common, `--suggest` shows a condition with the number of windows it gets right and wrong in other sessions, `--apply 1 --to my.rule` adds it to a sheet, and `--undo my.rule` takes it back.
+`teach` saves what a window looked like together with the right result. Once several corrections have something in common, `--suggest` shows a condition with the number of windows it gets right and wrong in other sessions, `teach role=overlay --apply 1 --to my.rule` adds it to a sheet, and `teach --undo my.rule` takes it back.
 
 ### Sheet Files
 

@@ -151,7 +151,7 @@ wminspect replay session.jsonl --rules candidate.rule --rejudge
 
 # Correct a decision, and turn repeated corrections into a rule
 wminspect teach 0x3400021 role=overlay
-wminspect teach --suggest
+wminspect teach role=overlay --suggest
 ```
 
 Recordings are only readable by you and leave out titles, project texts and paths unless `--record-keep` asks for them.

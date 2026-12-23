@@ -750,11 +750,12 @@ pub fn main() {
         .subcommand(
             Command::new("teach")
                 .about("Tell what a window is, and make rules from that")
+                .override_usage("wminspect teach [XID] DECISION=VALUE [OPTIONS]\n       wminspect teach DECISION=VALUE --suggest [--holdout <FILE>]\n       wminspect teach DECISION=VALUE --apply <NUMBER> --to <FILE>\n       wminspect teach --undo <FILE>")
                 .long_about("Saves what is known about a window together with the right result of a decision, as in\n`wminspect teach 0x3400021 role=overlay`. Repeated corrections suggest a condition, which\nis checked on other sessions before you may add it to a rule file.")
                 .args(&[
                     Arg::new("what").value_names(["XID", "DECISION=VALUE"]).num_args(1..=2)
                         .required_unless_present("undo")
-                        .help("The window and what it is"),
+                        .help("The window, unless --event names it, and what it is"),
                     Arg::new("session").long("session").value_name("FILE")
                         .help("Take the window from a recording instead of the running session"),
                     Arg::new("event").long("event").value_name("ID").requires("session")
