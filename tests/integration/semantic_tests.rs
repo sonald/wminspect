@@ -231,6 +231,57 @@ fn rules_that_cannot_work_fail_before_anything_runs() {
     }
 }
 
+/// The address is never contacted: all of this is settled before the first question.
+#[cfg(feature = "models")]
+#[test]
+fn nothing_leaves_the_machine_without_permission() {
+    let files = Files::new();
+    let good = files.rules("role=dialog: filter;");
+    let keys = files.write("keys", "OTHER=1\nexport TYPESAFE_API_KEY='not a key'\n");
+    let jev = ["-r", &good, "--provider", "jev"];
+    let elsewhere = "https://model.invalid/v1";
+    for (args, message) in [
+        (vec!["--env-file", &keys], "say what it may see"),
+        (
+            vec!["--env-file", &keys, "--allow-remote", "basic,local"],
+            "never leave",
+        ),
+        (
+            vec!["--allow-remote", "basic"],
+            "no TYPESAFE_API_KEY in the environment",
+        ),
+        (
+            vec!["--env-file", &good, "--allow-remote", "basic"],
+            "no TYPESAFE_API_KEY in",
+        ),
+        (
+            vec![
+                "--provider-url",
+                "http://model.invalid/",
+                "--allow-remote",
+                "basic",
+            ],
+            "without encryption",
+        ),
+    ] {
+        let (ok, _, errors) = offline(&files, &[&jev[..], &args].concat());
+        assert!(!ok && errors.contains(message), "{args:?}: {errors}");
+        assert!(!errors.contains("not a key"));
+    }
+    let local = [
+        "-r",
+        &good,
+        "--provider",
+        "local",
+        "--provider-url",
+        elsewhere,
+    ];
+    let (ok, _, errors) = offline(&files, &local);
+    assert!(!ok && errors.contains("not on this machine"), "{errors}");
+    let (ok, _, errors) = offline(&files, &["-r", &good, "--allow-remote", "title"]);
+    assert!(!ok && errors.contains("needs --provider"), "{errors}");
+}
+
 #[test]
 fn a_monitor_shows_facts_first_and_answers_when_they_come() {
     let Some(display) = TestDisplay::start() else {
@@ -435,6 +486,7 @@ fn offline(files: &Files, args: &[&str]) -> (bool, String, String) {
     let output = assert_cmd::Command::new(env!("CARGO_BIN_EXE_wminspect"))
         .env("DISPLAY", ":nowhere")
         .env("XDG_DATA_HOME", files.path("data"))
+        .env_remove("TYPESAFE_API_KEY")
         .args(args)
         .output()
         .unwrap();

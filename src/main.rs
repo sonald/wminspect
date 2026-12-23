@@ -139,6 +139,105 @@ fn given(matches: &clap::ArgMatches, name: &str) -> bool {
     matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine)
 }
 
+/// A decision service, and what it may see. Says so before anything is sent.
+#[cfg(all(feature = "x11", feature = "models"))]
+fn service(
+    matches: &clap::ArgMatches,
+    jev: bool,
+    timeout: Duration,
+    min_confidence: f64,
+) -> Result<
+    (
+        wminspect::providers::systemone::Service,
+        wminspect::runtime::ModelPolicy,
+    ),
+    String,
+> {
+    use std::collections::BTreeSet;
+    use wminspect::providers::systemone::{Service, is_loopback};
+    use wminspect::runtime::ModelPolicy;
+
+    const KEY: &str = "TYPESAFE_API_KEY";
+    let text = |name| matches.get_one::<String>(name).cloned();
+    let (url, model) = match jev {
+        true => ("https://api.typesafe.ai/v1/systemone", "jev-1.14.0"),
+        false => ("http://127.0.0.1:8093/v1/systemone", "local"),
+    };
+    let url = text("provider-url").unwrap_or_else(|| url.to_string());
+    let model = text("model").unwrap_or_else(|| model.to_string());
+    let remote = !is_loopback(&url);
+    let key = if jev {
+        if remote && !url.starts_with("https://") {
+            return Err(format!("the key is not sent to {url} without encryption"));
+        }
+        Some(secret(KEY, matches.get_one::<String>("env-file"))?)
+    } else {
+        None
+    };
+    let allowed: BTreeSet<Sensitivity> = matches
+        .get_many("allow-remote")
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect();
+    let allowed = if remote {
+        if allowed.is_empty() {
+            return Err(format!(
+                "{url} is not on this machine; say what it may see, for example --allow-remote basic,title"
+            ));
+        }
+        if allowed.contains(&Sensitivity::Local) {
+            return Err("paths and host names never leave this machine".to_string());
+        }
+        let groups: Vec<&str> = allowed.iter().map(|group| group.name()).collect();
+        eprintln!(
+            "questions go to {url} ({model}); it may see: {}",
+            groups.join(", ")
+        );
+        allowed
+    } else {
+        eprintln!("questions go to {url} ({model}), on this machine");
+        use Sensitivity::*;
+        [Basic, Title, Project, Local].into()
+    };
+    let budget = matches.get_one::<u32>("model-budget").unwrap();
+    eprintln!("at most {budget} questions in this session");
+    let policy = ModelPolicy {
+        provider: if jev { "jev" } else { "local" }.to_string(),
+        model: model.clone(),
+        allowed,
+        min_confidence,
+    };
+    let service = Service {
+        url,
+        model,
+        key,
+        timeout,
+        // One graphics card answers one call after another; a hosted service does not mind.
+        workers: if remote { 4 } else { 1 },
+    };
+    Ok((service, policy))
+}
+
+/// A key from the environment or from a file of `NAME=value` lines, never from the command
+/// line, where others can see it.
+#[cfg(all(feature = "x11", feature = "models"))]
+fn secret(name: &str, file: Option<&String>) -> Result<String, String> {
+    let value = match file {
+        None => std::env::var(name).ok(),
+        Some(file) => std::fs::read_to_string(file)
+            .map_err(|err| format!("{file}: {err}"))?
+            .lines()
+            .filter_map(|line| line.trim().split_once('='))
+            .find(|(key, _)| key.trim_start_matches("export ").trim() == name)
+            .map(|(_, value)| value.trim().trim_matches(['"', '\'']).to_string()),
+    };
+    value.filter(|value| !value.is_empty()).ok_or_else(|| {
+        let place = file.map_or("the environment", String::as_str);
+        format!("there is no {name} in {place}; it can be read from a file with --env-file")
+    })
+}
+
 #[cfg(feature = "x11")]
 fn semantic_options(
     matches: &clap::ArgMatches,
@@ -164,10 +263,18 @@ fn semantic_options(
     if !monitor && given(matches, "trace-dir") {
         fail("--trace-dir needs --monitor: evidence is a stretch of time".to_string());
     }
-    let provider = matches.get_one::<String>("provider").unwrap();
+    let name = matches.get_one::<String>("provider").unwrap();
     let min_confidence = *matches.get_one::<f64>("min-confidence").unwrap();
-    let (provider, model) = match provider.split_once(':') {
-        None if provider == "none" => (ProviderChoice::None, None),
+    let defaults = Config::default();
+    let (provider, model) = match name.split_once(':') {
+        None if name == "none" => (ProviderChoice::None, None),
+        #[cfg(feature = "models")]
+        None if name == "local" || name == "jev" => {
+            let timeout = Duration::from_micros(defaults.request_timeout);
+            let (service, policy) = service(matches, name == "jev", timeout, min_confidence)
+                .unwrap_or_else(|error| fail(error));
+            (ProviderChoice::Service(service), Some(policy))
+        }
         Some(("mock", file)) => {
             use Sensitivity::*;
             let script = Script::load(file.as_ref()).unwrap_or_else(|error| fail(error));
@@ -181,9 +288,20 @@ fn semantic_options(
             (ProviderChoice::Mock(script), Some(policy))
         }
         _ => fail(format!(
-            "unknown provider {provider:?}; use none or mock:FILE"
+            "unknown provider {name:?}; use none, {}or mock:FILE",
+            if cfg!(feature = "models") {
+                "local, jev "
+            } else {
+                ""
+            }
         )),
     };
+    let service_options = ["provider-url", "model", "env-file", "allow-remote"];
+    if let ProviderChoice::None | ProviderChoice::Mock(_) = &provider
+        && let Some(option) = service_options.iter().find(|option| given(matches, option))
+    {
+        fail(format!("--{option} needs --provider local or jev"));
+    }
     Options {
         rules,
         provider,
@@ -199,7 +317,7 @@ fn semantic_options(
                 no_override_redirect: matches.get_flag("no-override-redirect"),
                 include_frames: matches.get_flag("include-frames"),
             },
-            ..Default::default()
+            ..defaults
         },
         context: ContextSource {
             file: path("context"),
@@ -567,8 +685,17 @@ pub fn main() {
         .next_help_heading("Model provider (off unless chosen here; rules cannot turn it on)")
         .args(&[
             Arg::new("provider").long("provider").value_name("PROVIDER")
-                .help("Who answers the questions of rules: none, or mock:FILE for scripted replies")
+                .help("Who answers the questions of rules: none, local (a decision service on this\nmachine), jev (hosted), or mock:FILE for scripted replies")
                 .default_value("none"),
+            Arg::new("provider-url").long("provider-url").value_name("URL")
+                .help("Address of the decision service"),
+            Arg::new("model").long("model").value_name("NAME")
+                .help("Model to ask for"),
+            Arg::new("env-file").long("env-file").value_name("FILE")
+                .help("Read TYPESAFE_API_KEY from this file instead of the environment"),
+            Arg::new("allow-remote").long("allow-remote").value_name("GROUPS")
+                .help("What a service on another machine may see: basic,title,project\n(basic: states, classes and application ids; paths and host names never leave)")
+                .value_delimiter(',').value_parser(parse_group).action(clap::ArgAction::Append),
             Arg::new("model-budget").long("model-budget").value_name("N").default_value("200")
                 .help("Requests this session may make").value_parser(clap::value_parser!(u32)),
             Arg::new("min-confidence").long("min-confidence").value_name("P").default_value("0.5")

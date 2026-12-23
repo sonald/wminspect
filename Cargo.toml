@@ -27,6 +27,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ctrlc = { version = "3", features = ["termination"], optional = true }
 notify = { version = "9", optional = true }
+ureq = { version = "3", features = ["json"], optional = true }
 rustix = { version = "1", features = ["event", "system"], optional = true }
 x11rb = { version = "0.14", optional = true }
 crossterm = { version = "0.29", optional = true }
@@ -41,9 +42,11 @@ pretty_assertions = "1"
 tempfile = "3"
 
 [features]
-default = ["x11", "gui"]
+default = ["x11", "gui", "models"]
 x11 = ["dep:x11rb", "dep:rustix", "dep:notify", "dep:ctrlc"]
 gui = ["dep:crossterm", "dep:ratatui"]
+# Ask decision services, local or hosted. Off at run time unless a provider is chosen.
+models = ["dep:ureq"]
 platform-linux = []
 platform-windows = []
 platform-macos = []

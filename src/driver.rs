@@ -29,12 +29,14 @@ use crate::runtime::{ActionKind, Completion, Config, Effect, Input, News, Sessio
 use crate::terminal::Printer;
 
 /// Who answers questions.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub enum ProviderChoice {
     #[default]
     None,
     /// Replies from a script.
     Mock(Script),
+    #[cfg(feature = "models")]
+    Service(crate::providers::systemone::Service),
 }
 
 pub struct Options {
@@ -216,6 +218,8 @@ fn start_provider(
         ProviderChoice::Mock(script) => {
             Some(Box::new(MockProvider::start(script.clone(), deliver)))
         }
+        #[cfg(feature = "models")]
+        ProviderChoice::Service(service) => Some(Box::new(service.clone().start(deliver))),
     }
 }
 

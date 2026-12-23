@@ -8,6 +8,8 @@ use std::thread;
 use crate::runtime::{Completion, Outcome, Request, RequestId};
 
 pub mod mock;
+#[cfg(feature = "models")]
+pub mod systemone;
 
 pub trait DecisionProvider: Send + Sync {
     /// Queue the requests. The ones that do not fit are named in the error; all others are
