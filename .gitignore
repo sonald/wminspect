@@ -3,3 +3,4 @@ Cargo.lock
 .vim-undo
 .zcache
 *.swp
+.env
