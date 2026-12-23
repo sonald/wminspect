@@ -1,5 +1,4 @@
-use super::filter::parse_rule_text_with_diagnostics;
-use super::sheets::{SheetSummary, summarize_items};
+use super::sheets::{SheetSummary, summarize_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinSheetPreset {
@@ -46,8 +45,7 @@ pub fn builtin_sheet_preset(name: &str) -> Option<&'static BuiltinSheetPreset> {
 
 pub fn builtin_sheet_preset_summary(name: &str) -> Option<SheetSummary> {
     let preset = builtin_sheet_preset(name)?;
-    let items = parse_rule_text_with_diagnostics(preset.rule_text).ok()?;
-    Some(summarize_items(&items))
+    summarize_text(preset.rule_text).ok()
 }
 
 #[cfg(test)]
@@ -58,10 +56,13 @@ mod tests {
     #[test]
     fn test_builtin_presets_parse_cleanly() {
         for preset in builtin_sheet_presets() {
-            let items = parse_rule_text_with_diagnostics(preset.rule_text)
-                .unwrap_or_else(|errors| panic!("{} failed to parse: {:?}", preset.name, errors));
+            let summary = summarize_text(preset.rule_text)
+                .unwrap_or_else(|err| panic!("{} failed to parse: {err}", preset.name));
+            let blocks = summary
+                .semantic
+                .map_or(0, |semantic| semantic.event_block_count);
             assert!(
-                !items.is_empty(),
+                summary.rule_count + blocks > 0,
                 "{} should contain at least one rule",
                 preset.name
             );

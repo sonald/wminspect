@@ -341,8 +341,10 @@ impl TestClient {
     }
 
     pub fn map(&self, window: u32) {
-        self.conn.map_window(window).unwrap().check().unwrap();
         self.wait_for("the window to become viewable", |c| {
+            // Asked again every time: a window manager that is still starting can sit on
+            // the first request until something else arrives.
+            c.conn.map_window(window).unwrap().check().unwrap();
             c.conn
                 .get_window_attributes(window)
                 .unwrap()

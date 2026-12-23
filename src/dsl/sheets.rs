@@ -5,7 +5,27 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::filter::{Action, ActionFuncPair, Filter, FilterItem, parse_rule_text_with_diagnostics};
+use super::v2::{self, Compiled, Diagnostic, Program};
 use crate::wm_trace;
+
+/// Header of a compiled version 2 sheet, followed by the revision of the layout behind it.
+/// Compiled version 1 sheets are bare rule lists and begin with a small count instead.
+const BINARY_MAGIC: &[u8; 4] = b"WMI2";
+const BINARY_REVISION: u16 = 1;
+
+/// The rules of one sheet, in the language version it is written in.
+#[derive(Debug, PartialEq)]
+pub enum Sheet {
+    V1(Vec<FilterItem>),
+    V2(Program),
+}
+
+/// A version 2 sheet as JSON.
+#[derive(Serialize)]
+struct JsonSheet<'a> {
+    version: i64,
+    program: &'a Program,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SheetFormat {
@@ -40,11 +60,31 @@ impl SheetDecodeError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+impl From<Vec<Diagnostic>> for SheetDecodeError {
+    fn from(diagnostics: Vec<Diagnostic>) -> Self {
+        Self {
+            errors: diagnostics.iter().map(Diagnostic::to_string).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub struct SheetSummary {
     pub rule_count: usize,
     pub pin_rule_count: usize,
     pub filter_rule_count: usize,
+    /// Only for version 2 sheets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<SemanticSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct SemanticSummary {
+    pub version: i64,
+    pub decision_count: usize,
+    /// Decisions and event questions that may need a model.
+    pub question_count: usize,
+    pub event_block_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -59,6 +99,8 @@ pub struct SheetFileReport {
     pub pin_rule_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filter_rule_count: Option<usize>,
+    #[serde(flatten)]
+    pub semantic: Option<SemanticSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
 }
@@ -72,6 +114,7 @@ impl SheetFileReport {
             rule_count: Some(summary.rule_count),
             pin_rule_count: Some(summary.pin_rule_count),
             filter_rule_count: Some(summary.filter_rule_count),
+            semantic: summary.semantic,
             errors: Vec::new(),
         }
     }
@@ -84,6 +127,7 @@ impl SheetFileReport {
             rule_count: None,
             pin_rule_count: None,
             filter_rule_count: None,
+            semantic: None,
             errors,
         }
     }
@@ -179,6 +223,35 @@ fn decode_sheet_bytes(
     data: &[u8],
     format: SheetFormat,
 ) -> Result<Vec<FilterItem>, SheetDecodeError> {
+    match decode_any(data, format)? {
+        Sheet::V1(items) => Ok(items),
+        Sheet::V2(_) => Err(SheetDecodeError::new(
+            "these are version 2 rules, which this version 1 filter cannot evaluate",
+        )),
+    }
+}
+
+/// Decode a sheet of either version and check that it can run. A format says which
+/// version it holds before anything is parsed as rules, and unknown versions are errors.
+fn decode_any(data: &[u8], format: SheetFormat) -> Result<Sheet, SheetDecodeError> {
+    let program = match format {
+        SheetFormat::Plain => {
+            let text = std::str::from_utf8(data).unwrap_or_default();
+            if v2::declares_version(text.trim_start_matches('\u{feff}')) {
+                Some(v2::parse(text)?)
+            } else {
+                None
+            }
+        }
+        SheetFormat::Json => decode_json_program(data)?,
+        SheetFormat::Binary => decode_binary_program(data)?,
+        SheetFormat::Invalid => None,
+    };
+    if let Some(program) = program {
+        v2::compile(&program)?;
+        return Ok(Sheet::V2(program));
+    }
+
     let items = match format {
         SheetFormat::Plain | SheetFormat::Json => decode_text_sheet(data, format)?,
         SheetFormat::Binary => bincode::deserialize::<Vec<FilterItem>>(data).map_err(|err| {
@@ -190,10 +263,63 @@ fn decode_sheet_bytes(
     for item in &items {
         item.rule.validate().map_err(SheetDecodeError::new)?;
     }
-    Ok(items)
+    Ok(Sheet::V1(items))
 }
 
-pub fn decode_sheet<P: AsRef<Path>>(path: P) -> Result<Vec<FilterItem>, SheetDecodeError> {
+/// `None` for a bare list, which is a version 1 sheet.
+fn decode_json_program(data: &[u8]) -> Result<Option<Program>, SheetDecodeError> {
+    let failed = |err: serde_json::Error| {
+        SheetDecodeError::new(format!("failed to parse json sheet: {err}"))
+    };
+    if data.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Ok(None);
+    }
+    let mut sheet: serde_json::Value = serde_json::from_slice(data).map_err(failed)?;
+    match &sheet["version"] {
+        version if version.as_i64() == Some(v2::parser::VERSION) => {
+            serde_json::from_value(sheet["program"].take())
+                .map(Some)
+                .map_err(failed)
+        }
+        serde_json::Value::Null => Err(SheetDecodeError::new("this json sheet has no version")),
+        version => Err(SheetDecodeError::new(format!(
+            "sheet version {version} is not supported"
+        ))),
+    }
+}
+
+/// `None` for data without a header, which is a version 1 sheet.
+fn decode_binary_program(data: &[u8]) -> Result<Option<Program>, SheetDecodeError> {
+    if !data.starts_with(b"WMI") {
+        return Ok(None);
+    }
+    let unsupported = || SheetDecodeError::new("this binary sheet has an unsupported version");
+    let rest = data.strip_prefix(BINARY_MAGIC).ok_or_else(unsupported)?;
+    let (revision, body) = rest.split_first_chunk().ok_or_else(unsupported)?;
+    if u16::from_le_bytes(*revision) != BINARY_REVISION {
+        return Err(unsupported());
+    }
+    bincode::deserialize(body)
+        .map(Some)
+        .map_err(|err| SheetDecodeError::new(format!("failed to parse binary sheet: {err}")))
+}
+
+fn encode_program(program: &Program, format: SheetFormat) -> Result<Vec<u8>, SheetDecodeError> {
+    let failed = |err: String| SheetDecodeError::new(err);
+    if format == SheetFormat::Json {
+        let version = v2::parser::VERSION;
+        let sheet = JsonSheet { version, program };
+        return serde_json::to_vec_pretty(&sheet).map_err(|err| failed(err.to_string()));
+    }
+    let mut bytes = BINARY_MAGIC.to_vec();
+    bytes.extend(BINARY_REVISION.to_le_bytes());
+    let body = bincode::serialize(program).map_err(|err| failed(err.to_string()))?;
+    bytes.extend(body);
+    Ok(bytes)
+}
+
+/// Read a sheet of either version.
+pub fn read_sheet<P: AsRef<Path>>(path: P) -> Result<Sheet, SheetDecodeError> {
     let path = path.as_ref();
     let format = detect_sheet_format(path)
         .ok_or_else(|| SheetDecodeError::new(unsupported_format_message(path)))?;
@@ -201,7 +327,109 @@ pub fn decode_sheet<P: AsRef<Path>>(path: P) -> Result<Vec<FilterItem>, SheetDec
     let bytes = fs::read(path).map_err(|err| {
         SheetDecodeError::new(format!("failed to read {}: {}", display_path(path), err))
     })?;
-    decode_sheet_bytes(&bytes, format)
+    decode_any(&bytes, format)
+}
+
+/// Read a version 1 sheet.
+pub fn decode_sheet<P: AsRef<Path>>(path: P) -> Result<Vec<FilterItem>, SheetDecodeError> {
+    match read_sheet(path)? {
+        Sheet::V1(items) => Ok(items),
+        Sheet::V2(_) => Err(SheetDecodeError::new("this is a version 2 sheet")),
+    }
+}
+
+pub fn summarize_text(text: &str) -> Result<SheetSummary, SheetDecodeError> {
+    decode_any(text.as_bytes(), SheetFormat::Plain).map(|sheet| summarize_sheet(&sheet))
+}
+
+pub fn summarize_sheet(sheet: &Sheet) -> SheetSummary {
+    use v2::ast::{Action, Item, LetValue, Stmt};
+    fn questions(body: &[Stmt]) -> usize {
+        body.iter()
+            .map(|stmt| match stmt {
+                Stmt::Let {
+                    value: LetValue::Query(_),
+                    ..
+                } => 1,
+                Stmt::When { body, .. } => questions(body),
+                _ => 0,
+            })
+            .sum()
+    }
+    let program = match sheet {
+        Sheet::V1(items) => return summarize_items(items),
+        Sheet::V2(program) => program,
+    };
+    let mut summary = SheetSummary::default();
+    let mut semantic = SemanticSummary {
+        version: v2::parser::VERSION,
+        ..Default::default()
+    };
+    for item in &program.items {
+        match item {
+            Item::Enum(_) => {}
+            Item::Decision(decision) => {
+                semantic.decision_count += 1;
+                semantic.question_count += usize::from(decision.otherwise.is_some());
+            }
+            Item::Rule(rule) => {
+                summary.rule_count += 1;
+                match rule.action {
+                    Action::Pin(_) => summary.pin_rule_count += 1,
+                    Action::Filter => summary.filter_rule_count += 1,
+                    _ => {}
+                }
+            }
+            Item::On(block) => {
+                semantic.event_block_count += 1;
+                semantic.question_count += questions(&block.body);
+            }
+        }
+    }
+    summary.semantic = Some(semantic);
+    summary
+}
+
+/// Everything the user asked to apply, whatever version it is written in. Version 1 rules
+/// keep working next to version 2 ones: a window has to pass both.
+#[derive(Default)]
+pub struct RuleSet {
+    pub legacy: Filter,
+    programs: Vec<Program>,
+}
+
+impl RuleSet {
+    pub fn add_text(&mut self, text: &str) -> Result<(), SheetDecodeError> {
+        let sheet = decode_any(text.as_bytes(), SheetFormat::Plain)?;
+        self.add(sheet);
+        Ok(())
+    }
+
+    pub fn add_file<P: AsRef<Path>>(&mut self, path: P) -> Result<(), SheetDecodeError> {
+        let sheet = read_sheet(path)?;
+        self.add(sheet);
+        Ok(())
+    }
+
+    pub fn add(&mut self, sheet: Sheet) {
+        match sheet {
+            Sheet::V1(items) => {
+                self.legacy.extend_with_items(items);
+            }
+            Sheet::V2(program) => self.programs.push(program),
+        }
+    }
+
+    pub fn is_semantic(&self) -> bool {
+        !self.programs.is_empty()
+    }
+
+    /// The version 2 rules as one program.
+    pub fn compile(&self) -> Result<(Program, Compiled), SheetDecodeError> {
+        let program = v2::merge(self.programs.iter().cloned());
+        let compiled = v2::compile(&program)?;
+        Ok((program, compiled))
+    }
 }
 
 pub fn summarize_items(items: &[FilterItem]) -> SheetSummary {
@@ -215,6 +443,7 @@ pub fn summarize_items(items: &[FilterItem]) -> SheetSummary {
             .iter()
             .filter(|item| item.action == Action::FilterOut)
             .count(),
+        semantic: None,
     }
 }
 
@@ -279,12 +508,12 @@ pub fn verify_target<P: AsRef<Path>>(path: P) -> SheetVerificationReport {
             return report.finalize();
         };
 
-        match decode_sheet(path) {
-            Ok(items) => {
+        match read_sheet(path) {
+            Ok(sheet) => {
                 report.files.push(SheetFileReport::valid(
                     path,
                     format,
-                    summarize_items(&items),
+                    summarize_sheet(&sheet),
                 ));
             }
             Err(err) => {
@@ -318,12 +547,12 @@ pub fn verify_target<P: AsRef<Path>>(path: P) -> SheetVerificationReport {
 
     for candidate in candidates {
         let format = detect_sheet_format(&candidate);
-        match decode_sheet(&candidate) {
-            Ok(items) => {
+        match read_sheet(&candidate) {
+            Ok(sheet) => {
                 report.files.push(SheetFileReport::valid(
                     &candidate,
                     format.unwrap_or(SheetFormat::Invalid),
-                    summarize_items(&items),
+                    summarize_sheet(&sheet),
                 ));
             }
             Err(err) => {
@@ -395,6 +624,12 @@ pub fn render_plain_detail(report: &SheetVerificationReport) -> String {
                 "filter_rule_count: {}",
                 file.filter_rule_count.unwrap_or(0)
             ));
+            if let Some(semantic) = file.semantic {
+                lines.push(format!("version: {}", semantic.version));
+                lines.push(format!("decision_count: {}", semantic.decision_count));
+                lines.push(format!("question_count: {}", semantic.question_count));
+                lines.push(format!("event_block_count: {}", semantic.event_block_count));
+            }
         } else if file.errors.is_empty() {
             lines.push("errors: none".to_string());
         } else {
@@ -467,12 +702,14 @@ impl Filter {
         let data = fs::read(rule).map_err(|err| {
             SheetDecodeError::new(format!("failed to read {}: {}", display_path(rule), err))
         })?;
-        let items = decode_sheet_bytes(&data, input_format)?;
-        let bytes = match output_format {
-            SheetFormat::Json => serde_json::to_vec(&items).map_err(|err| err.to_string()),
-            _ => bincode::serialize(&items).map_err(|err| err.to_string()),
-        }
-        .map_err(SheetDecodeError::new)?;
+        let bytes =
+            match (decode_any(&data, input_format)?, output_format) {
+                (Sheet::V2(program), format) => encode_program(&program, format)?,
+                (Sheet::V1(items), SheetFormat::Json) => serde_json::to_vec(&items)
+                    .map_err(|err| SheetDecodeError::new(err.to_string()))?,
+                (Sheet::V1(items), _) => bincode::serialize(&items)
+                    .map_err(|err| SheetDecodeError::new(err.to_string()))?,
+            };
 
         let write = || {
             if let Some(dir) = out.parent().filter(|dir| !dir.as_os_str().is_empty()) {
