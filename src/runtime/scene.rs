@@ -491,7 +491,7 @@ impl Scene<'_> {
                 use EventKind::*;
                 !matches!(
                     past.event.kind,
-                    Present | PropertyChanged | Restack | AppsChanged | Reparent
+                    Present | PropertyChanged | Restack | AppsChanged | ContextChanged | Reparent
                 )
             })
             .map(|past| EventLine {

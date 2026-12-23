@@ -122,6 +122,7 @@ macro_rules! fields {
 fields! {
     WindowId = "window.id", Window, Id, Basic;
     WindowTitle = "window.title", Window, Str, Title;
+    MentionsProject = "window.mentions_project", Window, Bool, Project;
     WindowKind = "window.kind", Window, Sym(WINDOW_KINDS), Basic;
     WindowFrame = "window.frame", Window, Id, Basic;
     GeomX = "geom.x", Window, Int, Basic;
@@ -130,8 +131,8 @@ fields! {
     GeomHeight = "geom.height", Window, Int, Basic;
     MapState = "attrs.map_state", Window, Sym(MAP_STATES), Basic;
     OverrideRedirect = "attrs.override_redirect", Window, Bool, Basic;
-    WmInstance = "wm.instance", Window, Str, Basic;
     InputOnly = "attrs.input_only", Window, Bool, Basic;
+    WmInstance = "wm.instance", Window, Str, Basic;
     WmClass = "wm.class", Window, Str, Basic;
     WmType = "wm.type", Window, Sym(WINDOW_TYPES), Basic;
     WmTypes = "wm.types", Window, Set, Basic;
@@ -507,10 +508,12 @@ pub enum EventKind {
     Restack,
     /// The desktop entry index changed and with it what is known about the application.
     AppsChanged,
+    /// The user works on something else, which changes what the window has to do with it.
+    ContextChanged,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 12] = [
+    pub const ALL: [EventKind; 13] = [
         EventKind::Present,
         EventKind::Create,
         EventKind::Map,
@@ -523,6 +526,7 @@ impl EventKind {
         EventKind::ActiveWindowChanged,
         EventKind::Restack,
         EventKind::AppsChanged,
+        EventKind::ContextChanged,
     ];
 
     pub fn name(self) -> &'static str {
@@ -539,6 +543,7 @@ impl EventKind {
             EventKind::ActiveWindowChanged => "active_window_changed",
             EventKind::Restack => "restack",
             EventKind::AppsChanged => "apps_changed",
+            EventKind::ContextChanged => "context_changed",
         }
     }
 

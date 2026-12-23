@@ -1,8 +1,8 @@
 version 2;
 
-# The windows people work in, recognised by what clients declare instead of by their names.
-# Without a decision service (--provider) windows of an unclear role stay visible, marked as
-# undecided.
+# The windows people work in, dialogs included, recognised by what clients declare instead of
+# by their names. Without a decision service (--provider) windows of an unclear role stay
+# visible, marked as undecided.
 
 enum Role { application, dialog, notification, tooltip,
             menu, desktop, dock, overlay, other }
@@ -17,6 +17,7 @@ decision role: Role {
              wm.type=DROPDOWN_MENU) => menu;
     when all(wm.type=NORMAL, wm.type_source=explicit,
              attrs.override_redirect=false) => application;
+    when attrs.input_only=true => other;
 
     otherwise choose("判断窗口在桌面上的角色",
         inputs=[window.title, wm.class, wm.instance,
@@ -27,7 +28,7 @@ decision role: Role {
 attrs.map_state=Viewable: filter;
 
 rule ordinary {
-    match role=application;
+    match any(role=application, role=dialog);
     on_unknown show;
     action filter;
 }

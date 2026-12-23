@@ -35,7 +35,7 @@ const BUILTIN_PRESETS: [BuiltinSheetPreset; 10] = [
     },
     BuiltinSheetPreset {
         name: "semantic-clean",
-        summary: "Work windows recognised by what clients declare (version 2)",
+        summary: "Work windows and dialogs recognised by what clients declare (version 2)",
         rule_text: include_str!("../../sheets/semantic-clean.rule"),
     },
     BuiltinSheetPreset {
@@ -45,7 +45,7 @@ const BUILTIN_PRESETS: [BuiltinSheetPreset; 10] = [
     },
     BuiltinSheetPreset {
         name: "focus-changes",
-        summary: "Explain focus switches and keep evidence of suspected theft (version 2)",
+        summary: "Keep evidence of what happened around each focus switch (version 2)",
         rule_text: include_str!("../../sheets/focus-changes.rule"),
     },
     BuiltinSheetPreset {

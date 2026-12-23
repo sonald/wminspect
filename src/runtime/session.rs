@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use super::legacy::{LegacyKinds, LegacyRules};
+use super::mention::Mentions;
 use super::record::Recorder;
 use super::*;
 use crate::desktop::{AppLinker, DesktopIndex};
@@ -24,6 +25,7 @@ pub struct Session {
     pub engine: Engine,
     linker: AppLinker,
     legacy: Option<LegacyRules>,
+    mentions: Mentions,
     provider: Option<Box<dyn DecisionProvider>>,
     recorder: Option<Recorder>,
     last_event: EventId,
@@ -50,6 +52,7 @@ impl Session {
             engine: Engine::new(Arc::new(program), config),
             linker,
             legacy: legacy.then(|| LegacyRules::new(rules.legacy)),
+            mentions: Mentions::default(),
             provider,
             recorder: None,
             last_event: 0,
@@ -73,7 +76,16 @@ impl Session {
         let mut inputs = Vec::new();
         for item in news {
             match item {
-                News::Input(input) => inputs.push(input),
+                News::Input(input) => {
+                    let events = match &input {
+                        Input::Context(context) => self.mentions.set_context(context, now),
+                        _ => Vec::new(),
+                    };
+                    inputs.push(input);
+                    for event in events {
+                        inputs.push(Input::Event(self.annotate(event)));
+                    }
+                }
                 News::Events(events) => {
                     for event in events {
                         inputs.push(Input::Event(self.annotate(event)));
@@ -110,8 +122,12 @@ impl Session {
         self.last_at = self.last_at.max(event.at);
         event.id = self.last_event;
         event.at = self.last_at;
-        if event.kind != EventKind::AppsChanged {
+        if !matches!(
+            event.kind,
+            EventKind::AppsChanged | EventKind::ContextChanged
+        ) {
             self.linker.annotate(&mut event);
+            self.mentions.annotate(&mut event);
         }
         if let Some(legacy) = &mut self.legacy {
             legacy.annotate(&mut event);

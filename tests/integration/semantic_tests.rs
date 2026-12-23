@@ -627,6 +627,76 @@ fn a_single_query_can_be_recorded_with_titles() {
 }
 
 #[test]
+fn a_clean_list_has_work_windows_and_their_dialogs() {
+    let Some(display) = TestDisplay::start() else {
+        return;
+    };
+    let files = Files::new();
+    let open = |title, kind: &[&str], bare| {
+        let spec = WindowSpec {
+            title,
+            types: kind,
+            override_redirect: bare,
+            ..Default::default()
+        };
+        display.client.open(&spec)
+    };
+    let editor = open("tide.rs", &["NORMAL"], false);
+    let question = open("Save changes?", &["DIALOG"], false);
+    open("", &["TOOLTIP"], true);
+    // KWin puts one of these around every frame to catch the pointer at its borders.
+    display.client.open(&WindowSpec {
+        input_only: true,
+        override_redirect: true,
+        ..Default::default()
+    });
+    let ran = run(&display, &files, &["--preset", "semantic-clean"]);
+    let listed = |id: u32| {
+        let id = format!("0x{id:x}(");
+        ran.lines.iter().any(|line| line.contains(&id))
+    };
+    assert!(listed(editor) && listed(question), "{:?}", ran.lines);
+    assert_eq!(ran.lines.len(), 2, "{:?}", ran.lines);
+}
+
+#[test]
+fn a_title_that_names_the_project_answers_the_question() {
+    let Some(display) = TestDisplay::start() else {
+        return;
+    };
+    let files = Files::new();
+    let named = display.client.open(&dialog("Save tide.rs? — Tidepool"));
+    display.client.open(&dialog("Save reef.rs?"));
+    let rules = files.write(
+        "related.rule",
+        "version 2; window.mentions_project=true: filter;",
+    );
+    fs::create_dir(files.path("tidepool")).unwrap();
+    let project = files.path("tidepool").display().to_string();
+    let recording = files.path("one.jsonl").display().to_string();
+    let args = ["-r", &rules, "--project", &project, "--record", &recording];
+    let ran = run(&display, &files, &args);
+    assert_eq!(ran.lines.len(), 1, "{:?}", ran.lines);
+    assert!(ran.lines[0].contains(&format!("0x{named:x}(")));
+
+    // The verdict is in the recording. Neither of the two texts is.
+    let text = fs::read_to_string(&recording).unwrap();
+    assert!(!text.to_lowercase().contains("tidepool"));
+    let (ok, again, _) = offline(&files, &["replay", &recording]);
+    assert!(ok && again.lines().count() == 1, "{again}");
+
+    // Another task turns it around, while the windows stay the same.
+    let context = files.write("wm.toml", "[project]\nname = \"atoll\"\n");
+    let monitor = display.monitor(&["-m", "-r", &rules, "--context", &context]);
+    fs::write(
+        &context,
+        "[project]\nname = \"atoll\"\naliases = [\"reef\"]\n",
+    )
+    .unwrap();
+    monitor.read_until("the alias", |line| line.contains("Save reef.rs?"));
+}
+
+#[test]
 fn corrections_become_a_rule_the_user_can_take_back() {
     let Some(display) = TestDisplay::start() else {
         return;

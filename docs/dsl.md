@@ -441,13 +441,14 @@ Durations are written `300ms`, `2s` or `1m`. Comments start with `#`.
 | Field | Type | Meaning |
 |---|---|---|
 | `window.title`, `window.id` | text, id | As in version 1 |
+| `window.mentions_project` | yes/no | Whether the title contains the project's name or one of its aliases as a word, in upper or lower case |
 | `window.kind` | `client`, `frame`, `unmanaged` | Frames are only listed with `--include-frames` |
 | `window.frame` | id | The window manager's frame around a client |
 | `geom.x`, `geom.y`, `geom.width`, `geom.height` | number | Position on the screen, and size |
 | `attrs.map_state` | `Unmapped`, `Viewable`, `Unviewable` | |
 | `attrs.override_redirect` | yes/no | |
-| `wm.instance`, `wm.class` | text | The two parts of `WM_CLASS` |
 | `attrs.input_only` | yes/no | A window that takes input and can show nothing, such as the borders KWin puts around frames |
+| `wm.instance`, `wm.class` | text | The two parts of `WM_CLASS` |
 | `wm.type` | `NORMAL`, `DIALOG`, `DOCK`, ... | The window type without `_NET_WM_WINDOW_TYPE_`; what EWMH prescribes when a client does not say |
 | `wm.type_source` | `explicit`, `inferred` | Whether the client said so |
 | `wm.types`, `wm.state` | set | All declared types; states such as `HIDDEN` |
@@ -538,16 +539,17 @@ on destroy {
 
 | Preset | Purpose |
 |---|---|
-| `semantic-clean` | Work windows, recognised by what clients declare |
+| `semantic-clean` | Work windows and dialogs, recognised by what clients declare |
 | `project-windows` | Marks windows that belong to, or distract from, the task given with `--project` and `--goal` |
-| `focus-changes` | Explains focus switches and keeps evidence when a window seems to have taken the focus by itself |
+| `focus-changes` | Keeps what happened around each focus switch, for you to judge |
 | `brief-windows` | Identifies windows that vanish within 300 ms |
 | `resize-loops` | Finds windows whose size keeps jumping between a few values |
 
 ```bash
 wminspect --preset semantic-clean --explain
 wminspect -m --preset project-windows --project ~/src/tidepool --goal "find the lost wake-up" --provider local
-wminspect -m --preset focus-changes --preset brief-windows --provider local --trace-dir ./traces
+wminspect -m --preset focus-changes --trace-dir ./traces
+wminspect -m --preset brief-windows --provider local --trace-dir ./traces
 ```
 
 Definitions that several sheets share word for word count once, so presets can be combined with each other and with sheets of your own.
@@ -565,7 +567,7 @@ Definitions that several sheets share word for word count once, so presets can b
 | `--min-confidence P` | From which confidence on the answer to `choose` or `decide` counts, 0.5 by default. Scores are taken as they are |
 | `--deadline TIME` | How long a single query waits, 10 seconds by default |
 
-A model that is not sure gives a score near the middle, so compare with values towards the ends, and look at the scores of your own windows with `--explain` before you choose one. Every listed window can raise several questions. Adding `--preset semantic-clean` keeps their number small, but also leaves out dialogs.
+A model that is not sure gives a score near the middle, so compare with values towards the ends, and look at the scores of your own windows with `--explain` before you choose one. Every listed window can raise several questions. Adding `--preset semantic-clean` keeps their number small.
 
 Titles and desktop entries are written by other programs, and a window can claim to be anything. Do not let answers decide about anything that matters for security.
 

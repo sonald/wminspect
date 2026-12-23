@@ -143,10 +143,11 @@ pub fn run(mut options: Options) -> Result<(), String> {
     let traces = keep(&mut state, &options.keep, redactor, header, &context)?;
 
     // All in one step, so that the first list is about one moment.
-    let mut news = vec![News::Events(snapshot)];
+    let mut news = Vec::new();
     if !options.context.is_empty() {
         news.push(News::Input(Input::Context(context)));
     }
+    news.push(News::Events(snapshot));
     news.extend(by_hand.into_iter().map(News::Input));
     if options.monitor {
         news.push(News::Input(Input::Observing));

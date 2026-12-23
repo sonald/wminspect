@@ -16,6 +16,7 @@ decision role: Role {
              wm.type=DROPDOWN_MENU) => menu;
     when all(wm.type=NORMAL, wm.type_source=explicit,
              attrs.override_redirect=false) => application;
+    when attrs.input_only=true => other;
 
     otherwise choose("判断窗口在桌面上的角色",
         inputs=[window.title, wm.class, wm.instance,
@@ -32,6 +33,7 @@ decision purpose: Purpose = choose("判断窗口当前的主要用途",
 
 decision related: Bool requires context.project {
     when binding.project=context.project.name => true;
+    when window.mentions_project=true => true;
     otherwise decide("现有证据能否支持与本次项目有关？证据不足则弃权",
         inputs=[window.title, app.categories, context.project]);
 }
@@ -44,5 +46,6 @@ decision distraction: Score requires context.project =
 all(role=application, any(purpose=programming,
     purpose=debugging)): highlight;
 all(related=true, role=dialog): pin;
-# 0.8 is only an example. Compare scores with your own judgement before relying on it.
-all(attrs.map_state=Viewable, distraction>0.8): highlight;
+# 0.6 parts films and games from work on a made-up desktop. Compare scores with your own
+# judgement before relying on it.
+all(attrs.map_state=Viewable, distraction>0.6): highlight;

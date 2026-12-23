@@ -22,6 +22,7 @@ pub mod history;
 pub mod ledger;
 pub mod legacy;
 pub mod logic;
+pub mod mention;
 pub mod record;
 pub mod replay;
 pub mod scene;

@@ -10,9 +10,5 @@ on configure {
              sizes.size_reversals()>=4) {
         highlight(window);
         capture(before=1s, after=500ms);
-        let cause = choose("解释窗口尺寸为何反复变化，证据不足则弃权",
-            inputs=[window, wm.size_hints, sizes],
-            options=[user_drag, animation, suspected_layout_conflict, other]);
-        when cause=suspected_layout_conflict { pin(window); }
     }
 }

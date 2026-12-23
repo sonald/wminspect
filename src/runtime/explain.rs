@@ -268,6 +268,8 @@ impl Display for Explanation {
                 Fact::Missing(Reason::NotSet) => true,
                 // The status says it once for all of them.
                 Fact::Missing(Reason::App(_)) => true,
+                // Without a project there is nothing to say about any window.
+                Fact::Missing(Reason::MissingContext(_)) => true,
                 _ => line.field == FieldId::WindowId,
             };
             if told {

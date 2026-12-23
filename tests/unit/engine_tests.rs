@@ -706,10 +706,54 @@ fn sheet(name: &str) -> &'static str {
     preset.rule_text.strip_prefix("version 2;").unwrap()
 }
 
+/// The built-in sheet asks nobody. It keeps what happened around every switch to a window.
+#[test]
+fn every_focus_switch_leaves_evidence() {
+    let mut sim = Sim::with_model(sheet("focus-changes"));
+    let (editor, gone) = (window(1, 1), (FieldId::ActiveId, Value::Id(0)));
+    let managed = [
+        ordinary("Editor"),
+        vec![(FieldId::WmManaged, Value::Bool(true))],
+    ]
+    .concat();
+    use EventKind::*;
+    sim.happens(0, Create, editor, &managed);
+    let active = (FieldId::ActiveId, Value::Id(1));
+    sim.happens(SECOND, ActiveWindowChanged, editor, &[active]);
+    // Window managers often report that nothing is active in between.
+    let nothing = sim.event(3 * SECOND, ActiveWindowChanged, editor, &[gone]);
+    let nothing = WindowEvent {
+        window: None,
+        ..nothing
+    };
+    sim.step(3 * SECOND, vec![Input::Event(nothing)]);
+    sim.tick(10 * SECOND);
+    let kinds = sim.actions().into_iter().map(|action| match action.kind {
+        ActionKind::Evidence(evidence) => evidence.events.iter().map(|e| e.kind).collect(),
+        kind => panic!("{kind:?}"),
+    });
+    assert_eq!(
+        kinds.collect::<Vec<Vec<_>>>(),
+        [[Create, ActiveWindowChanged]]
+    );
+    assert_eq!(sim.requests(), []);
+}
+
 /// Section 9, first scenario.
 #[test]
 fn a_stolen_focus_leaves_evidence() {
-    let mut sim = Sim::with_model(sheet("focus-changes"));
+    let rules = "on active_window_changed {
+        let h = events.last(2s);
+        let why = choose(\"Why did the focus move?\",
+            inputs=[previous, current, h, session.user_time_hint],
+            options=[user_switch, dialog, suspected_focus_steal,
+                     closed, wm_recovery, other]);
+        when why=suspected_focus_steal {
+            capture(before=2s, after=1s);
+            highlight(current);
+        }
+    }";
+    let mut sim = Sim::with_model(rules);
     let (editor, updater) = (window(1, 1), window(2, 1));
     let active = |id: u32| (FieldId::ActiveId, Value::Id(id));
     sim.happens(0, EventKind::Create, editor, &ordinary("Editor"));
@@ -839,17 +883,28 @@ fn a_burst_of_resizes_is_reported_once() {
     assert_eq!(sim.actions(), []);
 }
 
-/// The same scenario as a sheet: the numbers mark the window, the answer only explains it.
+/// The same scenario as a sheet, which asks nobody, and with a question that only explains
+/// what the numbers have already marked.
 #[test]
 fn a_resize_loop_is_marked_before_it_is_explained() {
-    let mut sim = Sim::with_model(sheet("resize-loops"));
+    let found = "capture(before=1s, after=500ms);";
+    let cause = "let cause = choose(\"Why does the size keep changing?\",
+            inputs=[window, wm.size_hints, sizes],
+            options=[user_drag, animation, suspected_layout_conflict, other]);
+        when cause=suspected_layout_conflict { pin(window); }";
+    assert_eq!(sheet("resize-loops").matches(found).count(), 1);
+    let explained = sheet("resize-loops").replace(found, &format!("{found} {cause}"));
+    let mut sim = Sim::with_model(&explained);
+    let mut silent = Sim::with_model(sheet("resize-loops"));
     let key = window(1, 1);
     let mut facts = ordinary("w");
     facts.push((FieldId::WmSizeHints, Value::str("step 8x16")));
-    sim.happens(0, EventKind::Create, key, &facts);
-    for i in 0..14 {
-        let size = [(FieldId::GeomWidth, Value::Int(600 + i % 2 * 40))];
-        sim.happens(i as u64 * 20 * MS, EventKind::Configure, key, &size);
+    for sim in [&mut sim, &mut silent] {
+        sim.happens(0, EventKind::Create, key, &facts);
+        for i in 0..14 {
+            let size = [(FieldId::GeomWidth, Value::Int(600 + i % 2 * 40))];
+            sim.happens(i as u64 * 20 * MS, EventKind::Configure, key, &size);
+        }
     }
     let kinds = |sim: &Sim| -> Vec<&str> {
         let actions = sim.actions();
@@ -867,6 +922,10 @@ fn a_resize_loop_is_marked_before_it_is_explained() {
     assert!(sim.row(key).unwrap().pinned_by.is_none());
     sim.choose(3 * SECOND, request.id, "suspected_layout_conflict");
     assert!(sim.row(key).unwrap().pinned_by.is_some());
+
+    silent.tick(2 * SECOND);
+    assert_eq!(kinds(&silent), ["highlight", "evidence"]);
+    assert_eq!(silent.requests(), []);
 }
 
 /// Sections 6 and 7: a sheet that marks windows for a task, step by step.

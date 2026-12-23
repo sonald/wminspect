@@ -124,7 +124,7 @@ Built-in presets are also stored as editable `.rule` files under [`sheets/`](she
 Rules that start with `version 2;` can use the application behind a window, its declared type, recent events and the project you are working on. See [Version 2](docs/dsl.md#version-2) for the language.
 
 ```bash
-# Work windows only, recognised by what clients declare
+# Work windows and dialogs only, recognised by what clients declare
 wminspect --preset semantic-clean
 
 # Why is a window listed, and where does each fact come from?
