@@ -10,7 +10,7 @@
 *   `--provider` chooses who answers questions: a service on this machine, a hosted one, or a script. The default is nobody
 *   `--record` and `replay` keep a session and run it again, with its own rules or with others
 *   `teach` saves corrections and turns repeated ones into conditions
-*   `replay --questions` gives what a model was asked and said, for a dataset
+*   `replay --questions` gives what a model was asked and said, for a dataset; `evals/` has the first ones with the tools for them
 *   `wminspect apps` lists the desktop entries windows are matched against
 *   `--rules FILE` loads sheets of either version
 

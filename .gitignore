@@ -3,3 +3,4 @@ target
 .zcache
 *.swp
 .env
+__pycache__

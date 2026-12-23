@@ -596,6 +596,8 @@ wminspect replay session.jsonl --questions > cases.jsonl
 
 `replay --questions` prints every question that got an answer as one JSON object: what the model was shown and asked, in the words of the wire, what it said and how sure it was, and what is right according to `teach`. With `teach`, `unknown` says that nobody could have known, and `distraction=0.8` corrects a score. This is material to measure a model with, or to train one on; it has the titles of your windows in it.
 
+`evals/` has datasets of a made-up desktop and of real applications on a display of their own, the scripts that record both (`desk.py`, `apps.py`), and `evals/cases.py`, which merges such files, asks which answers are right, puts the questions to a service again and compares. Keep the cases of your own desktop outside the repository, for example next to the corrections in `~/.local/share/wminspect/`.
+
 ### Sheet Files
 
 `sheet --compile` and `sheet verify` work for both versions. JSON of version 2 has a `version` field, and binary files start with `WMI2`; files compiled from version 1 are unchanged.
