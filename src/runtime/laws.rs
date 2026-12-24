@@ -336,7 +336,7 @@ fn what_is_not_asked_would_change_nothing() {
 #[test]
 fn every_question_can_make_a_difference() {
     let mut seen = Seen::default();
-    for seed in 0..random::runs(3000) {
+    for seed in 0..random::runs(6000) {
         let mut random = Random(seed);
         // One moment of one window, and nothing that is unknown in two places.
         let shape = Shape {
@@ -654,10 +654,8 @@ fn being_asked_gives_away_nothing_without_a_warning() {
             (at, inputs, others)
         });
         let script: Vec<_> = script.collect();
-        let occasions = disclosure::occasions(&program, &model.allowed);
-        let is_hidden = |group| !model.allowed.contains(group);
-        let telling = occasions.iter();
-        let telling = telling.filter(|(_, occasion)| occasion.values().any(is_hidden));
+        let occasions = disclosure::occasions(&program, &config.view, &model.allowed);
+        let telling = occasions.iter().filter(|(_, fields)| !fields.is_empty());
         // Two decisions may well ask the same, so go by what the questions say.
         let telling: BTreeSet<&str> = telling
             .flat_map(|(name, _)| prompts(&program, name))
@@ -695,7 +693,10 @@ fn being_asked_gives_away_nothing_without_a_warning() {
             }
             continue;
         }
-        let config = patient(config.clone());
+        let config = Config {
+            view: config.view,
+            ..patient(config.clone())
+        };
         let desk = || Desk::new(&program, &config, answer);
         let (mut here, mut there) = (desk(), desk());
         for (step, (at, inputs, others)) in script.into_iter().enumerate() {

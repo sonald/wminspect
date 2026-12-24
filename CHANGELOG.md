@@ -18,6 +18,10 @@
 
 *   `--explain` shows which values a decision can still have, which branches may give them, and what keeps the question after them from having an answer
 
+#### Breaking Changes
+
+*   Recordings of earlier versions are replayed with the new meaning. `replay` names the first step that turns out differently, usually a question that passed on a decision without a value, or one put before the active window had changed for the first time
+
 ##  0.5.1 (2026-12-24)
 
 #### Bug Fixes

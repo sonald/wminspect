@@ -320,24 +320,23 @@ impl Writer<'_> {
     fn block(&mut self) {
         let on = self.random.one(&EVENTS);
         self.on = Some(on);
-        let known = self.names.len();
         writeln!(self.text, "on {on} {{").unwrap();
         self.statements(1);
         self.text += "}\n";
-        self.names.truncate(known);
         self.on = None;
     }
 
     fn statements(&mut self, depth: usize) {
         let indent = "    ".repeat(depth);
+        let mut answers = Vec::new();
         for _ in 0..1 + self.random.below(2) {
             match self.random.below(4) {
-                // Answers belong to the whole block.
-                0 if depth == 1 => {
+                0 => {
                     let kind = self.random.one(&[Kind::Bool, Kind::Score, Kind::Color]);
                     let name = format!("a{}", self.number());
                     let question = self.question(kind);
                     writeln!(self.text, "{indent}let {name} = {question};").unwrap();
+                    answers.push(name.clone());
                     self.names.push((name, kind));
                 }
                 1 | 2 if depth < 3 => {
@@ -356,6 +355,8 @@ impl Writer<'_> {
                 }
             }
         }
+        // They are known up to the end of these braces.
+        self.names.retain(|(name, _)| !answers.contains(name));
     }
 }
 
@@ -410,6 +411,10 @@ fn values(field: FieldId) -> Vec<Value> {
             .map(|name| Value::Set(vec![name.to_string()]))
             .into(),
         FieldId::MapState => ["Viewable", "Viewable", "Unmapped"].map(Value::sym).into(),
+        FieldId::WindowKind => ["client", "frame"].map(Value::sym).into(),
+        FieldId::UserTimeHint => [50, 400, 2000]
+            .map(|ms| Value::Duration(ms * MILLISECOND))
+            .into(),
         _ => [true, false].map(Value::Bool).into(),
     }
 }
@@ -541,8 +546,8 @@ impl World {
                 let mut facts = Facts::new();
                 facts.extend(key.map(|key| known(FieldId::ActiveId, Value::Id(key.xid))));
                 if random.chance(60) {
-                    let hint = random.one(&[50, 400, 2000]) * MILLISECOND;
-                    facts.extend([known(FieldId::UserTimeHint, Value::Duration(hint))]);
+                    let hint = random.one(&values(FieldId::UserTimeHint));
+                    facts.extend([known(FieldId::UserTimeHint, hint)]);
                 }
                 self.event(EventKind::ActiveWindowChanged, key, facts, at)
             }
@@ -633,6 +638,17 @@ pub fn disguise(
                         event.facts.insert(field, observe(random, field, at));
                     }
                 }
+                // What happens to which window is the same.
+                for field in [
+                    FieldId::WindowKind,
+                    FieldId::MapState,
+                    FieldId::UserTimeHint,
+                ] {
+                    if let Some(observation) = event.facts.get_mut(&field).filter(|_| hidden(field))
+                    {
+                        observation.fact = Fact::Known(random.one(&values(field)));
+                    }
+                }
             }
             Input::Context(facts) if hidden(FieldId::ProjectName) => *facts = project(random, at),
             Input::Bind { project, .. } if hidden(FieldId::BindingProject) => {
@@ -707,6 +723,7 @@ pub fn config(random: &mut Random, program: &Compiled) -> Config {
                 vec![Basic, Title],
                 vec![Basic, Project],
                 vec![Basic],
+                vec![Title],
             ])
             .into_iter()
             .collect(),
@@ -719,9 +736,11 @@ pub fn config(random: &mut Random, program: &Compiled) -> Config {
         request_timeout: random.one(&[SECOND, 1000 * SECOND]),
         settle: random.one(&[0, 0, 100 * MILLISECOND]),
         view: ViewOptions {
-            mapped_only: random.chance(30),
+            mapped_only: random.chance(20),
+            omit_hidden: random.chance(10),
             clients_only: random.chance(10),
-            ..ViewOptions::default()
+            no_override_redirect: random.chance(10),
+            include_frames: random.chance(20),
         },
     }
 }

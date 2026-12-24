@@ -3,28 +3,31 @@
 //! A question only contains what the model may see. But the rules say whether it is put, and
 //! they can look at anything: with `all(window.title="*salary*", wanted): pin;` a question
 //! about `wanted` tells that the title matched. So this works out which fields each question
-//! depends on that way. It looks at the rules alone and takes every condition for one that
-//! may hold or not, so it can name too much but not too little.
+//! depends on that way. It goes by the rules and the view options, not by any window, and
+//! takes every condition for one that may hold or not. So it can name too much but not too
+//! little.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::in_words;
-use crate::core::facts::Sensitivity;
+use super::{ViewOptions, in_words};
+use crate::core::facts::{FieldId, Sensitivity};
 use crate::dsl::v2::check::{
     Basis, Compiled, CompiledAction, CompiledBlock, CompiledQuery, CompiledStmt, NodeId,
 };
 
 /// What to tell the user before the first question, one line for all that give away the same.
-pub fn warnings(program: &Compiled, allowed: &BTreeSet<Sensitivity>) -> Vec<String> {
-    let mut hidden: BTreeMap<Vec<&str>, Vec<String>> = BTreeMap::new();
-    for (name, occasion) in occasions(program, allowed) {
-        let kept_back = occasion.iter().filter(|(_, it)| !allowed.contains(it));
-        let fields: Vec<&str> = kept_back.map(|(field, _)| *field).collect();
+pub fn warnings(
+    program: &Compiled,
+    view: &ViewOptions,
+    allowed: &BTreeSet<Sensitivity>,
+) -> Vec<String> {
+    let mut same: BTreeMap<Vec<&str>, Vec<String>> = BTreeMap::new();
+    for (name, fields) in occasions(program, view, allowed) {
         if !fields.is_empty() {
-            hidden.entry(fields).or_default().push(name);
+            same.entry(fields).or_default().push(name);
         }
     }
-    let lines = hidden.iter().map(|(fields, names)| {
+    let lines = same.iter().map(|(fields, names)| {
         format!(
             "whether the model is asked about {} can depend on {}, which it may not see",
             in_words(names, "and"),
@@ -35,20 +38,26 @@ pub fn warnings(program: &Compiled, allowed: &BTreeSet<Sensitivity>) -> Vec<Stri
 }
 
 /// For each question, by the name of what it is to decide, the fields that make the
-/// difference between putting it and not putting it. The model may see `allowed`.
-pub fn occasions(program: &Compiled, allowed: &BTreeSet<Sensitivity>) -> BTreeMap<String, Basis> {
+/// difference between putting it and not putting it and that the model may not see.
+pub fn occasions(
+    program: &Compiled,
+    view: &ViewOptions,
+    allowed: &BTreeSet<Sensitivity>,
+) -> BTreeMap<String, Vec<&'static str>> {
     let mut survey = Survey {
         allowed,
         needed: BTreeMap::new(),
         asked: BTreeMap::new(),
     };
-    // Filters come first and work together. Of the rules that pin a window, or highlight it,
-    // one is enough. Evidence is gathered whatever else the rules say.
-    let filters = basis(program, |action| *action == CompiledAction::Filter);
+    // Which windows are listed comes first. Then filters work together, and of the rules that
+    // pin a window, or highlight it, one is enough. Evidence is gathered whatever else the
+    // rules say.
+    let mut filters = basis(program, |action| *action == CompiledAction::Filter);
     let mut pins = basis(program, |action| matches!(action, CompiledAction::Pin(_)));
     let mut highlights = basis(program, |action| {
         matches!(action, CompiledAction::Highlight(_))
     });
+    filters.extend(listing(view));
     pins.extend(&filters);
     highlights.extend(&filters);
     for rule in &program.rules {
@@ -60,21 +69,49 @@ pub fn occasions(program: &Compiled, allowed: &BTreeSet<Sensitivity>) -> BTreeMa
         };
         survey.need(rule.uses.nodes.iter().copied(), occasion);
     }
+    // An event sets a block off, unless it is about a frame that nobody wants to see.
+    let mut event = Basis::from([("events", Sensitivity::Basic)]);
+    event.extend(listing(&ViewOptions {
+        include_frames: view.include_frames,
+        ..ViewOptions::default()
+    }));
     for block in &program.blocks {
-        survey.body(block, &block.body, &Basis::new());
+        survey.body(block, &block.body, &event);
     }
     // Decisions come after the ones they use, so going backwards every occasion is known.
+    // What a decision looks at itself is part of it: rules, branches and blocks count that as
+    // their own, and a question that would pass it on to someone who may not see it does not.
     for (id, node) in program.nodes.iter().enumerate().rev() {
-        let Some(mut occasion) = survey.needed.remove(&id) else {
+        let Some(occasion) = survey.needed.remove(&id) else {
             continue;
         };
-        occasion.extend(&node.basis);
         survey.need(node.nodes.iter().copied(), &occasion);
         if let Some(query) = &node.otherwise {
             survey.ask(&node.name, query, &occasion);
         }
     }
-    survey.asked
+    let asked = survey.asked.into_iter().map(|(name, occasion)| {
+        let hidden = occasion.into_iter().filter(|(_, it)| !allowed.contains(it));
+        (name, hidden.map(|(field, _)| field).collect())
+    });
+    asked.collect()
+}
+
+/// What `Engine::left_out` looks at to find the windows to list.
+fn listing(view: &ViewOptions) -> Basis {
+    let looks_at = [
+        (FieldId::WindowKind, !view.include_frames),
+        (FieldId::MapState, view.mapped_only || view.omit_hidden),
+        (FieldId::WmManaged, view.clients_only),
+        (
+            FieldId::OverrideRedirect,
+            view.clients_only || view.no_override_redirect,
+        ),
+    ];
+    let looks_at = looks_at.into_iter().filter(|(_, looks)| *looks);
+    looks_at
+        .map(|(field, _)| (field.name(), field.sensitivity()))
+        .collect()
 }
 
 /// What rules with such actions look at.
@@ -99,11 +136,15 @@ impl Survey<'_> {
     }
 
     fn ask(&mut self, name: &str, query: &CompiledQuery, occasion: &Basis) {
+        let may_see = |groups: &BTreeSet<Sensitivity>| groups.is_subset(self.allowed);
+        // With nothing to go by, no question is put.
+        if !query.inputs.iter().any(|input| may_see(&input.groups)) {
+            return;
+        }
         let asked = self.asked.entry(name.to_string()).or_default();
         asked.extend(occasion);
         // What is kept back is not asked for either.
-        let shown = query.decisions();
-        let shown = shown.filter(|(_, groups)| groups.is_subset(self.allowed));
+        let shown = query.decisions().filter(|(_, groups)| may_see(groups));
         self.need(shown.map(|(id, _)| id), occasion);
     }
 
@@ -141,7 +182,8 @@ mod tests {
             rules.add_text(sheet).unwrap();
         }
         let program = session::compile(&rules).unwrap();
-        warnings(&program, &allowed.iter().copied().collect())
+        let view = ViewOptions::default();
+        warnings(&program, &view, &allowed.iter().copied().collect())
     }
 
     const WANTED: &str =
@@ -161,7 +203,9 @@ mod tests {
         for (rules, names) in [
             ("all(window.title=\"a\", wanted): pin;", "wanted"),
             // Nothing is asked for a window that a filter drops, or for one more reason to pin.
+            ("wanted: pin; window.title=\"a\": filter;", "wanted"),
             ("wanted: highlight; window.title=\"a\": filter;", "wanted"),
+            ("wanted: filter; window.title=\"a\": filter;", "wanted"),
             ("wanted: pin; window.title=\"a\": pin;", "wanted"),
             // A branch can make a question needless, and so can an earlier decision.
             (
@@ -181,6 +225,13 @@ mod tests {
                          when why { pin; } } }",
                 "why",
             ),
+            // What is kept back is not asked for, so nobody hears of `wanted` here.
+            (
+                "decision kept: Bool { when window.title=\"a\" => true; when wanted => false; }
+                 decision last: Bool = decide(\"Last?\", inputs=[kept, wm.class]);
+                 all(window.title=\"a\", last): pin;",
+                "last",
+            ),
         ] {
             assert_eq!(told(rules, &[Basic]), [line(names)], "{rules}");
             assert_eq!(told(rules, &[Basic, Title]), [""; 0], "{rules}");
@@ -190,13 +241,39 @@ mod tests {
             "wanted: pin; window.title=\"a\": highlight;",
             "wanted: save_trace; window.title=\"a\": filter;",
             "on title_changed { when wanted { when window.title=\"a\" { pin; } } }",
-            // What is kept back is not asked for, so nobody hears of `wanted` here.
-            "decision kept: Bool { when window.title=\"a\" => true; when wanted => false; }
-             decision last: Bool = decide(\"Last?\", inputs=[kept, wm.class]);
-             last: pin;",
         ] {
             assert_eq!(told(rules, &[Basic]), [""; 0], "{rules}");
         }
+    }
+
+    #[test]
+    fn which_windows_there_are_is_known_to_nobody_else() {
+        let rules = "version 2; decision work: Bool = decide(\"Work?\", inputs=[window.title]);
+             all(work, wanted): pin;
+             decision wanted: Bool = decide(\"Wanted?\", inputs=[wm.class]);
+             on map { let why = decide(\"Why?\", inputs=[window.title]); }";
+        let mut sheet = RuleSet::default();
+        sheet.add_text(rules).unwrap();
+        let program = session::compile(&sheet).unwrap();
+        let fields = |view: ViewOptions| {
+            let occasions = occasions(&program, &view, &[Title].into());
+            let fields = occasions.into_iter();
+            let fields = fields.map(|(name, fields)| format!("{name}: {}", fields.join(" ")));
+            fields.collect::<Vec<_>>()
+        };
+        // Nobody is asked about `wanted`, for lack of anything to show.
+        assert_eq!(
+            fields(ViewOptions::default()),
+            ["why: events window.kind", "work: window.kind"]
+        );
+        let view = ViewOptions {
+            mapped_only: true,
+            clients_only: true,
+            include_frames: true,
+            ..ViewOptions::default()
+        };
+        let work = "work: attrs.map_state attrs.override_redirect wm.managed";
+        assert_eq!(fields(view), ["why: events", work]);
     }
 
     #[test]

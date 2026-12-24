@@ -998,6 +998,24 @@ fn questions_wait_for_the_ones_they_build_on() {
 }
 
 #[test]
+fn a_model_hears_why_a_property_is_missing_but_not_why_a_decision_is() {
+    let rules = "decision first: Bool { when wm.class=\"a\" => true; }
+         decision wanted: Bool = decide(\"wanted\", inputs=[window.title, wm.class, first]);
+         wanted: pin;";
+    let mut sim = Sim::with_model(rules);
+    sim.happens(0, EventKind::Create, window(1, 1), &ordinary("?"));
+    let request = sim.requests().pop().unwrap();
+    let missing = request.inputs.into_iter().map(|input| match input.content {
+        Content::Fact(Fact::Missing(reason)) => Some(reason),
+        _ => None,
+    });
+    assert_eq!(
+        missing.collect::<Vec<_>>(),
+        [None, Some(Reason::NotSet), Some(Reason::Undecided)]
+    );
+}
+
+#[test]
 fn the_provider_only_sees_what_it_may() {
     let rules = format!(
         "{ROLE} decision secret: Bool {{ when window.title=\"secret*\" => true; }}

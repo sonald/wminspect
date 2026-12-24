@@ -608,7 +608,7 @@ The rules alone say what is asked. A record only says what an answer is good for
 
 A decision among the inputs of another question is passed on with its value, or as `undecided` if it has none, without the reason. The value can give away whatever its `requires` and its branches look at. So if the service may not see all of that, the decision is left out, whichever branch holds. In the same way `window.mentions_project` needs both `title` and `project`.
 
-Being asked tells a service something, too. With `all(window.title="*salary*", wanted): pin;` a question about `wanted` says that the title matched, even if it contains nothing but the class of the window. Where rules can make a question depend on something the service may not see, wminspect says so before it asks:
+Being asked tells a service something, too. With `all(window.title="*salary*", wanted): pin;` a question about `wanted` says that the title matched, even if it contains nothing but the class of the window. Where rules, or options that leave windows out, can make a question depend on something the service may not see, wminspect says so before it asks:
 
 ```
 whether the model is asked about wanted can depend on window.title, which it may not see

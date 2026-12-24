@@ -140,7 +140,7 @@ pub fn run(mut options: Options) -> Result<(), String> {
     let by_hand = by_hand(&snapshot, &options.binds, &options.pins)?;
     let program = state.engine.program().clone();
     if let Some(model) = &options.config.model {
-        for line in disclosure::warnings(&program, &model.allowed) {
+        for line in disclosure::warnings(&program, &options.config.view, &model.allowed) {
             eprintln!("{line}");
         }
     }
