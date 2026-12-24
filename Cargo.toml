@@ -1,6 +1,6 @@
 [package]
 name = "wminspect"
-version = "0.5.1"
+version = "0.6.0"
 authors = ["Sian Cao <yinshuiboy@gmail.com>"]
 edition = "2024"
 rust-version = "1.91"

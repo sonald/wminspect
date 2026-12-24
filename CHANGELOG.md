@@ -1,4 +1,4 @@
-##  0.6.0 (unreleased)
+##  0.6.0 (2026-12-24)
 
 #### Meaning of Version 2 Rules
 
