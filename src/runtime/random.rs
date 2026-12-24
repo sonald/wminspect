@@ -524,6 +524,14 @@ impl World {
         self.event(kind, Some(key), facts, at)
     }
 
+    /// A window changes its size, or reports the one it has.
+    pub fn resize(&mut self, random: &mut Random, window: WindowKey, at: Micros) -> Input {
+        let width = random.one(&values(FieldId::GeomWidth));
+        let width = Observation::known(width, "test", at);
+        let facts = Facts::from([(FieldId::GeomWidth, width)]);
+        self.event(EventKind::Configure, Some(window), facts, at)
+    }
+
     /// Something that can happen now.
     pub fn next(&mut self, random: &mut Random, at: Micros) -> Input {
         if self.windows.is_empty() {
@@ -542,11 +550,7 @@ impl World {
                 let facts = Facts::from([known(FieldId::WindowTitle, title)]);
                 self.event(EventKind::TitleChanged, Some(key), facts, at)
             }
-            5 | 6 => {
-                let width = random.one(&values(FieldId::GeomWidth));
-                let facts = Facts::from([known(FieldId::GeomWidth, width)]);
-                self.event(EventKind::Configure, Some(key), facts, at)
-            }
+            5 | 6 => self.resize(random, key, at),
             7 | 8 => {
                 let field = random.one(&PROPERTIES);
                 let facts = Facts::from([(field, observe(random, field, at))]);

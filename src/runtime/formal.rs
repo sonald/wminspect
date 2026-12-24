@@ -664,16 +664,25 @@ fn block_case(out: &mut Out, seed: u64) {
     let mut witness = Engine::new(program.clone(), Config::default());
     let mut world = World::default();
     let mut now = 0;
+    // Often two events are exactly as far apart as a condition looks back.
+    let is_even = random.chance(50);
+    let pause = |random: &mut Random| match is_even {
+        true => random.below(4) * 50 * MILLISECOND,
+        false => random.below(120) * MILLISECOND,
+    };
     engine.step(now, vec![Input::Observing]);
     for _ in 0..30 {
         let mut inputs = Vec::new();
         for _ in 0..1 + random.below(3) {
-            now += random.below(120) * MILLISECOND;
-            inputs.push(world.next(&mut random, now));
+            now += pause(&mut random);
+            inputs.push(match world.windows.last() {
+                Some(&window) if random.chance(40) => world.resize(&mut random, window, now),
+                _ => world.next(&mut random, now),
+            });
         }
         // Reading what a window looks like takes a while. What happens meanwhile is handed
         // over later, but has its own time.
-        let then = now + random.below(120) * MILLISECOND;
+        let then = now + pause(&mut random);
         let effects = engine.step(then, inputs.clone());
         let acts = |id: EventId| {
             let is_this = |effect: &Effect| matches!(effect, Effect::Act(it) if it.event == id);
