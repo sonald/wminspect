@@ -11,6 +11,8 @@ documentation = "https://docs.rs/wminspect"
 readme = "README.md"
 keywords = ["x11", "window-manager", "inspection", "desktop", "linux"]
 categories = ["gui", "development-tools", "command-line-utilities"]
+# Only of use in the repository.
+exclude = ["/.claude", "/.github", "/evals", "/formal"]
 
 [dependencies]
 clap = "4.6"

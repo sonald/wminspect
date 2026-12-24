@@ -49,6 +49,46 @@ jobs:
     - name: Build release
       run: cargo build --release --verbose
 
+  # What the rules mean is proven in Lean, about a model of the engine, and the engine has to do
+  # what the model says.
+  formal:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Install Rust
+      uses: actions-rs/toolchain@v1
+      with:
+        profile: minimal
+        toolchain: stable
+        override: true
+    
+    - name: Install Lean
+      run: |
+        curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+    
+    - name: Check the proofs
+      run: lake build
+      working-directory: formal
+    
+    - name: Compare the engine with the model
+      run: formal/compare.sh
+      env:
+        WMINSPECT_PROGRAMS: 5000
+    
+    - name: Try the laws with many programs and in every order
+      run: cargo test --release --lib laws
+      env:
+        WMINSPECT_PROGRAMS: 10000
+        WMINSPECT_TURNS: 9
+    
+    - name: Compare what is kept up to date with a fresh start
+      run: cargo test --release --lib random_programs
+      env:
+        WMINSPECT_PROGRAMS: 10000
+
   coverage:
     runs-on: ubuntu-latest
     
