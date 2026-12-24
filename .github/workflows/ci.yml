@@ -69,8 +69,9 @@ jobs:
         curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
         echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
     
+    # A step that has been skipped is a warning.
     - name: Check the proofs
-      run: lake build
+      run: lake build --wfail
       working-directory: formal
     
     - name: Compare the engine with the model
