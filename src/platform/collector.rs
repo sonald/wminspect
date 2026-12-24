@@ -97,6 +97,18 @@ impl Properties {
         let (_, reply) = self.0.iter().find(|(name, _)| *name == atom)?;
         (reply.type_ != x11rb::NONE).then_some(reply)
     }
+
+    /// What a property says. It may be there and say that there is nothing, or be no `what`.
+    fn read<T>(
+        &self,
+        atom: u32,
+        what: &str,
+        decode: impl FnOnce(&GetPropertyReply) -> Option<Option<T>>,
+    ) -> Result<T, Reason> {
+        let reply = self.get(atom).ok_or(Reason::NotSet)?;
+        let malformed = || Reason::Unreadable(format!("not {what}"));
+        decode(reply).ok_or_else(malformed)?.ok_or(Reason::NotSet)
+    }
 }
 
 struct Shape {
@@ -291,16 +303,16 @@ impl Collector {
             xid: window,
             generation: *generation,
         };
-        let frame = match kind {
+        let top = match kind {
             // A window created below the root has no frame yet.
-            EventKind::Create => None,
-            _ => self.x.top_level(window).filter(|&top| top != window),
+            EventKind::Create => Some(window),
+            _ => self.x.top_level(window),
         };
         let tracked = Tracked {
             key,
             facts,
-            top_level: frame.is_none(),
-            frame,
+            top_level: top == Some(window),
+            frame: top.filter(|&top| top != window),
             mapped: shape
                 .as_ref()
                 .is_some_and(|shape| shape.map_state != xproto::MapState::UNMAPPED),
@@ -446,60 +458,75 @@ impl Collector {
         put(FieldId::WmInstance, instance, "WM_CLASS");
         put(FieldId::WmClass, class, "WM_CLASS");
 
-        let transient_for = properties
-            .get(AtomEnum::WM_TRANSIENT_FOR.into())
-            .and_then(|reply| reply.value32()?.next())
-            .filter(|&window| window != x11rb::NONE);
+        let transient_for = properties.read(
+            AtomEnum::WM_TRANSIENT_FOR.into(),
+            "a window id",
+            |reply| match reply.value32()?.next() {
+                None | Some(x11rb::NONE) => Some(None),
+                window => Some(window),
+            },
+        );
         put(
             FieldId::WmTransientFor,
-            known_or_unset(transient_for.map(Value::Id)),
+            fact(transient_for.clone().map(Value::Id)),
             "WM_TRANSIENT_FOR",
         );
 
-        let hints = match properties.get(AtomEnum::WM_NORMAL_HINTS.into()) {
-            None => Fact::Missing(Reason::NotSet),
-            Some(reply) => match WmSizeHints::from_reply(reply) {
-                Ok(Some(hints)) => known_or_unset(size_limits(&hints).map(Value::Str)),
-                _ => Fact::Missing(Reason::Unreadable("not size hints".into())),
-            },
-        };
-        put(FieldId::WmSizeHints, hints, "WM_NORMAL_HINTS");
-
-        let types = properties
-            .get(atoms._NET_WM_WINDOW_TYPE)
-            .map(|reply| self.x.atom_names(reply, "_NET_WM_WINDOW_TYPE_"));
-        // Applications list types in order of preference and may start with private ones.
-        let declared = types
-            .iter()
-            .flatten()
-            .find(|name| WINDOW_TYPES.contains(&name.as_str()));
-        let (wm_type, type_source, source) = match declared {
-            Some(name) => (name.as_str(), "explicit", "_NET_WM_WINDOW_TYPE"),
-            // The defaults EWMH prescribes.
-            None if override_redirect => ("NORMAL", "inferred", "EWMH default, override-redirect"),
-            None if transient_for.is_some() => ("DIALOG", "inferred", "EWMH default, transient"),
-            None => ("NORMAL", "inferred", "EWMH default"),
-        };
-        put(FieldId::WmType, Fact::Known(Value::sym(wm_type)), source);
+        let hints = AtomEnum::WM_NORMAL_HINTS.into();
+        let limits = properties.read(hints, "size hints", |reply| {
+            Some(size_limits(&WmSizeHints::from_reply(reply).ok()??))
+        });
         put(
-            FieldId::WmTypeSource,
-            Fact::Known(Value::sym(type_source)),
-            source,
+            FieldId::WmSizeHints,
+            fact(limits.map(Value::Str)),
+            "WM_NORMAL_HINTS",
         );
+
+        let types = properties.read(atoms._NET_WM_WINDOW_TYPE, "atoms", |reply| {
+            Some(Some(self.x.atom_names(reply, "_NET_WM_WINDOW_TYPE_")?))
+        });
+        // Applications list types in order of preference and may start with private ones.
+        let declared = match &types {
+            Ok(types) => Ok(types
+                .iter()
+                .find(|name| WINDOW_TYPES.contains(&name.as_str()))),
+            Err(Reason::NotSet) => Ok(None),
+            Err(reason) => Err(reason),
+        };
+        let sym = |name: &str| Fact::Known(Value::sym(name));
+        let unknown = |reason: &Reason| Fact::Missing(reason.clone());
+        let (wm_type, type_source, source) = match (declared, &transient_for) {
+            (Ok(Some(name)), _) => (sym(name), sym("explicit"), "_NET_WM_WINDOW_TYPE"),
+            (Err(reason), _) => (unknown(reason), unknown(reason), "_NET_WM_WINDOW_TYPE"),
+            // The defaults EWMH prescribes.
+            (Ok(None), _) if override_redirect => (
+                sym("NORMAL"),
+                sym("inferred"),
+                "EWMH default, override-redirect",
+            ),
+            (Ok(None), Ok(_)) => (sym("DIALOG"), sym("inferred"), "EWMH default, transient"),
+            (Ok(None), Err(Reason::NotSet)) => (sym("NORMAL"), sym("inferred"), "EWMH default"),
+            (Ok(None), Err(reason)) => (unknown(reason), sym("inferred"), "WM_TRANSIENT_FOR"),
+        };
+        put(FieldId::WmType, wm_type, source);
+        put(FieldId::WmTypeSource, type_source, source);
         put(
             FieldId::WmTypes,
-            known_or_unset(types.map(Value::Set)),
+            fact(types.map(Value::Set)),
             "_NET_WM_WINDOW_TYPE",
         );
 
+        let states = properties.read(atoms._NET_WM_STATE, "atoms", |reply| {
+            Some(Some(self.x.atom_names(reply, "_NET_WM_STATE_")?))
+        });
         // No property means no state, by definition.
-        let (states, source) = match properties.get(atoms._NET_WM_STATE) {
-            Some(reply) => (self.x.atom_names(reply, "_NET_WM_STATE_"), "_NET_WM_STATE"),
-            None => (Vec::new(), "_NET_WM_STATE is not set"),
+        let (states, source) = match states {
+            Err(Reason::NotSet) => (Ok(Vec::new()), "_NET_WM_STATE is not set"),
+            states => (states, "_NET_WM_STATE"),
         };
-        let modal = states.iter().any(|state| state == "MODAL");
-        put(FieldId::WmModal, Fact::Known(Value::Bool(modal)), source);
-        put(FieldId::WmState, Fact::Known(Value::Set(states)), source);
+        let modal = |states: Vec<String>| Value::Bool(states.iter().any(|it| it == "MODAL"));
+        put(FieldId::WmModal, fact(states.clone().map(modal)), source);
+        put(FieldId::WmState, fact(states.map(Value::Set)), source);
 
         for (field, atom, source) in [
             (
@@ -518,20 +545,17 @@ impl Collector {
                 "WM_CLIENT_MACHINE",
             ),
         ] {
-            let text = properties
-                .get(atom)
-                .and_then(|reply| self.x.decode_text(reply))
-                .filter(|text| !text.is_empty());
-            put(field, known_or_unset(text.map(Value::Str)), source);
+            let text = properties.read(atom, "a text property", |reply| {
+                let text = self.x.decode_text(reply)?;
+                Some(Some(text).filter(|text| !text.is_empty()))
+            });
+            put(field, fact(text.map(Value::Str)), source);
         }
-        let pid = properties
-            .get(atoms._NET_WM_PID)
-            .and_then(|reply| reply.value32()?.next());
-        put(
-            FieldId::WmPid,
-            known_or_unset(pid.map(|pid| Value::Int(pid.into()))),
-            "_NET_WM_PID",
-        );
+        let pid = properties.read(atoms._NET_WM_PID, "a number", |reply| {
+            Some(Some(reply.value32()?.next()?))
+        });
+        let pid = pid.map(|pid| Value::Int(pid.into()));
+        put(FieldId::WmPid, fact(pid), "_NET_WM_PID");
         facts
     }
 
@@ -592,7 +616,8 @@ impl Collector {
         };
         let frame = match tracked.frame {
             Some(frame) => Observation::known(Value::Id(frame), "window tree", at),
-            None => Observation::missing(Reason::NotSet, "window tree", at),
+            None if tracked.top_level => Observation::missing(Reason::NotSet, "window tree", at),
+            None => Observation::missing(Reason::Unconfirmed, "window tree", at),
         };
         Facts::from([
             (FieldId::WindowKind, kind),
@@ -925,7 +950,8 @@ impl Collector {
             match window {
                 Some(id) => Observation::known(Value::Id(id), source, at),
                 None if supported => Observation::missing(Reason::NotSet, "no active window", at),
-                None => Observation::missing(Reason::NotSet, source, at),
+                // There may be one. The window manager does not say.
+                None => Observation::missing(Reason::Unconfirmed, source, at),
             },
         );
         if let Some(window) = window {
@@ -944,17 +970,18 @@ impl Collector {
     fn user_time(&self, window: u32, activated: Option<u32>, at: Micros) -> Observation {
         let source = "_NET_WM_USER_TIME";
         let atoms = &self.x.atoms;
-        let time = |window| {
+        let names = [atoms._NET_WM_USER_TIME, atoms._NET_WM_USER_TIME_WINDOW];
+        let Some(properties) = self.fetch(window, &names) else {
+            return Observation::missing(Reason::SnapshotUnavailable, source, at);
+        };
+        let number = |atom| properties.get(atom)?.value32()?.next();
+        let helper = || {
+            let window = number(atoms._NET_WM_USER_TIME_WINDOW)?;
             let times = self.x.property_u32s(window, atoms._NET_WM_USER_TIME)?;
             times.first().copied()
         };
-        let helper = || {
-            let windows = self
-                .x
-                .property_u32s(window, atoms._NET_WM_USER_TIME_WINDOW)?;
-            time(*windows.first()?)
-        };
-        let Some(input) = time(window).or_else(helper).filter(|&time| time != 0) else {
+        let time = number(atoms._NET_WM_USER_TIME).or_else(helper);
+        let Some(input) = time.filter(|&time| time != 0) else {
             return Observation::missing(Reason::NotSet, source, at);
         };
         let Some(activated) = activated else {
@@ -975,8 +1002,8 @@ impl Collector {
     }
 }
 
-fn known_or_unset(value: Option<Value>) -> Fact {
-    value.map_or(Fact::Missing(Reason::NotSet), Fact::Known)
+fn fact(value: Result<Value, Reason>) -> Fact {
+    value.map_or_else(Fact::Missing, Fact::Known)
 }
 
 /// The limits a client puts on its size, such as `min 80x24, step 8x16`. What it says about

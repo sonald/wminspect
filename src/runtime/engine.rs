@@ -497,13 +497,14 @@ impl Engine {
         if let Some(window) = event.window.and_then(|key| self.windows.get_mut(&key)) {
             window.note(event);
         }
-        let nothing = Observation::missing(Reason::NotSet, "no active window", event.at);
         let mut facts = event.facts.clone();
-        for field in [FieldId::ActiveId, FieldId::UserTimeHint] {
-            facts.entry(field).or_insert_with(|| nothing.clone());
-        }
+        let nothing = || Observation::missing(Reason::NotSet, "no active window", event.at);
+        let active = facts.entry(FieldId::ActiveId).or_insert_with(nothing);
+        let nothing = about_none(active, event.at);
+        facts.entry(FieldId::UserTimeHint).or_insert(nothing);
         let mut changed = merge_facts(&mut self.session, &facts);
         let previous = self.previous().map(|(_, facts)| facts);
+        let unseen = Observation::missing(Reason::NotObserved, "no earlier window", event.at);
         let facts = Facts::from(
             [
                 (FieldId::PreviousActiveId, FieldId::WindowId),
@@ -512,8 +513,7 @@ impl Engine {
             ]
             .map(|(field, from)| {
                 let fact = previous.and_then(|facts| facts.get(&from)).cloned();
-                let none = || Observation::missing(Reason::NotSet, "no earlier window", event.at);
-                (field, fact.unwrap_or_else(none))
+                (field, fact.unwrap_or_else(|| unseen.clone()))
             }),
         );
         changed = changed.union(merge_facts(&mut self.session, &facts));
@@ -531,15 +531,19 @@ impl Engine {
 
     /// Keep `session.active` in step with the window it is about.
     fn describe_active(&mut self, at: Micros) {
-        let facts = self.active.and_then(|key| self.windows.get(&key));
+        let window = self.active.and_then(|key| self.windows.get(&key));
+        let active = self.session.get(&FieldId::ActiveId);
         let facts = Facts::from(
             [
                 (FieldId::ActiveTitle, FieldId::WindowTitle),
                 (FieldId::ActiveApp, FieldId::AppId),
             ]
             .map(|(field, from)| {
-                let fact = facts.and_then(|window| window.facts.get(&from)).cloned();
-                let none = || Observation::missing(Reason::NotSet, "no active window", at);
+                let fact = window.and_then(|window| window.facts.get(&from)).cloned();
+                let none = || match active {
+                    Some(active) => about_none(active, at),
+                    None => Observation::missing(Reason::NotObserved, ACTIVE, at),
+                };
                 (field, fact.unwrap_or_else(none))
             }),
         );
@@ -952,7 +956,7 @@ impl Engine {
         let title = window.facts.get(&FieldId::WindowTitle);
         Row {
             window: window.key,
-            title: title.map_or(Fact::Missing(Reason::NotSet), |title| title.fact.clone()),
+            title: title.map_or(Fact::Missing(Reason::NotObserved), |it| it.fact.clone()),
             geometry: geometry(),
             map_state: window.symbol(FieldId::MapState).map(str::to_string),
             override_redirect: window.holds(FieldId::OverrideRedirect),
@@ -1077,6 +1081,17 @@ impl Engine {
             times.retain(|at| *at >= keep);
             !times.is_empty()
         });
+    }
+}
+
+const ACTIVE: &str = "the active window";
+
+/// What there is to say about an active window without any facts: that there is none, or that
+/// nobody knows.
+fn about_none(active: &Observation, at: Micros) -> Observation {
+    match active.fact {
+        Fact::Missing(_) => active.clone(),
+        Fact::Known(_) => Observation::missing(Reason::NotObserved, ACTIVE, at),
     }
 }
 

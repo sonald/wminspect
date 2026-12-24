@@ -100,13 +100,23 @@ impl Sim {
         values: &[(FieldId, Value)],
     ) -> WindowEvent {
         self.events += 1;
+        let mut facts = facts(values, at);
+        if matches!(kind, EventKind::Create | EventKind::Present) {
+            // A new window comes with a word about each of its properties.
+            for field in FieldId::ALL.iter().copied() {
+                if field.scope() == Scope::Window && field != FieldId::BindingProject {
+                    let nothing = || Observation::missing(Reason::NotSet, "test", at);
+                    facts.entry(field).or_insert_with(nothing);
+                }
+            }
+        }
         WindowEvent {
             id: self.events,
             at,
             server_time: None,
             kind,
             window: Some(window),
-            facts: facts(values, at),
+            facts,
             stacking: None,
         }
     }
@@ -393,6 +403,7 @@ fn a_branch_that_cannot_be_judged_hides_no_window() {
         let mut sim = Sim::new(&format!("{rules} {filter}"), Config::default());
         let key = window(1, 1);
         let mut event = sim.event(0, EventKind::Create, key, &ordinary("w"));
+        event.facts.remove(&FieldId::WmModal);
         event.facts.extend(modal.map(|it| (FieldId::WmModal, it)));
         sim.step(0, vec![Input::Event(event)]);
         (sim.row(key), sim.engine.explain(key).unwrap().to_string())
@@ -424,11 +435,67 @@ fn a_branch_that_cannot_be_judged_hides_no_window() {
     assert_eq!(row.unwrap().undecided.len(), 1);
 
     // Without the property the window is certainly not modal.
-    for modal in [None, missing(Reason::NotSet)] {
-        let (row, why) = run("kind=dialog: filter;", modal);
-        assert!(row.is_none());
-        assert!(why.contains("branch 1 skipped: wm.modal not_set"), "{why}");
-    }
+    let (row, why) = run("kind=dialog: filter;", missing(Reason::NotSet));
+    assert!(row.is_none());
+    assert!(why.contains("branch 1 skipped: wm.modal not_set"), "{why}");
+    // That nobody has said anything about it means nothing.
+    let (row, why) = run("kind=dialog: filter;", None);
+    assert_eq!(row.unwrap().undecided.len(), 1);
+    assert!(why.contains("branch 1 may give dialog: wm.modal not_observed"));
+}
+
+/// That something is not there is a claim like any other. Where nobody can tell, the reason
+/// says so.
+#[test]
+fn what_nobody_has_seen_is_not_taken_for_missing() {
+    use EventKind::*;
+    let key = window(1, 1);
+    let to = |id| Observation::known(Value::Id(id), "test", 0);
+    let nowhere = |reason| Observation::missing(reason, "test", 0);
+    let why = |rule: &str, switches: &[(Option<WindowKey>, Observation)]| {
+        let mut sim = Sim::new(rule, Config::default());
+        sim.happens(0, Create, key, &ordinary("w"));
+        for (at, (window, active)) in (1..).zip(switches) {
+            let mut event = sim.event(at, ActiveWindowChanged, key, &[]);
+            event.window = *window;
+            event.facts.insert(FieldId::ActiveId, active.clone());
+            sim.step(at, vec![Input::Event(event)]);
+        }
+        let acts = sim.actions().len();
+        let undecided = sim.row(key).unwrap().undecided;
+        (
+            undecided
+                .first()
+                .map_or(String::new(), |it| it.causes.join(", ")),
+            acts,
+        )
+    };
+    let active = |switches| why("session.active.title=\"x\": filter;", switches).0;
+    assert_eq!(active(&[]), "session.active.title not_observed");
+    let away = [(None, nowhere(Reason::NotSet))];
+    assert_eq!(active(&away), "session.active.title not_set");
+    // The window manager does not say which window is active, or it was gone at once.
+    let silent = [(None, nowhere(Reason::Unconfirmed))];
+    assert_eq!(active(&silent), "session.active.title unconfirmed");
+    let gone = [(None, to(7))];
+    assert_eq!(active(&gone), "session.active.title not_observed");
+    // Another window may have been active before anybody looked.
+    let before = "session.previous_active.title=\"x\": filter;";
+    let first = [(Some(key), to(1))];
+    assert_eq!(
+        why(before, &first).0,
+        "session.previous_active.title not_observed"
+    );
+
+    // An event block knows no more about windows that nobody has seen or that do not exist.
+    let block = |condition: &str, switches| {
+        let rule = "on active_window_changed { when IT { highlight(window); } }";
+        why(&rule.replace("IT", condition), switches).1
+    };
+    assert_eq!(block("events.last(1s).count()=2", &first), 1);
+    assert_eq!(block("events.of(previous).last(1s).count()=0", &first), 0);
+    assert_eq!(block("events.of(current).last(1s).count()=0", &away), 0);
+    assert_eq!(block("session.observed_for>0ms", &away), 0);
 }
 
 /// The reference shows an example with what `--explain` says about it.
@@ -1237,7 +1304,7 @@ fn a_stolen_focus_leaves_evidence() {
     assert_eq!(highlight.kind, ActionKind::Highlight);
     assert_eq!(highlight.title, Some(Value::str("Updater")));
     assert_eq!(highlight.previous.unwrap().1, Some(Value::str("Editor")));
-    let gap = "session.user_time_hint: not_set".to_string();
+    let gap = "session.user_time_hint: not_observed".to_string();
     assert!(highlight.gaps.contains(&gap), "{:?}", highlight.gaps);
     // The stretch is anchored at the switch, and complete one second after it.
     assert_eq!(sim.engine.next_wake(), Some(steal + SECOND));

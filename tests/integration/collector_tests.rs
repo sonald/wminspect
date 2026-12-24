@@ -187,7 +187,11 @@ fn properties_that_are_missing_or_broken_say_so() {
             .change_property8(PropMode::REPLACE, window, name, string, class)
             .unwrap();
     }
-    client.set_text(broken, "_NET_WM_WINDOW_TYPE", "TEXT");
+    for name in ["_NET_WM_WINDOW_TYPE", "_NET_WM_STATE", "_NET_WM_PID"] {
+        client.set_text(broken, name, "TEXT");
+    }
+    let astray = client.open(&WindowSpec::default());
+    client.set_text(astray, "WM_TRANSIENT_FOR", "TEXT");
     let transient = client.open(&WindowSpec {
         transient_for: Some(plain),
         ..Default::default()
@@ -229,7 +233,25 @@ fn properties_that_are_missing_or_broken_say_so() {
         format!("{} {}", of(FieldId::WmType), of(FieldId::WmTypeSource))
     };
     assert_eq!(declared(plain), "NORMAL inferred");
-    assert_eq!(declared(broken), "NORMAL inferred");
+    let not_atoms = "?unreadable(not atoms)";
+    let not_a_window = "?unreadable(not a window id)";
+    assert_eq!(declared(broken), format!("{not_atoms} {not_atoms}"));
+    for (id, field, value) in [
+        (broken, FieldId::WmTypes, not_atoms),
+        (broken, FieldId::WmState, not_atoms),
+        (broken, FieldId::WmModal, not_atoms),
+        (broken, FieldId::WmPid, "?unreadable(not a number)"),
+        (astray, FieldId::WmTransientFor, not_a_window),
+        // Whether it is a dialog depends on what cannot be read.
+        (astray, FieldId::WmType, not_a_window),
+        (plain, FieldId::WmTypes, "?not_set"),
+        (plain, FieldId::WmState, "[]"),
+        (plain, FieldId::WmModal, "false"),
+        (plain, FieldId::WmPid, "?not_set"),
+        (plain, FieldId::WmTransientFor, "?not_set"),
+    ] {
+        assert_eq!(seen.value(id, field), value, "{field:?}");
+    }
     assert_eq!(declared(transient), "DIALOG inferred");
     assert_eq!(declared(popup), "NORMAL inferred");
     assert_eq!(declared(private_type), "UTILITY explicit");

@@ -12,8 +12,9 @@ const SOURCE: &str = "window.title, context.project";
 
 #[derive(Default)]
 pub struct Mentions {
-    /// The project's name and aliases, in lower case.
-    names: Vec<String>,
+    /// The project's name and aliases, in lower case. `None` as long as the user has said
+    /// nothing about the task.
+    names: Option<Vec<String>>,
     titles: BTreeMap<WindowKey, Fact>,
 }
 
@@ -46,7 +47,8 @@ impl Mentions {
             *name = name.trim().to_lowercase();
         });
         names.retain(|name| !name.is_empty());
-        let before = std::mem::replace(&mut self.names, names);
+        let given = context.values().any(|it| it.value().is_some());
+        let before = std::mem::replace(&mut self.names, given.then_some(names));
         let old = Mentions {
             names: before,
             titles: BTreeMap::new(),
@@ -69,17 +71,17 @@ impl Mentions {
     }
 
     fn verdict(&self, title: &Fact, at: Micros) -> Observation {
-        if self.names.is_empty() {
-            let reason = Reason::MissingContext("context.project".to_string());
-            return Observation::missing(reason, SOURCE, at);
-        }
-        match title {
-            Fact::Known(title) => {
+        let missing = |reason| Observation::missing(reason, SOURCE, at);
+        match (&self.names, title) {
+            (None, _) => missing(Reason::MissingContext("context.project".to_string())),
+            // There is a task, but no project with a name to look for.
+            (Some(names), _) if names.is_empty() => missing(Reason::NotSet),
+            (Some(names), Fact::Known(title)) => {
                 let title = title.as_str().unwrap_or_default().to_lowercase();
-                let named = self.names.iter().any(|name| names(&title, name));
+                let named = names.iter().any(|name| is_named(&title, name));
                 Observation::known(Value::Bool(named), SOURCE, at)
             }
-            Fact::Missing(reason) => Observation::missing(reason.clone(), SOURCE, at),
+            (_, Fact::Missing(reason)) => missing(reason.clone()),
         }
     }
 }
@@ -87,7 +89,7 @@ impl Mentions {
 /// Does `name` stand in `title` as a word of its own? `tide` is not in `tidepool`, but it is
 /// in `tide-core`, `~/tide/src` and `项目tide笔记`: only letters of scripts with cases, which
 /// are the ones that put spaces between words, and digits continue a word.
-fn names(title: &str, name: &str) -> bool {
+fn is_named(title: &str, name: &str) -> bool {
     let joins = |c: char| c.is_numeric() || c.is_lowercase() || c.is_uppercase();
     let (first, last) = (name.chars().next(), name.chars().next_back());
     title.match_indices(name).any(|(start, _)| {
@@ -197,5 +199,10 @@ mod tests {
         assert_eq!(changes(project("tide", &["reef", "atoll"])), []);
         let gone = changes(Facts::new());
         assert!(gone.len() == 3 && gone.iter().all(|(_, fact)| *fact == missing));
+        // No title can name a project that has no name.
+        let goal = Observation::known(Value::str("find the leak"), "test", 0);
+        let nameless = changes(Facts::from([(FieldId::ProjectGoal, goal)]));
+        let nothing = Fact::Missing(Reason::NotSet);
+        assert!(nameless.len() == 3 && nameless.iter().all(|(_, fact)| *fact == nothing));
     }
 }

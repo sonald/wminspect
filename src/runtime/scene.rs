@@ -225,47 +225,62 @@ impl Scene<'_> {
     fn read(&self, what: &Ref, reads: &mut Reads) -> Result<Value, Why> {
         let since = |from: Option<Micros>| match from {
             Some(from) => Ok(Value::Duration(self.now().saturating_sub(from))),
-            None => Err(Why::Missing(Reason::NotObserved)),
+            None => Err(Reason::NotObserved),
         };
-        match what {
-            Ref::Field(field) => {
+        let value = match what {
+            Ref::Node(_) | Ref::Let(_) => {
+                return self.standing(what, reads).unwrap().result.clone();
+            }
+            Ref::Field(field) | Ref::At(Moment::Window, field) => {
                 reads.fields.insert(*field);
                 reads.groups.insert(field.sensitivity());
-                match field {
-                    FieldId::ObservedFor => since(Some(self.times.first_seen)),
-                    FieldId::MappedFor => match self.times.mapped {
-                        Mapped::No => Err(Why::Missing(Reason::NotSet)),
-                        Mapped::Since(at) => since(Some(at)),
-                        Mapped::Before => since(None),
-                    },
-                    field => match field.scope() {
-                        Scope::Window => lookup(self.facts, *field),
-                        Scope::Session => lookup(self.session, *field),
-                        Scope::Context => lookup(self.context, *field),
-                    },
-                }
+                let facts = match field.scope() {
+                    Scope::Window => self.about(Moment::Window),
+                    Scope::Session => Ok(self.session),
+                    Scope::Context => Ok(self.context),
+                };
+                facts.and_then(|facts| match (field, self.times.mapped) {
+                    (FieldId::ObservedFor, _) => since(Some(self.times.first_seen)),
+                    (FieldId::MappedFor, Mapped::No) => Err(Reason::NotSet),
+                    (FieldId::MappedFor, Mapped::Since(at)) => since(Some(at)),
+                    (FieldId::MappedFor, Mapped::Before) => since(None),
+                    _ => lookup(facts, *field),
+                })
             }
-            Ref::At(Moment::Window, field) => self.read(&Ref::Field(*field), reads),
             Ref::At(Moment::Previous, field) => {
                 reads.groups.insert(field.sensitivity());
-                match self.previous {
-                    Some((_, facts)) => lookup(facts, *field),
-                    None => Err(Why::Missing(Reason::NotSet)),
-                }
+                let facts = self.about(Moment::Previous);
+                facts.and_then(|facts| lookup(facts, *field))
             }
             Ref::Lifetime => {
                 reads.groups.insert(Sensitivity::Basic);
-                since(self.times.created)
+                let window = self.about(Moment::Window);
+                window.and_then(|_| since(self.times.created))
             }
-            Ref::Node(_) | Ref::Let(_) => self.standing(what, reads).unwrap().result.clone(),
             Ref::Measure(measure, query) => {
                 reads.events = true;
                 reads.groups.insert(Sensitivity::Basic);
                 let window = self.window_of(query);
                 let (number, expires) = self.history.measure(*measure, query, window, self.reach);
                 reads.wake_at(expires);
-                number.map(Value::Int).map_err(Why::Missing)
+                let about = query.of.map(|moment| self.about(moment)).transpose();
+                about.and(number).map(Value::Int)
             }
+        };
+        value.map_err(Why::Missing)
+    }
+
+    /// The window of a moment, or why there is none.
+    fn about(&self, moment: Moment) -> Result<&Facts, Reason> {
+        match (moment, self.window, self.previous) {
+            (Moment::Window, Some(_), _) => Ok(self.facts),
+            (Moment::Previous, _, Some((_, facts))) => Ok(facts),
+            (Moment::Previous, _, None) => Err(Reason::NotObserved),
+            // The focus went nowhere, or nobody can tell where.
+            (Moment::Window, None, _) => Err(match lookup(self.session, FieldId::ActiveId) {
+                Err(reason) => reason,
+                Ok(_) => Reason::SnapshotUnavailable,
+            }),
         }
     }
 
@@ -687,9 +702,12 @@ impl Scene<'_> {
                     })
                 }
                 InputSource::Events(events) => {
+                    let about = events.of.map(|moment| self.about(moment)).transpose();
                     if !allowed(&[Sensitivity::Basic].into()) {
                         inputs.withheld = true;
                         Content::Fact(Fact::Missing(Reason::NotAuthorized))
+                    } else if let Err(reason) = about {
+                        Content::Fact(Fact::Missing(reason))
                     } else {
                         reads.groups.insert(Sensitivity::Basic);
                         let titles = allowed(&[Sensitivity::Title].into());
@@ -772,11 +790,14 @@ fn unproven(value: &Value) -> Why {
     Why::Missing(Reason::Unproven(value.to_string()))
 }
 
-fn lookup(facts: &Facts, field: FieldId) -> Result<Value, Why> {
+fn lookup(facts: &Facts, field: FieldId) -> Result<Value, Reason> {
+    // What the user has not said is not there. Anything else may be.
+    let by_hand = field.scope() == Scope::Context || field == FieldId::BindingProject;
     match facts.get(&field).map(|observation| &observation.fact) {
         Some(Fact::Known(value)) => Ok(value.clone()),
-        Some(Fact::Missing(reason)) => Err(Why::Missing(reason.clone())),
-        None => Err(Why::Missing(Reason::NotSet)),
+        Some(Fact::Missing(reason)) => Err(reason.clone()),
+        None if by_hand => Err(Reason::NotSet),
+        None => Err(Reason::NotObserved),
     }
 }
 

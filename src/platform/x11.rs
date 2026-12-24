@@ -191,18 +191,13 @@ impl XServer {
     }
 
     /// Names of the atoms in a property, without `prefix` where they have it.
-    pub fn atom_names(&self, reply: &GetPropertyReply, prefix: &str) -> Vec<String> {
-        reply
-            .value32()
-            .into_iter()
-            .flatten()
-            .filter_map(|atom| self.atom_name(atom))
-            .map(|name| {
-                name.strip_prefix(prefix)
-                    .map(str::to_string)
-                    .unwrap_or(name)
-            })
-            .collect()
+    pub fn atom_names(&self, reply: &GetPropertyReply, prefix: &str) -> Option<Vec<String>> {
+        let names = reply.value32()?.filter_map(|atom| self.atom_name(atom));
+        let short = names.map(|name| match name.strip_prefix(prefix) {
+            Some(short) => short.to_string(),
+            None => name,
+        });
+        Some(short.collect())
     }
 
     pub fn text(&self, window: u32, property: u32) -> Option<String> {

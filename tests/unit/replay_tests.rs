@@ -95,6 +95,7 @@ fn record(rules: &str, kept: BTreeSet<Sensitivity>) -> String {
     let candidates = [
         (FieldId::WindowTitle, Value::str("private words")),
         (FieldId::WmClass, Value::str("fcitx5")),
+        (FieldId::WmType, Value::sym("NORMAL")),
         (FieldId::OverrideRedirect, Value::Bool(true)),
     ];
     let effects = step(MILLISECOND, vec![event(1, popup(1), &candidates)]);
@@ -104,6 +105,7 @@ fn record(rules: &str, kept: BTreeSet<Sensitivity>) -> String {
     });
     let notification = [
         (FieldId::WindowTitle, Value::str("mail")),
+        (FieldId::WmClass, Value::str("plasmashell")),
         (FieldId::WmType, Value::sym("NOTIFICATION")),
     ];
     step(2 * MILLISECOND, vec![event(2, popup(2), &notification)]);

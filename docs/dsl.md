@@ -505,7 +505,7 @@ Models are off unless `--provider` chooses one, and rules cannot turn them on. W
 Something without a value is one of two things:
 
 - **It is not there.** The client does not set `wm.class`, or the window is not bound to a project. That much is certain: a comparison with it does not hold, and neither does its opposite.
-- **There is no telling.** A property cannot be read, the window was gone too soon, a question is open, has failed or was declined. The comparison may hold or not.
+- **There is no telling.** A property is malformed, the window was gone before it could be read, nobody has seen which window was active before, or a question is open, has failed or was declined. The comparison may hold or not.
 
 A condition about either is unknown. `not(x)` of an unknown is unknown, `all(...)` is false as soon as one part is false, and `any(...)` is true as soon as one part is true.
 
