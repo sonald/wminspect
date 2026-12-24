@@ -845,6 +845,20 @@ fn a_cancelled_question_can_be_asked_again() {
     assert_eq!(sim.shown(key, "intent").unwrap(), "progress");
 }
 
+/// What a closed window asked last is still answered, for its history. Whoever takes the window
+/// for a new one starts anew.
+#[test]
+fn a_window_that_comes_back_does_not_wait_for_what_it_asked_before() {
+    let mut sim = Sim::with_model(INTENT);
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Create, key, &ordinary("A"));
+    let gone = sim.happens(10 * MS, EventKind::Destroy, key, &[]);
+    assert_eq!(gone, [Effect::Hide(key)]);
+    let back = sim.happens(20 * MS, EventKind::Create, key, &ordinary("B"));
+    assert!(back.contains(&Effect::Cancel(vec![1])), "{back:#?}");
+    assert_eq!(sim.shown(key, "intent").unwrap(), "pending (request 2)");
+}
+
 #[test]
 fn windows_with_the_same_question_share_one_request() {
     let mut sim = Sim::with_model(INTENT);

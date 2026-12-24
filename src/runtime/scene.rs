@@ -143,6 +143,12 @@ impl Standing {
         self.answer.as_ref().err()
     }
 
+    /// Its question, while it waits for the answer.
+    pub fn awaited(&self) -> Option<&Key> {
+        self.key()
+            .filter(|_| matches!(self.unanswered(), Some(Why::Pending(_))))
+    }
+
     /// Its question, if that can be put but has not been.
     pub fn unasked(&self) -> Option<&Question> {
         let idle = matches!(self.unanswered(), Some(Why::Idle(_)));

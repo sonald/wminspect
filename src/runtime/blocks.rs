@@ -164,6 +164,8 @@ impl Engine {
             let waiting = self.walk(&mut run, block, &block.body, &on, &mut Vec::new());
             if waiting || run.wake().is_some() {
                 self.runs.insert(id, run);
+            } else {
+                self.stop_waiting(run.standings());
             }
         }
         visited

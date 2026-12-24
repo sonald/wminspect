@@ -141,6 +141,8 @@ pub struct Engine {
     pub(super) collections: Vec<Collection>,
     /// Events whose blocks a recording does not tell enough about.
     pub(super) unjudged: BTreeSet<EventId>,
+    /// Questions that something no longer waits for since the last step.
+    pub(super) dropped: BTreeSet<Key>,
     pub(super) effects: Vec<Effect>,
 }
 
@@ -168,6 +170,7 @@ impl Engine {
             held: BTreeMap::new(),
             collections: Vec::new(),
             unjudged: BTreeSet::new(),
+            dropped: BTreeSet::new(),
             effects: Vec::new(),
         }
     }
@@ -411,6 +414,13 @@ impl Engine {
                 self.remove(old);
             }
             self.by_xid.insert(key.xid, key);
+            // What it asked before it was gone is not history any more.
+            let open = self.ledger.open().map(|(_, asked)| asked);
+            let before = open.filter(|asked| {
+                let mut subscribers = asked.subscribers.iter();
+                subscribers.any(|it| it.window == Some(key))
+            });
+            self.dropped.extend(before.map(|asked| asked.key.clone()));
             let window = Window {
                 key,
                 facts: Facts::new(),
@@ -707,6 +717,7 @@ impl Engine {
             }
             window.wake = wake.wake;
         } else {
+            self.stop_waiting(&window.nodes);
             window.sleep();
         }
         self.gather(&mut window, &ruling);
@@ -772,6 +783,9 @@ impl Engine {
         place: Place,
     ) -> bool {
         self.ledger.stats.evaluations += 1;
+        if old.awaited().is_some() && new.awaited() != old.awaited() {
+            self.stop_waiting([old]);
+        }
         let same_question = new.key() == old.key();
         let same_answer = same_question && new.answer == old.answer;
         if same_question {
@@ -1021,32 +1035,50 @@ impl Engine {
 
     // ---- housekeeping
 
+    /// These no longer wait for an answer. Whether anybody else does shows at the end of the step.
+    pub(super) fn stop_waiting<'a>(&mut self, standings: impl IntoIterator<Item = &'a Standing>) {
+        let awaited = standings.into_iter().filter_map(Standing::awaited);
+        self.dropped.extend(awaited.cloned());
+    }
+
+    /// Take back requests that nobody waits for any more. Only what something has stopped
+    /// waiting for can have come to that.
     fn cancel_abandoned(&mut self) {
-        if self.ledger.open().next().is_none() {
-            return;
-        }
-        let mut wanted: HashSet<Key> = HashSet::new();
-        let live = self.windows.values().flat_map(|window| &window.nodes);
-        let runs = self.runs.values().flat_map(Run::standings);
-        for standing in live.chain(runs) {
-            if let (Some(Why::Pending(_)), Some(key)) = (standing.unanswered(), standing.key()) {
-                wanted.insert(key.clone());
-            }
-        }
-        let windows = &self.windows;
-        let abandoned = self.ledger.abandon(|asked| {
-            // What a closed window asked last belongs to its history.
-            let closed = |subscriber: &Subscriber| {
-                matches!(subscriber.asker, Asker::Live(_))
-                    && subscriber
-                        .window
-                        .is_some_and(|window| !windows.contains_key(&window))
-            };
-            wanted.contains(&asked.key) || asked.subscribers.iter().any(closed)
-        });
+        let dropped = std::mem::take(&mut self.dropped);
+        let abandoned = match dropped.is_empty() {
+            true => Vec::new(),
+            false => self.abandoned(|key| dropped.contains(key)),
+        };
+        debug_assert_eq!(abandoned, self.abandoned(|_| true));
         if !abandoned.is_empty() {
+            self.ledger.cancel(&abandoned);
             self.effects.push(Effect::Cancel(abandoned));
         }
+    }
+
+    /// Requests for these questions that nobody waits for.
+    fn abandoned(&self, concerned: impl Fn(&Key) -> bool) -> Vec<RequestId> {
+        let open = self.ledger.open().filter(|(_, asked)| !asked.cancelled);
+        let mut abandoned: BTreeMap<&Key, RequestId> = open
+            .filter(|(_, asked)| concerned(&asked.key))
+            // What a closed window asked last belongs to its history.
+            .filter(|(_, asked)| {
+                let live = asked.subscribers.iter();
+                let mut live = live.filter(|it| matches!(it.asker, Asker::Live(_)));
+                live.all(|it| it.window.is_none_or(|key| self.windows.contains_key(&key)))
+            })
+            .map(|(request, asked)| (&asked.key, request))
+            .collect();
+        if !abandoned.is_empty() {
+            let live = self.windows.values().flat_map(|window| &window.nodes);
+            let runs = self.runs.values().flat_map(Run::standings);
+            for key in live.chain(runs).filter_map(Standing::awaited) {
+                abandoned.remove(key);
+            }
+        }
+        let mut abandoned: Vec<RequestId> = abandoned.into_values().collect();
+        abandoned.sort_unstable();
+        abandoned
     }
 
     fn forget(&mut self) {

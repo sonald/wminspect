@@ -436,16 +436,13 @@ impl Ledger {
             .min()
     }
 
-    /// Requests that nobody waits for any more, reported once.
-    pub fn abandon(&mut self, needed: impl Fn(&Asked) -> bool) -> Vec<RequestId> {
-        let mut abandoned = Vec::new();
-        for (&id, asked) in &mut self.requests {
-            if !asked.expired && !asked.cancelled && !needed(asked) {
+    /// Note that these requests are being taken back. An answer may still come.
+    pub fn cancel(&mut self, requests: &[RequestId]) {
+        for request in requests {
+            if let Some(asked) = self.requests.get_mut(request) {
                 asked.cancelled = true;
-                abandoned.push(id);
             }
         }
-        abandoned
     }
 }
 
