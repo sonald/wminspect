@@ -108,6 +108,35 @@ theorem cases_known {it : Possible} (fine : it.Fine) {check : Result → Truth} 
     rw [cases_cons, Truth.choose_known (fine one (by simp)).1 is, ih fine.tail, outcomes_cons]
     simp
 
+/-- What stands in the way in one case stands in the way altogether. -/
+theorem causes_cases {it : Possible} (fine : it.Fine) {check : Result → Truth}
+    {whole unknown : Unknown} (all : it.cases check = .unknown whole) {one : Result}
+    (isIn : one ∈ it.outcomes) (is : check one = .unknown unknown) {node : Nat}
+    (among : node ∈ unknown.causes) : node ∈ whole.causes := by
+  obtain ⟨branches, last⟩ := it
+  induction branches generalizing whole with
+  | nil =>
+    cases List.mem_singleton.1 isIn
+    cases is.symm.trans all
+    exact among
+  | cons head rest ih =>
+    rw [cases_cons] at all
+    have both : whole.causes = (check (.ok head.value)).outlook.causes ++
+        (cases ⟨rest, last⟩ check).outlook.causes := by
+      revert all
+      have may := (fine head (by simp)).1
+      cases check (.ok head.value) <;> cases cases ⟨rest, last⟩ check <;>
+        simp only [Truth.choose, may, ite_true] <;> intro all <;> cases all <;> rfl
+    rw [both, List.mem_append]
+    rw [outcomes_cons, List.mem_cons] at isIn
+    rcases isIn with rfl | isIn
+    · rw [is]; exact .inl among
+    · refine .inr ?_
+      cases others : cases ⟨rest, last⟩ check with
+      | unknown it => exact ih fine.tail others isIn
+      | yes => exact nomatch is.symm.trans ((cases_known fine.tail (.inl rfl)).1 others one isIn)
+      | no => exact nomatch is.symm.trans ((cases_known fine.tail (.inr rfl)).1 others one isIn)
+
 theorem good_isSame (value : Value) (it : Result) : (isSame value it).Good := by
   cases it with
   | ok other => exact Truth.good_known _

@@ -93,8 +93,11 @@ theorem Real.or {a b : Truth} (first : a.Real out) (second : b.Real out) : (a.or
 
 theorem Real.choose {it : Unknown} {first rest : Truth} (real : it.Real out)
     (one : first.Real out) (other : rest.Real out) : (choose it first rest).Real out := by
-  have choice {a b : Next} (one : a.Real out) (other : b.Real out) : (choice it a b).Real out :=
-    ((real.1.and one).or (one.and other)).or (real.2.2.1.and other)
+  have choice {a b : Next} (one : a.Real out) (other : b.Real out) : (choice it a b).Real out := by
+    unfold Truth.choice
+    split
+    · exact one
+    · exact ((real.1.and one).or (one.and other)).or (real.2.2.1.and other)
   unfold Truth.choose
   split
   · split

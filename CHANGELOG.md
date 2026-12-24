@@ -12,7 +12,7 @@
 
 #### Questions to a Model
 
-*   A question is only put when its answer can change what the rules do
+*   A question is only put when its answer may change what the rules do. In `all(any(kind=work, kind=dialog), related)`, what decides between `work` and `dialog` is left alone
 *   A decision is passed on to other questions if the model may see all that its `requires` and its branches look at, whichever branch holds. `window.mentions_project` needs both `title` and `project`. A decision without a value is passed on as `undecided`, without the reason
 *   When rules can make a question depend on something the service may not see, wminspect says so before it asks: being asked tells it something, too
 

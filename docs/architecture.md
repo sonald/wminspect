@@ -75,7 +75,7 @@ Whatever the rules are, the following holds. The tests in `runtime/laws` try it 
 
 1. What is certain stays so when more becomes known.
 2. A question that is not put would have changed nothing.
-3. Every question that is put can make a difference.
+3. Every question that is put can make a difference, provided that the open parts of a condition have nothing to do with each other. `any(k, not(k))` asks about `k`, although it holds with any answer.
 4. The order in which answers come makes none.
 5. No window is hidden because of an answer that nothing backs.
 6. `semantic-clean` judges every state it can tell apart as the values it has not seen would have it.

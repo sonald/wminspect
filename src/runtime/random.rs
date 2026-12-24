@@ -55,7 +55,7 @@ pub struct Shape {
     /// Questions that pass on what other decisions come to.
     pub chains: bool,
     /// Decisions that are used in several places. Without this no two things that are unknown
-    /// have to do with each other.
+    /// have to do with each other, except for two comparisons that belong together.
     pub repeats: bool,
     /// Many decisions, that mostly look at others.
     pub deep: bool,
@@ -200,6 +200,12 @@ impl Writer<'_> {
             tests.push(match kind {
                 Kind::Bool if r.chance(50) => name,
                 Kind::Bool => format!("{name}{same}{}", r.one(kind.values())),
+                // Two comparisons that belong together: some values pass, and some do not.
+                Kind::Score if r.chance(20) => format!("all({name}>0.3, {name}<0.8)"),
+                Kind::Color if r.chance(20) => {
+                    let one = r.one(&["red", "blue"]);
+                    format!("any({name}={one}, {name}=green)")
+                }
                 Kind::Score => {
                     let limit = r.one(&["0.00001", "0.3", "0.6", "0.8"]);
                     format!("{name}{order}{limit}")

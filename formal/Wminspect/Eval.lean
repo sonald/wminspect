@@ -254,6 +254,13 @@ theorem mem (it : narrow.Narrows env) {node : Nat} {one : Result}
     simp only [Possible.outcomes_only, List.mem_singleton] at isIn
     exact isIn ▸ otherIn
 
+theorem trans {wide : Env} (it : narrow.Narrows env) (other : env.Narrows wide) :
+    narrow.Narrows wide := by
+  intro node
+  rcases it node with same | ⟨one, isIn, same⟩
+  · exact same ▸ other node
+  · exact .inr ⟨one, other.mem isIn, same⟩
+
 theorem set (it : narrow.Narrows env) {node : Nat} {one : Result}
     (isIn : one ∈ (narrow node).outcomes) : (narrow.set node one).Narrows env := by
   intro other
@@ -271,11 +278,16 @@ theorem width_view (s : Scene) (node : Nat) : s.width node = (s.view node).branc
 theorem not_several {node : Nat} (not : s.several node = false) : (s.view node).branches = [] := by
   simpa [several, width_view] using not
 
-/-- However much is settled, it comes to the same, provided that none of the decisions that
-stand in its way has several values. In particular, what is known stays known. -/
-def Steady (s : Scene) (it : Truth) (look : Env → Prof) : Prop :=
-  (∀ unknown, it = .unknown unknown → unknown.causes.any s.several = false) →
-    ∀ env, Env.Narrows env s.view → look env = it.prof
+/-- Whether a decision matters to something: it has several values and stands in the way. -/
+def Matters (s : Scene) (it : Truth) (node : Nat) : Prop :=
+  s.several node = true ∧ ∃ unknown, it = .unknown unknown ∧ node ∈ unknown.causes
+
+/-- What is known stays known, however much is settled. And whatever is settled already, it makes
+no difference to settle another decision that does not matter. -/
+structure Steady (s : Scene) (it : Truth) (look : Env → Prof) : Prop where
+  known : (∀ unknown, it ≠ .unknown unknown) → ∀ env, Env.Narrows env s.view → look env = it.prof
+  same : ∀ env, Env.Narrows env s.view → ∀ narrow, Env.Narrows narrow env →
+    (∀ node, s.Matters it node → narrow node = env node) → look narrow = look env
 
 theorem Steady.each (fine : s.Fine) (bare : s.assumed = []) (what : Ref) {check : Value → Truth}
     {look : Env → Value → Prof} (steady : ∀ value, s.Steady (check value) (look · value)) :
@@ -285,95 +297,130 @@ theorem Steady.each (fine : s.Fine) (bare : s.assumed = []) (what : Ref) {check 
     simp only [Scene.each, lookEach]
     cases s.facts number with
     | known value => exact steady value
-    | absent => exact fun _ _ _ => rfl
-    | lost => exact fun _ _ _ => rfl
+    | absent => exact ⟨fun _ _ _ => rfl, fun _ _ _ _ _ => rfl⟩
+    | lost => exact ⟨fun _ _ _ => rfl, fun _ _ _ _ _ => rfl⟩
   | node number =>
-    intro quiet env narrows
-    have case (one : Result) (quiet : ∀ unknown, each.case check one = .unknown unknown →
-        unknown.causes.any s.several = false) :
-        lookAt (look env) one = (each.case check one).prof := by
+    have case (one : Result) :
+        s.Steady (each.case check one) fun env => lookAt (look env) one := by
       cases one with
-      | ok value => exact steady value quiet env narrows
-      | err why => rfl
-    simp only [Scene.each, bare, List.lookup_nil] at quiet ⊢
-    simp only [lookEach]
+      | ok value => exact steady value
+      | err why => exact ⟨fun _ _ _ => rfl, fun _ _ _ _ _ => rfl⟩
+    simp only [Scene.each, bare, List.lookup_nil, lookEach]
     rcases s.cases_view number (each.case check) with ⟨value, known, plain, same⟩ | same
-    · rw [same] at quiet ⊢
-      refine Possible.through_const fun one isIn => ?_
-      rw [view_single fine known plain one (narrows.mem isIn)]
-      exact case _ quiet
-    · rw [same] at quiet ⊢
-      have known {it : Truth} (is : it = .yes ∨ it = .no)
-          (all : (s.view number).cases (each.case check) = it) :
+    · -- The value is known, so it is the only one in every situation.
+      have only (env : Env) (narrows : Env.Narrows env s.view) :
+          (env number).through (lookAt (look env)) = lookAt (look env) (.ok value) :=
+        Possible.through_const fun one isIn => by
+          rw [view_single fine known plain one (narrows.mem isIn)]
+      rw [same]
+      refine ⟨fun isKnown env narrows => ?_, fun env narrows narrow narrower agree => ?_⟩
+      · rw [only env narrows]
+        exact (case _).known isKnown env narrows
+      · rw [only env narrows, only narrow (narrower.trans narrows)]
+        exact (case _).same env narrows narrow narrower agree
+    · rw [same]
+      have settled {it : Truth} (is : it = .yes ∨ it = .no)
+          (all : (s.view number).cases (each.case check) = it) (env : Env)
+          (narrows : Env.Narrows env s.view) :
           (env number).through (lookAt (look env)) = it.prof := by
         refine Possible.through_const fun one isIn => ?_
         have eq := (Possible.cases_known (fine.view number) is).1 all one (narrows.mem isIn)
-        rw [case one fun unknown isUnknown => ?_, eq]
-        rw [eq] at isUnknown
-        rcases is with rfl | rfl <;> cases isUnknown
+        have := (case one).known (fun unknown isUnknown => by
+          rw [eq] at isUnknown
+          rcases is with rfl | rfl <;> cases isUnknown) env narrows
+        exact this.trans (congrArg Truth.prof eq)
       cases all : (s.view number).cases (each.case check) with
-      | yes => exact known (.inl rfl) all
-      | no => exact known (.inr rfl) all
+      | yes =>
+        have settled := settled (.inl rfl) all
+        exact ⟨fun _ => settled, fun env narrows narrow narrower _ =>
+          (settled _ (narrower.trans narrows)).trans (settled _ narrows).symm⟩
+      | no =>
+        have settled := settled (.inr rfl) all
+        exact ⟨fun _ => settled, fun env narrows narrow narrower _ =>
+          (settled _ (narrower.trans narrows)).trans (settled _ narrows).symm⟩
       | unknown it =>
-        rw [all] at quiet
-        have quiet := quiet _ rfl
-        simp only [List.any_cons, Bool.or_eq_false_iff] at quiet
-        have none := not_several quiet.1
-        have is : s.view number = .only (s.view number).last := by
-          cases it : s.view number with
-          | mk branches last => rw [it] at none; simp only at none; subst none; rfl
-        have settled : env number = .only (s.view number).last := by
-          rcases narrows number with same | ⟨one, isIn, same⟩
-          · exact same.trans is
-          · rw [is, Possible.outcomes_only, List.mem_singleton] at isIn
-            rw [same, isIn]
-        have only : each.case check (s.view number).last = .unknown it := by rw [is] at all; exact all
-        rw [settled, Possible.through_only, case _ fun unknown isUnknown => ?_, only, prof_blame]
-        rw [only] at isUnknown
-        cases isUnknown
-        exact quiet.2
+        refine ⟨fun isKnown => absurd rfl (isKnown _), fun env narrows narrow narrower agree => ?_⟩
+        have here : narrow number = env number := by
+          by_cases several : s.several number = true
+          · exact agree number ⟨several, _, rfl, List.mem_cons_self ..⟩
+          · have none := not_several (by simpa using several)
+            have is : s.view number = .only (s.view number).last := by
+              cases it : s.view number with
+              | mk branches last => rw [it] at none; simp only at none; subst none; rfl
+            have only (env : Env) (narrows : Env.Narrows env s.view) :
+                env number = .only (s.view number).last := by
+              rcases narrows number with same | ⟨one, isIn, same⟩
+              · exact same.trans is
+              · rw [is, Possible.outcomes_only, List.mem_singleton] at isIn
+                rw [same, isIn]
+            rw [only narrow (narrower.trans narrows), only env narrows]
+        rw [here]
+        refine Possible.through_congr fun one isIn => ?_
+        refine (case one).same env narrows narrow narrower fun node ⟨several, unknown, is, among⟩ => ?_
+        exact agree node ⟨several, _, rfl, List.mem_cons_of_mem _
+          (Possible.causes_cases (fine.view number) all (narrows.mem isIn) is among)⟩
 
 theorem Steady.negate {it : Truth} {look : Env → Prof} (steady : s.Steady it look) :
-    s.Steady it.negate fun env => (look env).negate := by
-  intro quiet env narrows
-  dsimp only
-  rw [steady (fun unknown is => ?_) env narrows, Truth.prof_negate]
-  subst is
-  exact quiet unknown.negate rfl
+    s.Steady it.negate fun env => (look env).negate where
+  known isKnown env narrows := by
+    rw [steady.known (fun unknown is => isKnown unknown.negate (by rw [is]; rfl)) env narrows,
+      Truth.prof_negate]
+  same env narrows narrow narrower agree := by
+    rw [steady.same env narrows narrow narrower fun node ⟨several, unknown, is, among⟩ =>
+      agree node ⟨several, unknown.negate, by rw [is]; rfl, among⟩]
 
 theorem Steady.and {a b : Truth} {first second : Env → Prof} (steady : s.Steady a first)
     (other : s.Steady b second) : s.Steady (a.and b) fun env => (first env).and (second env) := by
   have facts : ∀ x : Level, Level.never.and x = .never ∧ x.and .never = .never ∧
-      Level.done.or x = .done ∧ x.or .done = .done := by decide
-  intro quiet env narrows
-  dsimp only
-  have left (it : ∀ unknown, a = .unknown unknown → unknown.causes.any s.several = false) :=
-    steady it env narrows
-  have right (it : ∀ unknown, b = .unknown unknown → unknown.causes.any s.several = false) :=
-    other it env narrows
+      Level.done.or x = .done ∧ x.or .done = .done ∧ Level.done.and x = x ∧ x.and .done = x ∧
+      Level.never.or x = x ∧ x.or .never = x := by decide
+  -- One that fails is enough.
+  have fails (all : ∀ env, Env.Narrows env s.view → (first env).and (second env) = .no) :
+      s.Steady .no fun env => (first env).and (second env) :=
+    ⟨fun _ => all, fun env narrows narrow narrower _ =>
+      (all _ (narrower.trans narrows)).trans (all _ narrows).symm⟩
   cases a with
-  | no => rw [left (fun _ is => nomatch is)]; simp [Truth.and, Prof.and, Prof.no, facts]
+  | no =>
+    refine fails fun env narrows => ?_
+    rw [steady.known (fun _ is => nomatch is) env narrows]
+    simp [Prof.and, Prof.no, facts]
   | yes =>
-    rw [left (fun _ is => nomatch is), right fun unknown is => quiet unknown (by subst is; rfl)]
-    exact (Truth.prof_and _ _).symm
+    have only (env : Env) (narrows : Env.Narrows env s.view) :
+        (first env).and (second env) = second env := by
+      rw [steady.known (fun _ is => nomatch is) env narrows]
+      simp [Prof.and, Prof.yes, facts]
+    rw [show Truth.yes.and b = b by cases b <;> rfl]
+    exact ⟨fun isKnown env narrows => (only env narrows).trans (other.known isKnown env narrows),
+      fun env narrows narrow narrower agree => (only _ (narrower.trans narrows)).trans
+        ((other.same env narrows narrow narrower agree).trans (only _ narrows).symm)⟩
   | unknown a =>
     cases b with
-    | no => rw [right (fun _ is => nomatch is)]; simp [Truth.and, Prof.and, Prof.no, facts]
+    | no =>
+      refine fails fun env narrows => ?_
+      rw [other.known (fun _ is => nomatch is) env narrows]
+      simp [Prof.and, Prof.no, facts]
     | yes =>
-      rw [right (fun _ is => nomatch is), left fun unknown is => quiet unknown (by cases is; rfl)]
-      exact (Truth.prof_and _ _).symm
+      have only (env : Env) (narrows : Env.Narrows env s.view) :
+          (first env).and (second env) = first env := by
+        rw [other.known (fun _ is => nomatch is) env narrows]
+        simp [Prof.and, Prof.yes, facts]
+      exact ⟨fun isKnown => absurd rfl (isKnown _), fun env narrows narrow narrower agree =>
+        (only _ (narrower.trans narrows)).trans
+          ((steady.same env narrows narrow narrower agree).trans (only _ narrows).symm)⟩
     | unknown b =>
-      have quiet := quiet _ rfl
-      simp only [Unknown.both, List.any_append, Bool.or_eq_false_iff] at quiet
-      rw [left fun _ is => by cases is; exact quiet.1, right fun _ is => by cases is; exact quiet.2]
-      exact (Truth.prof_and _ _).symm
+      refine ⟨fun isKnown => absurd rfl (isKnown _), fun env narrows narrow narrower agree => ?_⟩
+      have left := steady.same env narrows narrow narrower fun node ⟨several, _, is, among⟩ =>
+        agree node ⟨several, _, rfl, by cases is; exact List.mem_append_left _ among⟩
+      have right := other.same env narrows narrow narrower fun node ⟨several, _, is, among⟩ =>
+        agree node ⟨several, _, rfl, by cases is; exact List.mem_append_right _ among⟩
+      rw [left, right]
 
 theorem steady_combine (fine : s.Fine) (bare : s.assumed = []) (condition : Cond) :
     s.Steady (s.combine condition) (look s.facts · condition) := by
   have told (left : Ref) (it : Option Bool) : s.Steady (decided left it) fun _ => told it :=
-    fun _ _ _ => (prof_decided left it).symm
+    ⟨fun _ _ _ => (prof_decided left it).symm, fun _ _ _ _ _ => rfl⟩
   induction condition with
-  | top => exact fun _ _ _ => rfl
+  | top => exact ⟨fun _ _ _ => rfl, fun _ _ _ _ _ => rfl⟩
   | test it =>
     cases it with
     | one left check => exact .each fine bare _ fun _ => told _ _
@@ -382,7 +429,8 @@ theorem steady_combine (fine : s.Fine) (bare : s.assumed = []) (condition : Cond
   | all a b first second => exact first.and second
   | any a b first second => exact (first.negate.and second.negate).negate
 
-/-- Then it does not matter which decisions are gone through. -/
+/-- If it is the same however much is settled, it does not matter which decisions are gone
+through. -/
 theorem looks_steady {condition : Cond} {it : Prof} {facts : Nat → Fact} {env : Env}
     (steady : ∀ narrow, Env.Narrows narrow env → look facts narrow condition = it)
     (nodes : List Nat) : looks facts env condition nodes = it := by
@@ -439,34 +487,48 @@ theorem again_filter (keep : Nat → Bool) (nodes : List Nat) :
         · rw [← ih, List.filter_cons_of_neg kept]
   exact go nodes [] []
 
-/-- Decisions with a single value do not have to be gone through. -/
-theorem looks_filter {facts : Nat → Fact} {keep : Nat → Bool} (condition : Cond) (nodes : List Nat)
-    {env : Env} (single : ∀ node, keep node = false → (env node).branches = []) :
-    looks facts env condition (nodes.filter keep) = looks facts env condition nodes := by
-  have goOn {env : Env} (single : ∀ node, keep node = false → (env node).branches = [])
-      (node : Nat) (it : Result) (other : Nat) (left : keep other = false) :
-      ((env.set node it) other).branches = [] := by
-    unfold Env.set
-    split
-    · rfl
-    · exact single other left
+/-- Settling a decision that does not matter makes no difference, whatever else is gone through. -/
+theorem looks_set {condition : Cond} {it : Truth}
+    (steady : s.Steady it (look s.facts · condition)) {node : Nat} (not : ¬s.Matters it node)
+    {nodes : List Nat} (notIn : node ∉ nodes) {env : Env} (narrows : Env.Narrows env s.view)
+    {one : Result} (isIn : one ∈ (env node).outcomes) :
+    looks s.facts (env.set node one) condition nodes = looks s.facts env condition nodes := by
+  induction nodes generalizing env with
+  | nil =>
+    refine steady.same env narrows _ (Env.Narrows.set (.refl env) isIn) fun other matters => ?_
+    have : other ≠ node := fun same => not (same ▸ matters)
+    simp [Env.set, this]
+  | cons other rest ih =>
+    have apart : node ≠ other := fun same => notIn (same ▸ List.mem_cons_self ..)
+    have notIn : node ∉ rest := fun isIn => notIn (List.mem_cons_of_mem _ isIn)
+    have here : (env.set node one) other = env other := by simp [Env.set, Ne.symm apart]
+    unfold looks
+    rw [here]
+    refine Possible.through_congr fun two twoIn => ?_
+    have swap : (env.set node one).set other two = (env.set other two).set node one := by
+      funext third
+      by_cases same : third = other
+      · subst same; simp [Env.set, Ne.symm apart]
+      · simp [Env.set, same]
+    rw [swap]
+    exact ih notIn (narrows.set twoIn) (by simpa [Env.set, apart] using isIn)
+
+/-- So only those that matter have to be gone through. -/
+theorem looks_filter {condition : Cond} {it : Truth}
+    (steady : s.Steady it (look s.facts · condition)) {keep : Nat → Bool}
+    (others : ∀ node, keep node = false → ¬s.Matters it node) {nodes : List Nat}
+    (once : nodes.Nodup) {env : Env} (narrows : Env.Narrows env s.view) :
+    looks s.facts env condition (nodes.filter keep) = looks s.facts env condition nodes := by
   induction nodes generalizing env with
   | nil => rfl
   | cons node rest ih =>
+    have ⟨notIn, once⟩ := List.nodup_cons.1 once
     by_cases kept : keep node = true
     · rw [List.filter_cons_of_pos kept]
-      exact Possible.through_congr fun it _ => ih (goOn single node it)
-    · rw [List.filter_cons_of_neg kept, ih single]
-      have none := single node (by simpa using kept)
-      have is : env node = .only (env node).last := by
-        cases it : env node with
-        | mk branches last => rw [it] at none; simp only at none; subst none; rfl
-      have same : env.set node (env node).last = env := by
-        funext other
-        by_cases same : other = node
-        · subst same; simp [Env.set, ← is]
-        · simp [Env.set, same]
-      rw [looks, is, Possible.through_only, same]
+      exact Possible.through_congr fun one isIn => ih once (narrows.set isIn)
+    · rw [List.filter_cons_of_neg kept, ih once narrows]
+      exact (Possible.through_const fun one isIn =>
+        looks_set steady (others node (by simpa using kept)) notIn narrows isIn).symm
 
 /-! ### All of it -/
 
@@ -475,17 +537,19 @@ through. -/
 def Small (s : Scene) (condition : Cond) : Prop :=
   ∀ limit, s.limit = some limit → ((again condition.nodes).map s.width).foldl (· * ·) 1 ≤ limit
 
-theorem width_filter (s : Scene) (nodes : List Nat) (start : Nat) :
-    ((nodes.filter s.several).map s.width).foldl (· * ·) start =
-      (nodes.map s.width).foldl (· * ·) start := by
-  induction nodes generalizing start with
-  | nil => rfl
+/-- Some of them do not have more. -/
+theorem width_filter (s : Scene) (keep : Nat → Bool) (nodes : List Nat) :
+    ∀ fewer more, fewer ≤ more → ((nodes.filter keep).map s.width).foldl (· * ·) fewer ≤
+      (nodes.map s.width).foldl (· * ·) more := by
+  induction nodes with
+  | nil => exact fun _ _ less => less
   | cons node rest ih =>
-    by_cases several : s.several node = true
-    · rw [List.filter_cons_of_pos several]; exact ih _
-    · rw [List.filter_cons_of_neg several, ih]
-      have : s.width node = 1 := by simp [width_view, not_several (by simpa using several)]
-      simp [this]
+    intro fewer more less
+    by_cases kept : keep node = true
+    · rw [List.filter_cons_of_pos kept]
+      exact ih _ _ (Nat.mul_le_mul_right _ less)
+    · rw [List.filter_cons_of_neg kept]
+      exact ih _ _ (Nat.le_trans less (Nat.le_mul_of_pos_right _ (Nat.succ_pos _)))
 
 /-- What a condition comes to is what it comes to for each value of the decisions that it names
 twice, put together. -/
@@ -493,37 +557,38 @@ theorem prof_eval (fine : s.Fine) (bare : s.assumed = []) {condition : Cond}
     (small : s.Small condition) :
     (s.eval condition).prof = looks s.facts s.view condition (again condition.nodes) := by
   have steady := steady_combine fine bare condition
+  have sees : s.sees = s.view := by funext; simp [Scene.sees, bare]
   unfold eval
   cases all : s.combine condition with
-  | yes => rw [all] at steady; exact (looks_steady (steady fun _ is => nomatch is) _).symm
-  | no => rw [all] at steady; exact (looks_steady (steady fun _ is => nomatch is) _).symm
+  | yes =>
+    rw [all] at steady
+    exact (looks_steady (steady.known fun _ is => nomatch is) _).symm
+  | no =>
+    rw [all] at steady
+    exact (looks_steady (steady.known fun _ is => nomatch is) _).symm
   | unknown it =>
     rw [all] at steady
     dsimp only
-    by_cases gate : it.causes.any s.several = true
-    · have nodes : s.namedTwice condition it.causes = again (condition.nodes.filter s.several) := by
-        unfold namedTwice
-        rw [ite_eq_left gate]
-        cases limit : s.limit with
-        | none => rfl
-        | some limit' =>
-          have := small _ limit
-          rw [← width_filter, ← again_filter] at this
-          exact ite_eq_right (Nat.not_lt.2 this)
-      have skipped := looks_filter (facts := s.facts) (keep := s.several) condition
-        (again condition.nodes) (env := s.view) fun _ => not_several
-      rw [nodes, again_filter, ← skipped]
-      split
-      · next none =>
-        rw [none]
-        exact all ▸ prof_combine fine condition ▸ by simp [looks, show s.sees = s.view by funext; simp [sees, bare]]
-      · rw [prof_caseByCase fine condition ((again_nodup _).sublist List.filter_sublist)
-          fun _ _ => by simp [bare], show s.sees = s.view by funext; simp [sees, bare]]
-    · have nodes : s.namedTwice condition it.causes = [] := by
-        unfold namedTwice
-        rw [ite_eq_right gate]
-      rw [nodes]
-      exact (looks_steady (steady fun _ is => by cases is; simpa using gate) _).symm
+    have nodes : s.namedTwice condition it.causes = (again condition.nodes).filter fun node =>
+        s.several node && it.causes.contains node := by
+      unfold namedTwice
+      dsimp only
+      rw [again_filter]
+      cases limit : s.limit with
+      | none => rfl
+      | some most =>
+        exact ite_eq_right (Nat.not_lt.2
+          (Nat.le_trans (width_filter s _ _ _ _ (Nat.le_refl 1)) (small _ limit)))
+    have skipped := looks_filter steady (keep := fun node => s.several node && it.causes.contains node)
+      (fun node dropped ⟨several, _, is, among⟩ => by cases is; simp [several, among] at dropped)
+      (again_nodup condition.nodes) (.refl s.view)
+    rw [nodes, ← skipped]
+    split
+    · next none =>
+      rw [none]
+      exact all ▸ prof_combine fine condition ▸ by simp [looks, sees]
+    · rw [prof_caseByCase fine condition ((again_nodup _).sublist List.filter_sublist)
+        fun _ _ => by simp [bare], sees]
 
 /-- Even if there are too many of them, it is what it comes to for some of them. -/
 theorem prof_eval_some (fine : s.Fine) (bare : s.assumed = []) (condition : Cond) :
@@ -542,14 +607,12 @@ theorem prof_eval_some (fine : s.Fine) (bare : s.assumed = []) (condition : Cond
     · next nodes _ =>
       have once : (s.namedTwice condition it.causes).Nodup := by
         unfold namedTwice
+        dsimp only
         split
-        · dsimp only
-          split
-          · split
-            · exact List.nodup_nil
-            · exact again_nodup _
+        · split
+          · exact List.nodup_nil
           · exact again_nodup _
-        · exact List.nodup_nil
+        · exact again_nodup _
       exact ⟨_, (prof_caseByCase fine condition once fun _ _ => by simp [bare]).trans
         (by rw [show s.sees = s.view by funext; simp [sees, bare]])⟩
 

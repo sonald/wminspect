@@ -1871,3 +1871,51 @@ fn view_options_come_before_rules() {
     assert_eq!(sim.engine.view().len(), 2);
     assert_eq!(sim.requests().len(), 2);
 }
+
+/// Of a decision that a rule names twice, only matters what tells its values apart.
+#[test]
+fn what_makes_no_difference_is_neither_asked_nor_a_reason() {
+    let key = window(1, 1);
+    for (condition, asked, causes) in [
+        // Whichever of the two it is, only the other question counts.
+        (
+            "all(any(kind=work, kind=dialog), related)",
+            "related",
+            vec!["kind not asked", "related pending (request 1)"],
+        ),
+        (
+            "all(any(kind=work, kind=other), related)",
+            "popup",
+            vec!["kind pending (request 1)", "related not asked"],
+        ),
+        // It is neither of them, so there is nothing to find out about it.
+        (
+            "any(all(mood=calm, not(kind=other)), all(not(mood=calm), kind=other))",
+            "calm",
+            vec!["mood pending (request 1)"],
+        ),
+    ] {
+        let mut sim = Sim::with_model(&format!(
+            "enum Kind {{ work, dialog, other }}
+            enum Mood {{ calm, loud }}
+            decision popup: Bool = decide(\"popup\", inputs=[window.title]);
+            decision quiet: Bool = decide(\"calm\", inputs=[window.title]);
+            decision related: Bool = decide(\"related\", inputs=[window.title]);
+            decision kind: Kind {{
+                when popup => dialog;
+                when attrs.override_redirect=false => work;
+            }}
+            decision mood: Mood {{
+                when quiet => calm;
+                otherwise choose(\"mood\", inputs=[window.title], options=Mood);
+            }}
+            rule r {{ match {condition}; action filter; }}"
+        ));
+        sim.happens(0, EventKind::Create, key, &ordinary("Save?"));
+        let prompts: Vec<String> = sim.requests().iter().map(|it| it.prompt.clone()).collect();
+        assert_eq!(prompts, [asked], "{condition}");
+        let mut named = sim.row(key).unwrap().undecided[0].causes.clone();
+        named.dedup();
+        assert_eq!(named, causes, "{condition}");
+    }
+}

@@ -194,9 +194,10 @@ def outlook : Truth → Unknown
   | unknown it => it
 
 /-- One line of `Truth::choose`: the condition holds, or it makes no difference, or it does not
-hold. -/
+hold. If the same comes next either way, it is not needed. -/
 def choice (whenever : Unknown) (first rest : Next) : Next :=
-  ((whenever.toHold.and first).or (first.and rest)).or (whenever.toNotHold.and rest)
+  if first = rest then first
+  else ((whenever.toHold.and first).or (first.and rest)).or (whenever.toNotHold.and rest)
 
 /-- What it comes to: `first` where `whenever` holds, and otherwise `rest`. -/
 def choose (whenever : Unknown) (first rest : Truth) : Truth :=
@@ -488,15 +489,13 @@ where
       if seen.contains node && !found.contains node then go rest seen (found ++ [node])
       else go rest (node :: seen) found
 
-/-- `Scene::named_twice` -/
+/-- `Scene::named_twice`, among those that stand in the way. -/
 def namedTwice (s : Scene) (condition : Cond) (causes : List Nat) : List Nat :=
-  if causes.any s.several then
-    let nodes := again (condition.nodes.filter s.several)
-    let total := (nodes.map s.width).foldl (· * ·) 1
-    match s.limit with
-    | some limit => if total > limit then [] else nodes
-    | none => nodes
-  else []
+  let nodes := again (condition.nodes.filter fun node => s.several node && causes.contains node)
+  let total := (nodes.map s.width).foldl (· * ·) 1
+  match s.limit with
+  | some limit => if total > limit then [] else nodes
+  | none => nodes
 
 /-- `Scene::case_by_case` -/
 def caseByCase (condition : Cond) (s : Scene) : List Nat → Truth

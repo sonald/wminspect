@@ -229,7 +229,10 @@ theorem prof_choose {it : Unknown} (first rest : Truth) (may : it.mayHold = true
     (choose it first rest).prof = it.prof.mix first.prof rest.prof := by
   have each (a b : Next) :
       (choice it a b).level = Level.mix it.toHold.level it.toNotHold.level a.level b.level := by
-    simp [choice, Level.mix]
+    unfold choice
+    split
+    · next same => rw [same, Level.mix_same]
+    · simp [Level.mix]
   cases first <;> cases rest <;>
     simp [choose, may, Prof.mix, Unknown.prof, each, Prof.yes, Prof.no, outlook]
 

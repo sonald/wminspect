@@ -282,8 +282,12 @@ impl Truth {
             (Truth::False, Truth::False) => Truth::False,
             (then, rest) => {
                 let (then, rest) = (then.outlook(), rest.outlook());
-                // The condition holds, or it makes no difference, or it does not hold.
+                // The condition holds, or it makes no difference, or it does not hold. If the
+                // same comes next either way, it is not needed.
                 let find = |then: &Next, rest: &Next| {
+                    if then == rest {
+                        return then.clone();
+                    }
                     let holds = when.to_hold.and(then);
                     holds.or(&then.and(rest)).or(&when.to_not_hold.and(rest))
                 };

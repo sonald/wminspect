@@ -386,25 +386,30 @@ impl Scene<'_> {
 
     /// Decisions with several possible values that a condition names more than once. Each
     /// comparison by itself may go either way while all of them together cannot: if `k` is
-    /// one of `a` and `b`, then `any(k=a, k=b)` holds.
+    /// one of `a` and `b`, then `any(k=a, k=b)` holds. A decision that does not stand in the
+    /// way makes no difference.
     fn named_twice(&self, cond: &Cond, causes: &[Cause]) -> Vec<NodeId> {
-        let several = |what: &Ref| match what {
-            Ref::Node(id) => {
-                let strict = self.nodes[*id].strict.as_ref();
+        let mut several = BTreeMap::new();
+        for cause in causes {
+            if let Ref::Node(id) = cause.what {
+                let strict = self.nodes[id].strict.as_ref();
                 let strict = strict.filter(|_| self.reading.strict);
-                let possible = strict.unwrap_or(&self.nodes[*id].possible);
-                Some((*id, possible.branches.len() + 1)).filter(|(_, cases)| *cases > 1)
+                let possible = strict.unwrap_or(&self.nodes[id].possible);
+                several.insert(id, possible.branches.len() + 1);
             }
-            _ => None,
-        };
+        }
+        several.retain(|_, cases| *cases > 1);
         let (mut nodes, mut total) = (Vec::new(), 1usize);
-        if causes.iter().any(|cause| several(&cause.what).is_some()) {
+        if !several.is_empty() {
             let mut seen = BTreeSet::new();
-            let sides = cond.tests().into_iter().flat_map(Test::sides);
-            for (node, cases) in sides.filter_map(several) {
-                if !seen.insert(node) && !nodes.contains(&node) {
-                    nodes.push(node);
-                    total = total.saturating_mul(cases);
+            for side in cond.tests().into_iter().flat_map(Test::sides) {
+                if let Ref::Node(node) = side
+                    && let Some(cases) = several.get(node)
+                    && !seen.insert(*node)
+                    && !nodes.contains(node)
+                {
+                    nodes.push(*node);
+                    total = total.saturating_mul(*cases);
                 }
             }
         }
