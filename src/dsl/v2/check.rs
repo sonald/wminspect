@@ -8,7 +8,9 @@ use std::sync::Arc;
 use super::Diagnostic;
 use super::ast::*;
 use super::text::{Pattern, quote};
-use crate::core::facts::{EventKind, FieldId, FieldSet, FieldType, Micros, SECOND, Scope, Value};
+use crate::core::facts::{
+    EventKind, FieldId, FieldType, Micros, SECOND, Scope, Sensitivity, Value,
+};
 use crate::desktop::index::fnv1a;
 
 /// Events are kept in memory for as long as a rule can look back.
@@ -189,6 +191,8 @@ pub struct CompiledBranch {
 pub struct InputDef {
     pub name: String,
     pub source: InputSource,
+    /// What it gives something away of.
+    pub groups: BTreeSet<Sensitivity>,
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +209,16 @@ pub struct CompiledQuery {
     pub options: Vec<String>,
     /// Names the question itself: same text, same choices, same inputs.
     pub fingerprint: String,
+}
+
+impl CompiledQuery {
+    /// Decisions it passes on.
+    pub fn decisions(&self) -> impl Iterator<Item = NodeId> {
+        self.inputs.iter().filter_map(|input| match input.source {
+            InputSource::Value(Ref::Node(id)) => Some(id),
+            _ => None,
+        })
+    }
 }
 
 /// What a decision needs before it is asked at all.
@@ -224,14 +238,20 @@ impl Need {
     }
 }
 
-/// Direct dependencies, for finding out what a change concerns.
+/// What something builds on.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Uses {
-    pub fields: FieldSet,
+    /// Decisions it names itself.
     pub nodes: BTreeSet<NodeId>,
-    /// Looks at recent events of the window.
+    /// Recent events it looks at.
     pub events: Vec<EventQuery>,
+    pub basis: Basis,
 }
+
+/// Names of the fields something depends on, directly or through decisions, each with the
+/// group of data it belongs to. What a model was asked and answered on the way is not among
+/// them: a question only contains what the model may see.
+pub type Basis = BTreeMap<&'static str, Sensitivity>;
 
 #[derive(Debug, Clone)]
 pub struct Node {
@@ -240,7 +260,10 @@ pub struct Node {
     pub requires: Vec<Need>,
     pub branches: Vec<CompiledBranch>,
     pub otherwise: Option<Arc<CompiledQuery>>,
-    pub uses: Uses,
+    /// Decisions its branches name.
+    pub nodes: BTreeSet<NodeId>,
+    /// What its value gives something away of, whichever branch it comes from.
+    pub basis: Basis,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -275,9 +298,9 @@ pub enum CompiledStmt {
         condition: Cond,
         text: String,
         body: Vec<CompiledStmt>,
-        /// The recent events it looks at. Such a condition holds for a whole burst of them,
-        /// of which only the first one acts.
-        events: Vec<EventQuery>,
+        /// If it looks at recent events, it holds for a whole burst of them, of which only
+        /// the first one acts.
+        uses: Box<Uses>,
     },
     Act(CompiledAction),
 }
@@ -409,7 +432,10 @@ pub fn compile(program: &Program) -> Result<Compiled, Vec<Diagnostic>> {
         // Decisions come after the ones they use, so one pass backwards finds them all.
         for id in (0..compiled.nodes.len()).rev() {
             if block.nodes.contains(&id) {
-                block.nodes.extend(&compiled.nodes[id].uses.nodes);
+                let node = &compiled.nodes[id];
+                block.nodes.extend(&node.nodes);
+                let question = node.otherwise.iter();
+                block.nodes.extend(question.flat_map(|it| it.decisions()));
             }
         }
     }
@@ -482,8 +508,8 @@ const SNAPSHOT_FIELDS: [FieldId; 13] = [
 #[derive(Debug, Clone)]
 enum Named {
     Value(Ref, ValueType),
-    /// Several fields under one name.
-    Record(Vec<InputDef>),
+    /// Several fields under one name, with their own names.
+    Record(Vec<(String, Ref)>),
     /// A window, whose fields can be asked for one by one.
     Window(Moment),
     Events(EventQuery),
@@ -503,6 +529,8 @@ struct Checker {
     enums: BTreeMap<String, Vec<String>>,
     decisions: BTreeMap<String, Decision>,
     numbers: HashMap<String, NodeId>,
+    /// What the values of decisions give away, as far as they have been looked at.
+    bases: HashMap<NodeId, Basis>,
     lookback: Micros,
 }
 
@@ -731,10 +759,7 @@ impl Checker {
             Named::Record(
                 fields
                     .filter(|field| field.name().starts_with(&prefix))
-                    .map(|field| InputDef {
-                        name: field.name().to_string(),
-                        source: InputSource::Value(Ref::Field(field)),
-                    })
+                    .map(|field| (field.name().to_string(), Ref::Field(field)))
                     .collect(),
             )
         };
@@ -957,7 +982,7 @@ impl Checker {
                 None
             }
             // The name of a `let` that failed, which has been reported.
-            Ok(Named::Record(inputs)) if inputs.is_empty() => None,
+            Ok(Named::Record(fields)) if fields.is_empty() => None,
             Ok(Named::Record(_) | Named::Window(_)) => {
                 let message = format!("`{path}` has several fields; name one of them");
                 self.error(path.at, message);
@@ -972,15 +997,27 @@ impl Checker {
 
     fn note(&mut self, read: &Ref, uses: &mut Uses) {
         match read {
-            Ref::Field(field) => uses.fields.insert(*field),
+            Ref::Field(field) | Ref::At(_, field) => {
+                uses.basis.insert(field.name(), field.sensitivity());
+                if *field == FieldId::MentionsProject {
+                    // It is as much about the title as about the project.
+                    self.note(&Ref::Field(FieldId::WindowTitle), uses);
+                }
+            }
             Ref::Node(node) => {
                 uses.nodes.insert(*node);
+                uses.basis
+                    .extend(self.bases.get(node).into_iter().flatten());
             }
             Ref::Measure(_, query) => {
                 self.lookback = self.lookback.max(query.last);
                 uses.events.push(query.clone());
+                uses.basis.insert("events", Sensitivity::Basic);
             }
-            Ref::At(..) | Ref::Lifetime | Ref::Let(_) => {}
+            Ref::Lifetime => {
+                uses.basis.insert("lifetime", Sensitivity::Basic);
+            }
+            Ref::Let(_) => {}
         }
     }
 
@@ -1052,12 +1089,7 @@ impl Checker {
 
     // ---- questions
 
-    fn query(
-        &mut self,
-        query: &Query,
-        scope: Option<&BlockScope>,
-        uses: &mut Uses,
-    ) -> Option<CompiledQuery> {
+    fn query(&mut self, query: &Query, scope: Option<&BlockScope>) -> Option<CompiledQuery> {
         let errors = self.errors.len();
         let options = match (&query.ask, &query.options) {
             (Ask::Choose, Some(Options::List(names))) => {
@@ -1089,12 +1121,21 @@ impl Checker {
         }
         let mut inputs: Vec<InputDef> = Vec::new();
         for path in &query.inputs {
-            for input in self.input(path, scope) {
-                if let InputSource::Value(read) = &input.source {
-                    self.note(read, uses);
-                }
-                if !inputs.iter().any(|old| old.name == input.name) {
-                    inputs.push(input);
+            for (name, source) in self.input(path, scope) {
+                let mut own = Uses::default();
+                let groups = match &source {
+                    InputSource::Value(read) => {
+                        self.note(read, &mut own);
+                        own.basis.into_values().collect()
+                    }
+                    InputSource::Events(_) => [Sensitivity::Basic].into(),
+                };
+                if !inputs.iter().any(|old| old.name == name) {
+                    inputs.push(InputDef {
+                        name,
+                        source,
+                        groups,
+                    });
                 }
             }
         }
@@ -1116,7 +1157,8 @@ impl Checker {
         })
     }
 
-    fn input(&mut self, path: &Path, scope: Option<&BlockScope>) -> Vec<InputDef> {
+    /// The inputs a path stands for, by name.
+    fn input(&mut self, path: &Path, scope: Option<&BlockScope>) -> Vec<(String, InputSource)> {
         let named = match self.resolve(path, scope) {
             Ok(named) => named,
             Err(error) => {
@@ -1141,11 +1183,11 @@ impl Checker {
             }
         }
         match named {
-            Named::Value(read, _) => vec![InputDef {
-                name,
-                source: InputSource::Value(read),
-            }],
-            Named::Record(inputs) => inputs,
+            Named::Value(read, _) => vec![(name, InputSource::Value(read))],
+            Named::Record(fields) => fields
+                .into_iter()
+                .map(|(name, read)| (name, InputSource::Value(read)))
+                .collect(),
             Named::Window(moment) => SNAPSHOT_FIELDS
                 .iter()
                 .map(|&field| {
@@ -1154,18 +1196,12 @@ impl Checker {
                         Moment::Window => Ref::Field(field),
                         Moment::Previous => Ref::At(moment, field),
                     };
-                    InputDef {
-                        name: format!("{name}.{short}"),
-                        source: InputSource::Value(read),
-                    }
+                    (format!("{name}.{short}"), InputSource::Value(read))
                 })
                 .collect(),
             Named::Events(query) => {
                 self.lookback = self.lookback.max(query.last);
-                vec![InputDef {
-                    name,
-                    source: InputSource::Events(query),
-                }]
+                vec![(name, InputSource::Events(query))]
             }
         }
     }
@@ -1180,15 +1216,12 @@ impl Checker {
             let field = FieldId::from_name(&name).filter(|field| field.scope() == Scope::Context);
             match field {
                 Some(field) => {
-                    uses.fields.insert(field);
+                    self.note(&Ref::Field(field), &mut uses);
                     requires.push(Need::Field(field));
                 }
-                None if name == "context.project" => {
-                    for &field in FieldId::ALL {
-                        if field.scope() == Scope::Context {
-                            uses.fields.insert(field);
-                        }
-                    }
+                None if name == Need::Project.name() => {
+                    uses.basis
+                        .insert(Need::Project.name(), Sensitivity::Project);
                     requires.push(Need::Project);
                 }
                 None => {
@@ -1238,7 +1271,7 @@ impl Checker {
             self.error(decision.at, message);
         }
         let otherwise = decision.otherwise.as_ref().and_then(|query| {
-            let compiled = self.query(query, None, &mut uses);
+            let compiled = self.query(query, None);
             let fits = matches!(
                 (&ty, query.ask),
                 (ValueType::Bool, Ask::Decide)
@@ -1262,13 +1295,16 @@ impl Checker {
             }
             compiled
         });
+        let number = self.numbers.get(&decision.name).copied();
+        self.bases.extend(number.map(|id| (id, uses.basis.clone())));
         Some(Node {
             name: decision.name.clone(),
             ty,
             requires,
             branches,
             otherwise: otherwise.map(Arc::new),
-            uses,
+            nodes: uses.nodes,
+            basis: uses.basis,
         })
     }
 
@@ -1385,22 +1421,21 @@ impl Checker {
                             }
                             self.report(named)
                         }
-                        LetValue::Query(query) => {
-                            self.query(query, Some(scope), &mut uses).map(|query| {
-                                let ty = match query.ask {
-                                    Ask::Choose => ValueType::Sym(query.options.clone()),
-                                    Ask::Decide => ValueType::Bool,
-                                    Ask::Score => ValueType::Num,
-                                };
-                                let number = scope.lets.len();
-                                scope.lets.push(LetDef {
-                                    name: name.clone(),
-                                    query: Arc::new(query),
-                                });
-                                body.push(CompiledStmt::Let(number));
-                                Named::Value(Ref::Let(number), ty)
-                            })
-                        }
+                        LetValue::Query(query) => self.query(query, Some(scope)).map(|query| {
+                            let ty = match query.ask {
+                                Ask::Choose => ValueType::Sym(query.options.clone()),
+                                Ask::Decide => ValueType::Bool,
+                                Ask::Score => ValueType::Num,
+                            };
+                            let number = scope.lets.len();
+                            scope.nodes.extend(query.decisions());
+                            scope.lets.push(LetDef {
+                                name: name.clone(),
+                                query: Arc::new(query),
+                            });
+                            body.push(CompiledStmt::Let(number));
+                            Named::Value(Ref::Let(number), ty)
+                        }),
                     };
                     // After a mistake the name still exists; one message is enough.
                     let named = named.unwrap_or(Named::Record(Vec::new()));
@@ -1418,7 +1453,7 @@ impl Checker {
                             condition: cond,
                             text: condition.to_string(),
                             body: inner,
-                            events: std::mem::take(&mut uses.events),
+                            uses: Box::new(uses.clone()),
                         });
                     }
                 }
@@ -1478,8 +1513,9 @@ mod tests {
     fn decisions_come_after_the_ones_they_use() {
         let compiled = check(&format!(
             "decision a: Bool {{ when b => true; }}
-             decision b: Bool {{ when role=dialog => true; }} {ROLE}
-             all(a, geom.x>0): pin;"
+             decision b: Bool = decide(\"?\", inputs=[role]); {ROLE}
+             all(a, geom.x>0): pin;
+             on map {{ when a {{ pin; }} }}"
         ))
         .unwrap();
         let names: Vec<&str> = compiled
@@ -1488,10 +1524,57 @@ mod tests {
             .map(|node| node.name.as_str())
             .collect();
         assert_eq!(names, ["role", "b", "a"]);
-        assert_eq!(compiled.nodes[2].uses.nodes, BTreeSet::from([1]));
+        assert_eq!(compiled.nodes[2].nodes, BTreeSet::from([1]));
+        let question = compiled.nodes[1].otherwise.as_ref().unwrap();
+        assert_eq!(question.decisions().collect::<Vec<_>>(), [0]);
         assert_eq!(compiled.rules[0].uses.nodes, BTreeSet::from([2]));
-        let fields: Vec<FieldId> = compiled.rules[0].uses.fields.iter().collect();
-        assert_eq!(fields, [FieldId::GeomX]);
+        assert_eq!(compiled.blocks[0].nodes, BTreeSet::from([0, 1, 2]));
+    }
+
+    #[test]
+    fn a_value_gives_away_what_its_branches_look_at() {
+        use Sensitivity::*;
+        let compiled = check(
+            "decision named: Bool requires context.project.name {
+                 when wm.type=DIALOG => false;
+                 otherwise decide(\"?\", inputs=[window.title, app.id]);
+             }
+             decision outer: Bool {
+                 when not(named) => true;
+                 when events.of(window).last(1s).count()>1 => true;
+                 otherwise decide(\"??\", inputs=[named, wm.class]);
+             }
+             on active_window_changed {
+                 let why = decide(\"???\", inputs=[outer, previous.title, window.mentions_project]);
+                 when all(why, previous.wm.pid=1) { pin(window); }
+             }",
+        )
+        .unwrap();
+        let named = Basis::from([("context.project.name", Project), ("wm.type", Basic)]);
+        assert_eq!(compiled.nodes[0].basis, named);
+        let mut outer = named.clone();
+        outer.insert("events", Basic);
+        assert_eq!(compiled.nodes[1].basis, outer);
+        let groups = |query: &CompiledQuery| -> Vec<BTreeSet<Sensitivity>> {
+            let inputs = query.inputs.iter();
+            inputs.map(|input| input.groups.clone()).collect()
+        };
+        let query = compiled.nodes[1].otherwise.as_ref().unwrap();
+        assert_eq!(groups(query), [[Basic, Project].into(), [Basic].into()]);
+        let block = &compiled.blocks[0];
+        assert_eq!(
+            groups(&block.lets[0].query),
+            [
+                BTreeSet::from([Basic, Project]),
+                [Title].into(),
+                [Title, Project].into()
+            ]
+        );
+        let CompiledStmt::When { uses, .. } = &block.body[1] else {
+            panic!("{:?}", block.body);
+        };
+        // An answer only gives away what the question contained.
+        assert_eq!(uses.basis, Basis::from([("wm.pid", Local)]));
     }
 
     #[test]
@@ -1649,8 +1732,7 @@ mod tests {
         assert_eq!(inputs[0].name, "previous.title");
         assert_eq!(inputs[1].name, "current.title");
         assert_eq!(inputs.last().unwrap().name, "h");
-        let [CompiledStmt::Let(0), CompiledStmt::When { events, .. }] = block.body.as_slice()
-        else {
+        let [CompiledStmt::Let(0), CompiledStmt::When { uses, .. }] = block.body.as_slice() else {
             panic!("{:?}", block.body);
         };
         let earlier = EventQuery {
@@ -1658,7 +1740,7 @@ mod tests {
             kind: None,
             last: 2 * SECOND,
         };
-        assert_eq!(*events, [earlier]);
+        assert_eq!(uses.events, [earlier]);
     }
 
     #[test]

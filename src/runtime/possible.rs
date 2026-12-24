@@ -64,8 +64,7 @@ impl Possible {
         Err(match (lost, &self.end) {
             (Some(reason), _) => Why::Missing(reason.clone()),
             (None, Err(why)) if self.branches.is_empty() => why.clone(),
-            // Whether its question has been put makes no difference here, and must not make
-            // one to the questions that pass this on.
+            // Whether its question has been put makes no difference here.
             (None, _) => Why::Missing(Reason::Ambiguous(self.list())),
         })
     }

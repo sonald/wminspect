@@ -13,7 +13,9 @@ use super::random::{self, Random, Shape, World};
 use super::scene::Reads;
 use super::*;
 use crate::core::facts::*;
-use crate::dsl::v2::check::{Compiled, CompiledAction, CompiledQuery, CompiledRule};
+use crate::dsl::v2::check::{
+    Compiled, CompiledAction, CompiledQuery, CompiledRule, InputDef, InputSource, Ref,
+};
 
 /// What there is to see of a window.
 #[derive(Debug, Clone, PartialEq)]
@@ -185,13 +187,15 @@ fn patient(config: Config) -> Config {
 /// not something that is known: a question that passes it on is another one, whose answer is
 /// not backed either. So either questions do not build on each other, or every answer counts.
 fn vague_program(random: &mut Random) -> (String, Arc<Compiled>, Config) {
+    let chains = random.chance(50);
     let shape = Shape {
-        repeats: random.chance(50),
+        chains,
+        repeats: chains,
         ..NO_BLOCKS
     };
     let (text, program) = random::program(random, shape);
     let mut config = patient(random::config(random, &program));
-    if let Some(model) = config.model.as_mut().filter(|_| shape.repeats) {
+    if let Some(model) = config.model.as_mut().filter(|_| chains) {
         model.profile = None;
     }
     (text, program, config)
@@ -302,11 +306,6 @@ fn nothing_certain_is_taken_back_when_more_is_known() {
 }
 
 /// The engine asks for as little as it can. Asking for the rest makes no difference.
-///
-/// There is one exception. A decision is only passed on to a model if nothing went into it
-/// that the model may not see, and which branch holds can become clear by asking more, though
-/// all of them give the same value. So where something is withheld, answers are the same
-/// whatever a question contains.
 #[test]
 fn what_is_not_asked_would_change_nothing() {
     let mut seen = Seen::default();
@@ -315,14 +314,7 @@ fn what_is_not_asked_would_change_nothing() {
         let (text, program) = random::program(&mut random, NO_BLOCKS);
         let config = patient(random::config(&mut random, &program));
         let script = World::default().script(&mut random, 25);
-        let model = config.model.as_ref();
-        let withheld = model.is_some_and(|model| model.allowed.len() < 3);
-        let answer = if withheld {
-            random::opinion
-        } else {
-            random::answer
-        };
-        let mut desk = Desk::new(&program, &config, |request| answer(request, seed));
+        let mut desk = Desk::new(&program, &config, |request| random::answer(request, seed));
         let mut now = 0;
         for (at, inputs) in script {
             desk.step(at, inputs);
@@ -356,16 +348,30 @@ fn every_question_can_make_a_difference() {
         if queries.len() < 2 {
             continue;
         }
+        // Where a question passes on what others have answered, its own answer can depend on
+        // that, and is good for as little as theirs.
+        let passes_on = |input: &InputDef| matches!(input.source, InputSource::Value(Ref::Node(_)));
+        let chained = queries
+            .iter()
+            .any(|query| query.inputs.iter().any(passes_on));
         let mut config = patient(random::config(&mut random, &program));
         if let Some(profile) = config.model.as_mut().and_then(|it| it.profile.as_mut()) {
             *profile = random::records(&mut random, &program, 100);
             for record in profile.models.values_mut().flatten() {
                 record.scale = vec![(0.0, 0.0), (1.0, 1.0)];
+                if chained {
+                    record.hides_from = Some(0.0);
+                }
             }
         }
         let inputs = World::default().alone(&mut random);
-        let outcome = |answers: &BTreeMap<&str, Answer>| {
-            let answer = |request: &Request| answers[request.prompt.as_str()].clone();
+        let outcome = |answers: &BTreeMap<&str, (usize, Vec<Answer>)>, round: usize| {
+            let answer = |request: &Request| {
+                let (number, answers) = &answers[request.prompt.as_str()];
+                let shown = format!("{round} {:?}", request.inputs);
+                let shown = crate::desktop::index::fnv1a(shown.as_bytes()) as usize;
+                answers[number.wrapping_add(shown) % answers.len()].clone()
+            };
             let mut desk = Desk::new(&program, &config, |it| Outcome::Answer(answer(it)));
             desk.step(0, inputs.clone());
             (desk.looks(), desk.evidence())
@@ -386,16 +392,21 @@ fn every_question_can_make_a_difference() {
                 let others: Vec<_> = others.map(|it| (it.prompt.as_str(), answers(it))).collect();
                 let total: usize = others.iter().map(|(_, answers)| answers.len()).product();
                 // All combinations, those next to each other as different as can be.
-                let mut tries = (0..total).map(|number| number * 7919 % total);
-                let matters = tries.any(|mut number| {
-                    let mut all = known.clone();
+                let mut tries = 0..total * if chained { 50 } else { 1 };
+                let matters = tries.any(|number| {
+                    let (round, mut number) = (number / total, number * 7919 % total);
+                    let one = |answer: &Answer| (0, vec![answer.clone()]);
+                    let mut all: BTreeMap<&str, (usize, Vec<Answer>)> = known
+                        .iter()
+                        .map(|(prompt, it)| (*prompt, one(it)))
+                        .collect();
                     for (prompt, answers) in &others {
-                        all.insert(prompt, answers[number % answers.len()].clone());
+                        all.insert(prompt, (number % answers.len(), answers.clone()));
                         number /= answers.len();
                     }
                     let mut outcomes = answers(query).into_iter().map(|answer| {
-                        all.insert(&query.prompt, answer);
-                        outcome(&all)
+                        all.insert(&query.prompt, one(&answer));
+                        outcome(&all, round)
                     });
                     let first = outcomes.next();
                     outcomes.any(|other| Some(other) != first)
@@ -407,6 +418,7 @@ fn every_question_can_make_a_difference() {
                 );
                 seen.note("asked first", known.is_empty());
                 seen.note("asked later", !known.is_empty());
+                seen.note("asked where answers are passed on", chained);
             }
             let mut receipts = Vec::new();
             for request in requests(&effects) {

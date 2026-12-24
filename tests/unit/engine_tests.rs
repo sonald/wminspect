@@ -983,7 +983,7 @@ fn questions_wait_for_the_ones_they_build_on() {
         request.inputs[0].content,
         Content::Fact(Fact::Known(Value::sym("application")))
     );
-    // A failed input is passed on as missing; the question itself can still be answered.
+    // What has no value is passed on as undecided; the question itself can still be answered.
     let mut sim = Sim::with_model(&rules);
     sim.happens(0, EventKind::Create, key, &ordinary("?"));
     sim.reply(
@@ -993,8 +993,8 @@ fn questions_wait_for_the_ones_they_build_on() {
     );
     let request = sim.requests().pop().unwrap();
     assert_eq!(request.name, "purpose");
-    let upstream = Fact::Missing(Reason::Upstream("refused".into()));
-    assert_eq!(request.inputs[0].content, Content::Fact(upstream));
+    let undecided = Fact::Missing(Reason::Undecided);
+    assert_eq!(request.inputs[0].content, Content::Fact(undecided));
 }
 
 #[test]
@@ -1040,6 +1040,45 @@ fn the_provider_only_sees_what_it_may() {
     assert_eq!(
         sim.labels("intent")[0].state,
         State::Unknown(Reason::NotAuthorized)
+    );
+}
+
+/// A decision whose branches look at something the model may not see is not passed on. So there
+/// is no need to find out what it comes to.
+#[test]
+fn nothing_is_asked_for_an_input_that_is_kept_back() {
+    let rules = "decision small: Bool = decide(\"small\", inputs=[geom.width]);
+        decision inner: Bool {
+            when small => true;
+            when window.title=\"secret*\" => true;
+            otherwise decide(\"inner\", inputs=[wm.class]);
+        }
+        decision outer: Bool = decide(\"outer\", inputs=[inner, geom.height]);
+        outer: highlight;";
+    let asked = |allowed: &[Sensitivity]| {
+        let model = Some(policy(allowed));
+        let config = Config {
+            model,
+            ..Default::default()
+        };
+        let mut sim = Sim::new(rules, config);
+        sim.happens(0, EventKind::Create, window(1, 1), &ordinary("notes"));
+        if sim.requests()[0].name == "small" {
+            sim.answer(MS, 1, Verdict::Bool(true));
+        }
+        let requests = sim.requests().into_iter();
+        let shown = requests.map(|it| (it.name, it.inputs[0].content.clone()));
+        shown.collect::<Vec<_>>()
+    };
+    let withheld = Content::Fact(Fact::Missing(Reason::NotAuthorized));
+    let known = |value| Content::Fact(Fact::Known(value));
+    assert_eq!(asked(&[Sensitivity::Basic]), [("outer".into(), withheld)]);
+    assert_eq!(
+        asked(&[Sensitivity::Basic, Sensitivity::Title]),
+        [
+            ("small".into(), known(Value::Int(640))),
+            ("outer".into(), known(Value::Bool(true)))
+        ]
     );
 }
 

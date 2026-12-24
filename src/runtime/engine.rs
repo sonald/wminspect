@@ -812,9 +812,7 @@ impl Engine {
                 place,
             }));
         }
-        new.possible != old.possible
-            || new.strict != old.strict
-            || new.reads.groups != old.reads.groups
+        new.possible != old.possible || new.strict != old.strict
     }
 
     /// Put the question of a decision, or find out that this is no longer possible.

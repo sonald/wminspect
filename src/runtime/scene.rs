@@ -50,8 +50,6 @@ pub struct Reads {
     pub events: bool,
     /// When the result may change although nothing happens.
     pub wake: Option<Micros>,
-    /// Groups of data that went into it, directly or through other decisions.
-    pub groups: BTreeSet<Sensitivity>,
 }
 
 impl Reads {
@@ -67,7 +65,6 @@ impl Reads {
         self.nodes.extend(&other.nodes);
         self.events |= other.events;
         self.wake_at(other.wake);
-        self.groups.extend(&other.groups);
     }
 }
 
@@ -156,17 +153,10 @@ impl Standing {
         self.result = self.possible.single();
     }
 
-    /// Whether a question that passes this on would be another one without the answers that
-    /// nothing backs. As long as it is open there is no telling.
+    /// Whether a question that passes this on might be another one without the answers that
+    /// nothing backs. It would then have no value, or the answer to some other question.
     fn is_doubtful(&self) -> bool {
-        use Reason::Ambiguous;
-        use Why::{Idle, Missing, Pending};
-        let strict = self.strict.as_ref().map(Possible::single);
-        match (&self.result, strict) {
-            (_, None) | (Err(Idle(_) | Pending(_)), _) => false,
-            (Err(Missing(Ambiguous(_))), Some(Err(Missing(Ambiguous(_))))) => false,
-            (result, Some(strict)) => *result != strict,
-        }
+        self.strict.is_some() && (self.result.is_ok() || !self.firm)
     }
 }
 
@@ -233,7 +223,6 @@ impl Scene<'_> {
             }
             Ref::Field(field) | Ref::At(Moment::Window, field) => {
                 reads.fields.insert(*field);
-                reads.groups.insert(field.sensitivity());
                 let facts = match field.scope() {
                     Scope::Window => self.about(Moment::Window),
                     Scope::Session => Ok(self.session),
@@ -248,18 +237,15 @@ impl Scene<'_> {
                 })
             }
             Ref::At(Moment::Previous, field) => {
-                reads.groups.insert(field.sensitivity());
                 let facts = self.about(Moment::Previous);
                 facts.and_then(|facts| lookup(facts, *field))
             }
             Ref::Lifetime => {
-                reads.groups.insert(Sensitivity::Basic);
                 let window = self.about(Moment::Window);
                 window.and_then(|_| since(self.times.created))
             }
             Ref::Measure(measure, query) => {
                 reads.events = true;
-                reads.groups.insert(Sensitivity::Basic);
                 let window = self.window_of(query);
                 let (number, expires) = self.history.measure(*measure, query, window, self.reach);
                 reads.wake_at(expires);
@@ -293,16 +279,14 @@ impl Scene<'_> {
     }
 
     fn standing(&self, what: &Ref, reads: &mut Reads) -> Option<&Standing> {
-        let standing = match what {
+        match what {
             Ref::Node(node) => {
                 reads.nodes.insert(*node);
-                &self.nodes[*node]
+                Some(&self.nodes[*node])
             }
-            Ref::Let(number) => &self.lets[*number],
-            _ => return None,
-        };
-        reads.groups.extend(&standing.reads.groups);
-        Some(standing)
+            Ref::Let(number) => Some(&self.lets[*number]),
+            _ => None,
+        }
     }
 
     /// Compare something with whatever `check` stands for. A decision that is open is
@@ -541,8 +525,6 @@ impl Scene<'_> {
         if result.backed && nodes.all(|id| self.nodes[*id].strict.is_none()) {
             return;
         }
-        // None of this becomes part of a question.
-        let groups = result.reads.groups.clone();
         let strictly = self.strictly();
         let (branches, held) = strictly.branches(node, &mut result.reads, &mut Vec::new());
         if let (None, Some(query), Via::Branch(_)) = (&held, &node.otherwise, &result.via) {
@@ -551,7 +533,6 @@ impl Scene<'_> {
             self.pose(query, Some(id), ledger, result);
             result.via = via;
         }
-        result.reads.groups = groups;
         let end = match (held, &result.answer) {
             (Some((_, value)), _) => Ok(value),
             (None, Ok(value)) if !result.backed => Err(unproven(value)),
@@ -661,19 +642,17 @@ impl Scene<'_> {
         let (mut waiting, mut wants) = (None, Vec::new());
         for input in &query.inputs {
             let content = match &input.source {
+                // Keep quiet about whether there is something to keep quiet about.
+                _ if !allowed(&input.groups) => {
+                    inputs.withheld = true;
+                    Content::Fact(Fact::Missing(Reason::NotAuthorized))
+                }
                 InputSource::Value(what) => {
-                    let mut own = Reads::default();
-                    let result = self.read(what, &mut own);
-                    let permitted = allowed(&own.groups);
-                    if permitted {
-                        let mut nodes = own.nodes.iter();
-                        inputs.firm &= !nodes.any(|id| self.nodes[*id].is_doubtful());
-                    } else {
-                        // The answer cannot give away what the question did not contain.
-                        own.groups.clear();
+                    if let Ref::Node(id) = what {
+                        inputs.firm &= !self.nodes[*id].is_doubtful();
                     }
-                    reads.include(&own);
-                    Content::Fact(match result {
+                    let is_decision = matches!(what, Ref::Node(_) | Ref::Let(_));
+                    Content::Fact(match self.read(what, reads) {
                         Err(Why::Pending(request)) => {
                             waiting.get_or_insert(request);
                             continue;
@@ -682,42 +661,26 @@ impl Scene<'_> {
                             wants.extend(more);
                             continue;
                         }
-                        // Keep quiet about whether there is something to keep quiet about.
-                        _ if !permitted => {
-                            inputs.withheld = true;
-                            Fact::Missing(Reason::NotAuthorized)
-                        }
                         Ok(value) => {
                             inputs.any = true;
                             Fact::Known(shorten(value))
                         }
-                        // The question stays the same whatever it can still be.
-                        Err(Why::Missing(reason @ Reason::Ambiguous(_))) => {
-                            Fact::Missing(Reason::Upstream(reason.code().to_string()))
-                        }
-                        Err(Why::Missing(reason)) => Fact::Missing(reason),
-                        Err(Why::Failed(error)) => {
-                            Fact::Missing(Reason::Upstream(error.code().to_string()))
-                        }
+                        Err(Why::Missing(reason)) if !is_decision => Fact::Missing(reason),
+                        // Why a decision has no value can depend on what else has been
+                        // asked. The question must not.
+                        Err(Why::Missing(_) | Why::Failed(_)) => Fact::Missing(Reason::Undecided),
                     })
                 }
                 InputSource::Events(events) => {
-                    let about = events.of.map(|moment| self.about(moment)).transpose();
-                    if !allowed(&[Sensitivity::Basic].into()) {
-                        inputs.withheld = true;
-                        Content::Fact(Fact::Missing(Reason::NotAuthorized))
-                    } else if let Err(reason) = about {
-                        Content::Fact(Fact::Missing(reason))
-                    } else {
-                        reads.groups.insert(Sensitivity::Basic);
-                        let titles = allowed(&[Sensitivity::Title].into());
-                        if titles {
-                            reads.groups.insert(Sensitivity::Title);
+                    match events.of.map(|moment| self.about(moment)).transpose() {
+                        Err(reason) => Content::Fact(Fact::Missing(reason)),
+                        Ok(_) => {
+                            let titles = allowed(&[Sensitivity::Title].into());
+                            inputs.withheld |= !titles;
+                            let lines = self.event_lines(events, titles);
+                            inputs.any |= !lines.is_empty();
+                            Content::Events(lines)
                         }
-                        inputs.withheld |= !titles;
-                        let lines = self.event_lines(events, titles);
-                        inputs.any |= !lines.is_empty();
-                        Content::Events(lines)
                     }
                 }
             };

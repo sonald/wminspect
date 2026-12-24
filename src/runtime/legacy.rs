@@ -9,7 +9,7 @@ use crate::core::facts::{
     merge_facts,
 };
 use crate::core::types::{Attributes, Geometry, MapState, Window};
-use crate::dsl::Filter;
+use crate::dsl::filter::{self, Filter};
 use crate::dsl::v2::ast::OnUnknown;
 use crate::dsl::v2::check::{
     Check, Compiled, CompiledAction, CompiledRule, Cond, Moment, Ref, Test, Uses,
@@ -36,10 +36,17 @@ impl LegacyKinds {
     pub fn is_empty(self) -> bool {
         self == Self::default()
     }
+}
 
-    /// Let the program take the version 1 rules into account.
-    pub fn add_to(self, program: &mut Compiled) {
-        let rule = |field, action| CompiledRule {
+/// Let the program take the version 1 rules into account.
+pub fn add_to(program: &mut Compiled, rules: &Filter) {
+    let kinds = LegacyKinds::of(rules);
+    let rule = |field, action, old| {
+        let mut same = rules.rules.iter().filter(|rule| rule.action == old);
+        let titles = same.any(|rule| rule.rule.reads_names());
+        let fields = VISIBLE.iter();
+        let fields = fields.filter(|&&field| titles || field != FieldId::WindowTitle);
+        CompiledRule {
             name: NAME.to_string(),
             text: NAME.to_string(),
             condition: Cond::Test(Test {
@@ -50,18 +57,20 @@ impl LegacyKinds {
             on_unknown: OnUnknown::Show,
             action,
             uses: Uses {
-                fields: [field].into_iter().collect(),
+                basis: fields.map(|it| (it.name(), it.sensitivity())).collect(),
                 ..Default::default()
             },
-        };
-        if self.pins {
-            let action = CompiledAction::Pin(Moment::Window);
-            program.rules.insert(0, rule(FieldId::LegacyPinned, action));
         }
-        if self.filters {
-            let action = CompiledAction::Filter;
-            program.rules.insert(0, rule(FieldId::LegacyShown, action));
-        }
+    };
+    if kinds.pins {
+        let action = CompiledAction::Pin(Moment::Window);
+        let rule = rule(FieldId::LegacyPinned, action, filter::Action::Pin);
+        program.rules.insert(0, rule);
+    }
+    if kinds.filters {
+        let action = CompiledAction::Filter;
+        let rule = rule(FieldId::LegacyShown, action, filter::Action::FilterOut);
+        program.rules.insert(0, rule);
     }
 }
 

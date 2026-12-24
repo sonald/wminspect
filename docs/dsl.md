@@ -606,6 +606,8 @@ Any model can be wrong and sure of it. A wrong mark does little harm, but nobody
 
 The rules alone say what is asked. A record only says what an answer is good for, so a question without one is put all the same.
 
+A decision among the inputs of another question is passed on with its value, or as `undecided` if it has none, without the reason. The value can give away whatever its `requires` and its branches look at. So if the service may not see all of that, the decision is left out, whichever branch holds. In the same way `window.mentions_project` needs both `title` and `project`.
+
 The numbers of two models do not mean the same, and those of one model change when it is trained again. A record therefore says what they turned out to mean. A score stands for the score people gave, so `distraction>0.5` is the same rule whoever answers; without a record it stays unknown. A confidence is the model's own word for how likely it is right, and `--min-confidence` corrects it only as far as the cases contradict it: a few answers change nothing, many can show that a model is right more or less often than it says. `--explain` shows both numbers, as in `score 0.51 taken for 0.67`. Scores never hide a window. Where a question can be put in words, as in `purpose=entertainment`, prefer that to a score.
 
 Every listed window can raise several questions. Adding `--preset semantic-clean` keeps their number small.

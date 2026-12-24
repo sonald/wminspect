@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::legacy::{LegacyKinds, LegacyRules};
+use super::legacy::{self, LegacyKinds, LegacyRules};
 use super::mention::Mentions;
 use super::record::Recorder;
 use super::*;
@@ -35,7 +35,7 @@ pub struct Session {
 /// The rules of both versions as the engine takes them.
 pub fn compile(rules: &RuleSet) -> Result<Compiled, SheetDecodeError> {
     let (_, mut program) = rules.compile()?;
-    LegacyKinds::of(&rules.legacy).add_to(&mut program);
+    legacy::add_to(&mut program, &rules.legacy);
     Ok(program)
 }
 

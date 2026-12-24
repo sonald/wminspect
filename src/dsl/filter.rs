@@ -324,6 +324,18 @@ impl FilterRule {
         })
     }
 
+    /// Whether it looks at window titles, which are names here.
+    pub(crate) fn reads_names(&self) -> bool {
+        match self {
+            FilterRule::Adhoc | FilterRule::ClientsOnly => false,
+            FilterRule::Single { pred, .. } => *pred == Predicate::Name,
+            FilterRule::All(rules) | FilterRule::Any(rules) => {
+                rules.iter().any(|rule| rule.reads_names())
+            }
+            FilterRule::Not(rule) => rule.reads_names(),
+        }
+    }
+
     /// Check combinations the types cannot rule out. Sheets are checked when they are
     /// decoded, so nothing the user writes can reach a closure that has no meaning.
     pub(crate) fn validate(&self) -> Result<(), String> {

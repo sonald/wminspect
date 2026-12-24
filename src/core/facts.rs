@@ -348,6 +348,8 @@ pub enum Reason {
     NoBranch,
     /// A decision can still have any of these values, and nothing will tell which.
     Ambiguous(String),
+    /// A decision has no value, whatever the reason. Other questions are not told more.
+    Undecided,
     /// The model declined to answer.
     Abstained,
     /// The answer is less certain than required, in percent.
@@ -396,6 +398,7 @@ impl Reason {
             Reason::NoEvidence => "no_evidence",
             Reason::NoBranch => "no_branch",
             Reason::Ambiguous(_) => "ambiguous",
+            Reason::Undecided => "undecided",
             Reason::Abstained => "abstained",
             Reason::LowConfidence(_) => "low_confidence",
             Reason::Unproven(_) => "unproven",

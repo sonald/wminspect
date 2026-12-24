@@ -215,13 +215,13 @@ impl Engine {
                     condition,
                     text,
                     body,
-                    events,
+                    uses,
                 } => loop {
                     let truth = run.scene(self).eval(condition, &mut Reads::default());
                     match truth {
                         Truth::True => {
                             // Otherwise another event of the same burst has seen to it.
-                            break self.is_first(run, path, events)
+                            break self.is_first(run, path, &uses.events)
                                 && self.walk(run, block, body, text, path);
                         }
                         Truth::False => break false,

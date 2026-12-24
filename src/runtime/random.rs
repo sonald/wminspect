@@ -52,8 +52,10 @@ pub struct Shape {
     /// Numbers about recent events.
     pub measures: bool,
     pub blocks: bool,
-    /// Decisions that are used in several places, also by other questions. Without this no two
-    /// things that are unknown have to do with each other.
+    /// Questions that pass on what other decisions come to.
+    pub chains: bool,
+    /// Decisions that are used in several places. Without this no two things that are unknown
+    /// have to do with each other.
     pub repeats: bool,
 }
 
@@ -62,6 +64,7 @@ impl Shape {
         clocks: true,
         measures: true,
         blocks: true,
+        chains: true,
         repeats: true,
     };
 }
@@ -232,7 +235,7 @@ impl Writer<'_> {
         ]
         .map(str::to_string)
         .into();
-        if self.shape.repeats {
+        if self.shape.chains {
             known.extend(self.names.iter().map(|(name, _)| name.clone()));
             known.extend(self.names.last().map(|(name, _)| name.clone()));
         }
@@ -245,6 +248,9 @@ impl Writer<'_> {
         let inputs: Vec<String> = (0..1 + self.random.below(3))
             .filter_map(|_| self.random.take(&mut known))
             .collect();
+        if !self.shape.repeats {
+            self.names.retain(|(name, _)| !inputs.contains(name));
+        }
         let number = match self.shape.repeats {
             // Two decisions may well ask the same.
             true => self.random.below(4) as u32,
