@@ -49,12 +49,6 @@ jobs:
     - name: Build release
       run: cargo build --release --verbose
 
-    - name: Release binaries with cargo zip
-      run: |
-        cargo install cargo-binstall
-        cargo binstall cargo-zip
-        cargo zip --release
-
   coverage:
     runs-on: ubuntu-latest
     
@@ -89,7 +83,8 @@ jobs:
       with:
         files: target/coverage/tests.lcov
         name: codecov-umbrella
-        fail_ci_if_error: true
+        # An outage of the service says nothing about the code.
+        fail_ci_if_error: false
 
   benchmark:
     runs-on: ubuntu-latest
