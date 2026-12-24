@@ -157,6 +157,12 @@ fn looks(engine: &Engine) -> BTreeMap<WindowKey, Look> {
     windows.map(|(key, it)| (*key, look(&it.row))).collect()
 }
 
+fn compile(text: &str) -> Arc<Compiled> {
+    let mut rules = crate::dsl::RuleSet::default();
+    rules.add_text(text).unwrap();
+    Arc::new(session::compile(&rules).unwrap())
+}
+
 fn receipt(request: &Request, outcome: Outcome) -> Input {
     Input::Receipt(Completion {
         request: request.id,
@@ -510,6 +516,79 @@ fn the_order_of_answers_makes_no_difference() {
     seen.at_least(20);
 }
 
+/// A condition about recent events holds for a whole burst of them. The first event for which
+/// it does acts, and the next one that acts has none of the earlier events in common with it.
+#[test]
+fn a_burst_is_reported_once() {
+    const KINDS: [&str; 5] = [
+        "configure",
+        "title_changed",
+        "property_changed",
+        "map",
+        "unmap",
+    ];
+    const MEASURES: [&str; 5] = [
+        "count()>0",
+        "count()>1",
+        "count()<3",
+        "distinct_sizes()>1",
+        "size_reversals()>0",
+    ];
+    let mut seen = Seen::default();
+    for seed in 0..random::runs(1000) {
+        let mut random = Random(seed);
+        let on = random.one(&KINDS);
+        let counted = match random.below(3) {
+            0 => String::new(),
+            1 => format!(".kind({on})"),
+            _ => format!(".kind({})", random.one(&KINDS)),
+        };
+        let last = random.one(&[100, 300]);
+        let measure = random.one(&MEASURES);
+        let also = random.one(&["wm.modal", "not(wm.modal)", "window.title<>\"\""]);
+        let condition = format!("all(events.of(window){counted}.last({last}ms).{measure}, {also})");
+        let script = World::default().script(&mut random, 100);
+        let acts = |rules: &str| -> Vec<(WindowKey, Micros)> {
+            let mut engine =
+                Engine::new(compile(&format!("version 2; {rules}")), Config::default());
+            let mut acts = Vec::new();
+            for (at, inputs) in &script {
+                let effects = engine.step(*at, inputs.clone());
+                acts.extend(effects.into_iter().filter_map(|effect| match effect {
+                    Effect::Act(act) => Some((act.window?, *at)),
+                    _ => None,
+                }));
+            }
+            acts
+        };
+        let once = acts(&format!(
+            "on {on} {{ when {condition} {{ highlight(window); }} }}"
+        ));
+        // What a decision looks at is its own affair, so this acts every time.
+        let always = acts(&format!(
+            "decision held: Bool {{ when {condition} => true; }}
+             on {on} {{ when held {{ highlight(window); }} }}"
+        ));
+        let mut right = Vec::new();
+        for (number, (window, at)) in always.iter().enumerate() {
+            let near = |(other, before): &(WindowKey, Micros)| {
+                other == window && at - before < last * MILLISECOND
+            };
+            if !always[..number].iter().any(near) {
+                right.push((*window, *at));
+            }
+        }
+        assert_eq!(once, right, "seed {seed}: on {on} {condition}\n{always:?}");
+        seen.note("reported", !once.is_empty());
+        seen.note("not reported again", always.len() > once.len());
+        let again = |(window, _): &(WindowKey, Micros)| {
+            once.iter().filter(|(other, _)| other == window).count() > 1
+        };
+        seen.note("a second burst", once.iter().any(again));
+    }
+    seen.at_least(20);
+}
+
 /// A window that is hidden for certain would be hidden as well if the answers that nothing
 /// backs had never come.
 #[test]
@@ -589,10 +668,8 @@ fn common<'a>(mut looks: impl Iterator<Item = &'a Look>) -> Look {
 #[test]
 fn every_state_of_semantic_clean_is_judged_right() {
     use FieldId::*;
-    let mut rules = crate::dsl::RuleSet::default();
     let sheet = crate::dsl::builtin_sheet_preset("semantic-clean").unwrap();
-    rules.add_text(sheet.rule_text).unwrap();
-    let program = Arc::new(session::compile(&rules).unwrap());
+    let program = compile(sheet.rule_text);
     let roles = program.queries().next().unwrap().options.clone();
 
     let names = |names: &[&str]| names.iter().map(|&name| Value::sym(name)).collect();
@@ -713,6 +790,12 @@ fn every_state_of_semantic_clean_is_judged_right() {
         }
         let mut positions = 0..properties.len();
         let Some(lost) = positions.find(|&it| digit(state, it).0 == sizes[it] - 1) else {
+            // Everything is known, if only that it is not there. A decision passes over that,
+            // so nothing is left open but what a rule compares itself.
+            let compared = properties.len() - 1;
+            let is_there = digit(state, compared).0 < sizes[compared] - 2;
+            let open = answered.contains(&UNDECIDED);
+            assert!(!(is_there && open), "{:?}", facts(state));
             continue;
         };
         let (last, below) = digit(state, lost);

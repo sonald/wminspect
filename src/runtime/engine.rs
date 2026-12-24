@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::blocks::{Collection, Run};
+use super::blocks::{Collection, EventCondition, Run};
 use super::history::{History, PastEvent, Reach};
 use super::ledger::{Asker, Key, Ledger, Question, Subscriber};
 use super::logic::{Next, Truth, Why};
@@ -133,8 +133,8 @@ pub struct Engine {
     pub(super) history: History,
     pub(super) runs: BTreeMap<u64, Run>,
     pub(super) last_run: u64,
-    /// Conditions of event blocks that hold for a window and have acted on it.
-    pub(super) latched: HashSet<(usize, usize, Option<WindowKey>)>,
+    /// When conditions of event blocks about recent events held.
+    pub(super) held: BTreeMap<EventCondition, BTreeSet<Micros>>,
     pub(super) collections: Vec<Collection>,
     /// Events whose blocks a recording does not tell enough about.
     pub(super) unjudged: BTreeSet<EventId>,
@@ -161,7 +161,7 @@ impl Engine {
             history: History::default(),
             runs: BTreeMap::new(),
             last_run: 0,
-            latched: HashSet::new(),
+            held: BTreeMap::new(),
             collections: Vec::new(),
             unjudged: BTreeSet::new(),
             effects: Vec::new(),
@@ -477,7 +477,6 @@ impl Engine {
             // The active window vanishes before the switch to the next one is announced.
             self.last_active = Some((key, window.facts));
         }
-        self.latched.retain(|(_, _, window)| *window != Some(key));
     }
 
     fn switch_active(&mut self, event: &WindowEvent) {
@@ -1074,6 +1073,10 @@ impl Engine {
             .unwrap_or(Micros::MAX)
             .min(self.now.saturating_sub(lookback + patience));
         self.history.forget_before(keep);
+        self.held.retain(|_, times| {
+            times.retain(|at| *at >= keep);
+            !times.is_empty()
+        });
     }
 }
 

@@ -275,9 +275,9 @@ pub enum CompiledStmt {
         condition: Cond,
         text: String,
         body: Vec<CompiledStmt>,
-        /// Conditions about recent events stay true for a whole burst. They fire when they
-        /// become true for a window, not on every event of the burst.
-        latch: Option<usize>,
+        /// The recent events it looks at. Such a condition holds for a whole burst of them,
+        /// of which only the first one acts.
+        events: Vec<EventQuery>,
     },
     Act(CompiledAction),
 }
@@ -494,7 +494,6 @@ struct BlockScope {
     event: EventKind,
     names: HashMap<String, Named>,
     lets: Vec<LetDef>,
-    latches: usize,
     nodes: BTreeSet<NodeId>,
 }
 
@@ -1355,7 +1354,6 @@ impl Checker {
             event,
             names: HashMap::new(),
             lets: Vec::new(),
-            latches: 0,
             nodes: BTreeSet::new(),
         };
         let body = self.body(&block.body, &mut scope);
@@ -1414,17 +1412,13 @@ impl Checker {
                     ..
                 } => {
                     let cond = self.condition(condition, Some(scope), &mut uses);
-                    let latch = (!uses.events.is_empty()).then(|| {
-                        scope.latches += 1;
-                        scope.latches - 1
-                    });
                     let inner = self.body(inner, scope);
                     if let Some(cond) = cond {
                         body.push(CompiledStmt::When {
                             condition: cond,
                             text: condition.to_string(),
                             body: inner,
-                            latch,
+                            events: std::mem::take(&mut uses.events),
                         });
                     }
                 }
@@ -1655,10 +1649,16 @@ mod tests {
         assert_eq!(inputs[0].name, "previous.title");
         assert_eq!(inputs[1].name, "current.title");
         assert_eq!(inputs.last().unwrap().name, "h");
-        let [CompiledStmt::Let(0), CompiledStmt::When { latch, .. }] = block.body.as_slice() else {
+        let [CompiledStmt::Let(0), CompiledStmt::When { events, .. }] = block.body.as_slice()
+        else {
             panic!("{:?}", block.body);
         };
-        assert_eq!(*latch, Some(0));
+        let earlier = EventQuery {
+            of: Some(Moment::Previous),
+            kind: None,
+            last: 2 * SECOND,
+        };
+        assert_eq!(*events, [earlier]);
     }
 
     #[test]

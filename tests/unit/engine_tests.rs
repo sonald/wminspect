@@ -1322,8 +1322,38 @@ fn a_burst_of_resizes_is_reported_once() {
     assert_eq!(sim.actions(), []);
 }
 
-/// The same scenario as a sheet, which asks nobody, and with a question that only explains
-/// what the numbers have already marked.
+/// No event counts for two reports, so a pause as long as the rule looks back starts anew.
+#[test]
+fn a_burst_ends_when_none_of_its_events_counts_any_more() {
+    use EventKind::*;
+    let acts = |rules: &str, events: &[(u64, EventKind, u32)]| -> Vec<u64> {
+        let mut sim = Sim::new(rules, Config::default());
+        for id in 1..=2 {
+            sim.happens(0, Present, window(id, id.into()), &ordinary("w"));
+        }
+        for &(at, kind, id) in events {
+            sim.happens(at * MS, kind, window(id, id.into()), &[]);
+        }
+        let number = |act: &Action| (act.event - 3) as usize;
+        let acts = sim.actions();
+        acts.iter().map(|act| events[number(act)].0).collect()
+    };
+    // A window that shows itself for a moment, twice and once more later.
+    let flash =
+        "on unmap { when events.of(window).kind(map).last(1s).count()>0 { highlight(window); } }";
+    let events = [0, 500, 10_000].map(|at| [(at, Map, 1), (at + 100, Unmap, 1)]);
+    assert_eq!(acts(flash, &events.concat()), [100, 10_100]);
+    // The number goes up and down around the limit.
+    let often = "on configure { when events.of(window).kind(configure).last(1s).count()>2 { highlight(window); } }";
+    let events = [0, 400, 800, 1500, 1700, 3000, 3100, 3200].map(|at| (at, Configure, 1));
+    assert_eq!(acts(often, &events), [800, 3200]);
+    // Two windows with a burst each are not the same as one burst that is about all windows.
+    let events = [0, 100, 200, 300].map(|at| [(at, Configure, 1), (at + 50, Configure, 2)]);
+    assert_eq!(acts(often, &events.concat()), [200, 250]);
+    let any = often.replace(".of(window)", "");
+    assert_eq!(acts(&any, &events.concat()), [100]);
+}
+
 /// An event that found its burst already reported does not think again when an answer comes.
 #[test]
 fn a_late_answer_does_not_report_a_burst_again() {
@@ -1346,6 +1376,8 @@ fn a_late_answer_does_not_report_a_burst_again() {
     assert_eq!(sim.actions().len(), 1);
 }
 
+/// The same scenario as a sheet, which asks nobody, and with a question that only explains
+/// what the numbers have already marked.
 #[test]
 fn a_resize_loop_is_marked_before_it_is_explained() {
     let found = "capture(before=1s, after=500ms);";

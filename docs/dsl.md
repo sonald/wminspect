@@ -566,7 +566,7 @@ on destroy {
 - `window` is the window the event is about. `last_snapshot` is the same in `on destroy`; `current` and `previous` are the two windows in `on active_window_changed`. As inputs they stand for the title, class, type, state, size and application; `current.title` names a single field.
 - `lifetime` is known when the creation was observed.
 - `events.last(2s)` are the events of the last two seconds, of all windows. `.of(window)` and `.kind(configure)` select, and `.count()`, `.distinct_sizes()` and `.size_reversals()` give numbers to compare. The last two are unknown if the size after one of the events could not be read. Rules outside of blocks can use `events.of(window)` too.
-- A `when` on such numbers acts once per burst, not once per event.
+- A `when` on such numbers acts once per burst, not once per event. It acts again once none of the events that made it hold before counts any more. With `.of(window)` every window has bursts of its own.
 
 ### Built-in Sheets
 

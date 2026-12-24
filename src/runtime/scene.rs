@@ -338,7 +338,8 @@ impl Scene<'_> {
         }
     }
 
-    fn window_of(&self, query: &EventQuery) -> Option<WindowKey> {
+    /// Whose events a query is about, or nobody's in particular.
+    pub fn window_of(&self, query: &EventQuery) -> Option<WindowKey> {
         match query.of? {
             Moment::Window => self.window,
             Moment::Previous => self.previous.map(|(key, _)| key),

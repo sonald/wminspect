@@ -12,11 +12,14 @@ use super::scene::{Reading, Reads, Scene, Standing, Times};
 use super::*;
 use crate::core::facts::{FieldId, Observation, SECOND};
 use crate::dsl::v2::check::{
-    CompiledAction, CompiledBlock, CompiledStmt, Moment, NodeId, TRACE_LEAD,
+    CompiledAction, CompiledBlock, CompiledStmt, EventQuery, Moment, NodeId, TRACE_LEAD,
 };
 
 /// A trace of a window that stays open ends here.
 const LONGEST_TRACE: Micros = 60 * SECOND;
+
+/// A condition about recent events: its block, its position there, and whose events it is about.
+pub(super) type EventCondition = (usize, Vec<usize>, Vec<Option<WindowKey>>);
 
 /// One event block at work on one event.
 pub(super) struct Run {
@@ -34,10 +37,9 @@ pub(super) struct Run {
     lets: Vec<Standing>,
     /// Statements that have been carried out, by their position.
     done: BTreeSet<Vec<usize>>,
-    /// Conditions about a burst that held, by their position, and whether this event was the
-    /// first of the burst to find that. Settled once, however long the run lasts.
+    /// Conditions about recent events that held, by their position, and whether this event was
+    /// the first of its burst to find that. Settled once, however long the run lasts.
     bursts: BTreeMap<Vec<usize>, bool>,
-    first: bool,
     due: bool,
 }
 
@@ -131,7 +133,6 @@ impl Engine {
                 lets: vec![Standing::default(); block.lets.len()],
                 done: BTreeSet::new(),
                 bursts: BTreeMap::new(),
-                first: true,
                 due: true,
             };
             self.runs.insert(run.id, run);
@@ -156,7 +157,6 @@ impl Engine {
             self.refresh_run(&mut run, block);
             let on = format!("on {}", block.event.name());
             let waiting = self.walk(&mut run, block, &block.body, &on, &mut Vec::new());
-            run.first = false;
             if waiting || run.wake().is_some() {
                 self.runs.insert(id, run);
             }
@@ -215,27 +215,16 @@ impl Engine {
                     condition,
                     text,
                     body,
-                    latch,
+                    events,
                 } => loop {
                     let truth = run.scene(self).eval(condition, &mut Reads::default());
-                    let latch = latch.map(|latch| (run.block, latch, run.window));
                     match truth {
                         Truth::True => {
-                            let mut first = || latch.is_none_or(|it| self.latched.insert(it));
-                            if !*run.bursts.entry(path.clone()).or_insert_with(&mut first) {
-                                // An earlier event of the same burst has seen to it.
-                                break false;
-                            }
-                            break self.walk(run, block, body, text, path);
+                            // Otherwise another event of the same burst has seen to it.
+                            break self.is_first(run, path, events)
+                                && self.walk(run, block, body, text, path);
                         }
-                        Truth::False => {
-                            if let Some(latch) = latch
-                                && run.first
-                            {
-                                self.latched.remove(&latch);
-                            }
-                            break false;
-                        }
+                        Truth::False => break false,
                         Truth::Unknown(unknown) if unknown.lost().is_some() => {
                             self.unjudged.insert(run.event.id);
                             break false;
@@ -251,6 +240,25 @@ impl Engine {
             path.pop();
         }
         waiting
+    }
+
+    /// Whether a condition that looks at these events holds for the first time in a burst. Two
+    /// times belong to the same burst if there can be an event that counts for both.
+    fn is_first(&mut self, run: &mut Run, path: &[usize], events: &[EventQuery]) -> bool {
+        let Some(last) = events.iter().map(|query| query.last).max() else {
+            return true;
+        };
+        if let Some(first) = run.bursts.get(path) {
+            return *first;
+        }
+        let scene = run.scene(self);
+        let whose = events.iter().map(|query| scene.window_of(query)).collect();
+        let held = self.held.entry((run.block, path.to_vec(), whose));
+        let held = held.or_default();
+        let first = !held.iter().any(|at| at.abs_diff(run.at) < last);
+        held.insert(run.at);
+        run.bursts.insert(path.to_vec(), first);
+        first
     }
 
     fn ask_let(&mut self, run: &mut Run, block: &CompiledBlock, number: usize) -> bool {
