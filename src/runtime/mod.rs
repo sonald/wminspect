@@ -23,6 +23,7 @@ pub mod ledger;
 pub mod legacy;
 pub mod logic;
 pub mod mention;
+pub mod possible;
 pub mod profile;
 #[cfg(test)]
 mod random;

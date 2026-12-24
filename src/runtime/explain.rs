@@ -44,8 +44,8 @@ pub struct DecisionLine {
     pub state: State,
     /// The branch that held, or the request that was answered.
     pub how: String,
-    /// Branches that could not be judged, with the reason.
-    pub skipped: Vec<String>,
+    /// Branches before that which could not be judged, with the reason.
+    pub unclear: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -163,7 +163,7 @@ impl Engine {
         nodes
             .map(|(node, standing)| DecisionLine {
                 name: node.name.clone(),
-                state: standing.state.clone(),
+                state: standing.state(),
                 how: match &standing.via {
                     Via::Branch(number) => {
                         format!("branch {number}: {}", node.branches[number - 1].text)
@@ -171,18 +171,24 @@ impl Engine {
                     Via::Rule => String::new(),
                     Via::Request(_) | Via::Cache(_) => self.describe_request(standing),
                 },
-                skipped: standing
-                    .skipped
-                    .iter()
-                    .map(|(number, causes)| {
-                        format!(
-                            "branch {number} skipped: {}",
-                            self.causes(causes).join(", ")
-                        )
-                    })
-                    .collect(),
+                unclear: self.unclear_branches(standing),
             })
             .collect()
+    }
+
+    fn unclear_branches(&self, standing: &Standing) -> Vec<String> {
+        let open = standing.possible.branches.iter().map(|branch| {
+            let causes = self.causes(&branch.when.causes).join(", ");
+            let line = format!("branch {} may give {}", branch.number, branch.value);
+            (branch.number, format!("{line}: {causes}"))
+        });
+        let skipped = standing.skipped.iter().map(|(number, causes)| {
+            let causes = self.causes(causes).join(", ");
+            (*number, format!("branch {number} skipped: {causes}"))
+        });
+        let mut lines: Vec<_> = open.chain(skipped).collect();
+        lines.sort();
+        lines.into_iter().map(|(_, line)| line).collect()
     }
 
     fn describe_request(&self, standing: &Standing) -> String {
@@ -303,8 +309,8 @@ impl Display for Explanation {
                 write!(f, "  {}", line.how)?;
             }
             writeln!(f)?;
-            for skipped in &line.skipped {
-                writeln!(f, "  {:<22}   {skipped}", "")?;
+            for branch in &line.unclear {
+                writeln!(f, "  {:<22}   {branch}", "")?;
             }
         }
         for line in &self.rules {

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use super::blocks::{Collection, Run};
 use super::history::{History, PastEvent, Reach};
 use super::ledger::{Asker, Key, Ledger, Question, Subscriber};
-use super::logic::{Next, Truth};
+use super::logic::{Next, Truth, Why};
 use super::scene::{Mapped, Reads, Scene, Standing, Times, text_of};
 use super::*;
 use crate::core::facts::{FieldId, FieldSet, MILLISECOND, Observation, Stacking, merge_facts};
@@ -57,7 +57,7 @@ impl Window {
         self.asleep = true;
         for node in &mut self.nodes {
             let revision = node.revision;
-            *node = Standing::new(State::Idle);
+            *node = Standing::default();
             node.revision = revision;
         }
     }
@@ -265,7 +265,8 @@ impl Engine {
                 .values()
                 .flat_map(|window| &window.nodes)
                 .any(|node| {
-                    node.retry.is_some() && node.state == State::Failed(ProviderError::Overloaded)
+                    let overloaded = Why::Failed(ProviderError::Overloaded);
+                    node.retry.is_some() && node.unanswered() == Some(&overloaded)
                 })
     }
 
@@ -352,7 +353,7 @@ impl Engine {
             Input::Deadline => {
                 self.ledger.close();
                 for window in self.windows.values_mut() {
-                    window.touch(|node| matches!(node.state, State::Pending(_)));
+                    window.touch(|node| matches!(node.unanswered(), Some(Why::Pending(_))));
                 }
                 self.runs.values_mut().for_each(Run::revisit);
             }
@@ -417,7 +418,7 @@ impl Engine {
                     created: (event.kind == EventKind::Create).then_some(event.at),
                     mapped: Mapped::No,
                 },
-                nodes: vec![Standing::new(State::Idle); self.program.nodes.len()],
+                nodes: vec![Standing::default(); self.program.nodes.len()],
                 event: event.id,
                 event_at: event.at,
                 event_kind: event.kind,
@@ -595,7 +596,7 @@ impl Engine {
         self.touch(&asked.key);
         if cancelled || overloaded {
             // The budget has room again.
-            self.touch_state(&State::Unknown(Reason::BudgetExhausted));
+            self.touch_unanswered(|why| *why == Why::Missing(Reason::BudgetExhausted));
         }
     }
 
@@ -611,13 +612,14 @@ impl Engine {
         }
     }
 
-    /// Everything in this state has to be looked at again.
-    fn touch_state(&mut self, state: &State) {
+    /// Whoever has no answer for such a reason has to look at it again.
+    fn touch_unanswered(&mut self, concerned: impl Fn(&Why) -> bool) {
+        let concerned = |standing: &Standing| standing.unanswered().is_some_and(&concerned);
         for window in self.windows.values_mut() {
-            window.touch(|node| node.state == *state);
+            window.touch(concerned);
         }
         for run in self.runs.values_mut() {
-            if run.standings().any(|standing| standing.state == *state) {
+            if run.standings().any(concerned) {
                 run.revisit();
             }
         }
@@ -765,14 +767,15 @@ impl Engine {
     ) -> bool {
         self.ledger.stats.evaluations += 1;
         let same_question = new.key() == old.key();
+        let same_answer = same_question && new.possible.end == old.possible.end;
         if same_question {
             new.revision = old.revision;
             new.since = old.since;
             new.event = old.event;
             if let Some(key) = new.key() {
-                new.via = match old.state {
-                    _ if new.state == old.state => old.via.clone(),
-                    State::Pending(request) => self.ledger.via(key, Some(request)),
+                new.via = match old.unanswered() {
+                    _ if same_answer => old.via.clone(),
+                    Some(Why::Pending(request)) => self.ledger.via(key, Some(*request)),
                     _ => self.ledger.via(key, None),
                 };
             }
@@ -781,9 +784,8 @@ impl Engine {
             new.since = self.now;
             new.event = subscriber.event;
         }
-        let news = !same_question || new.state != old.state;
-        if news {
-            if let (State::Pending(request), Some(_)) = (&new.state, &new.question) {
+        if !same_answer {
+            if let Some(Why::Pending(request)) = new.unanswered() {
                 self.ledger.join(
                     *request,
                     Subscriber {
@@ -796,20 +798,20 @@ impl Engine {
             if matches!(new.via, Via::Cache(_)) {
                 self.ledger.stats.cache_hits += 1;
             }
-            if new.state.is_settled() {
-                self.effects.push(Effect::Label(Label {
-                    event: subscriber.event,
-                    window: subscriber.window,
-                    name: name.to_string(),
-                    state: new.state.clone(),
-                    via: new.via.clone(),
-                    place,
-                }));
-            }
         }
-        new.state != old.state
-            || new.proven != old.proven
-            || new.wants != old.wants
+        let state = new.state();
+        if state.is_settled() && (!same_question || state != old.state()) {
+            self.effects.push(Effect::Label(Label {
+                event: subscriber.event,
+                window: subscriber.window,
+                name: name.to_string(),
+                state,
+                via: new.via.clone(),
+                place,
+            }));
+        }
+        new.possible != old.possible
+            || new.strict != old.strict
             || new.reads.groups != old.reads.groups
     }
 
@@ -817,7 +819,7 @@ impl Engine {
     /// Returns whether its state may have changed.
     fn demand(&mut self, window: &mut Window, id: NodeId) -> bool {
         let node = &window.nodes[id];
-        let Some(question) = node.question.clone().filter(|_| node.state == State::Idle) else {
+        let Some(question) = node.unasked().cloned() else {
             return false;
         };
         let ready = node.since + self.config.settle;
@@ -833,8 +835,7 @@ impl Engine {
         window.requests += u32::from(asked);
         // While it is being looked at, nobody else reaches this window.
         let spent = asked && self.ledger.is_spent();
-        window
-            .touch(|node| node.key() == Some(&question.key) || spent && node.state == State::Idle);
+        window.touch(|node| node.key() == Some(&question.key) || spent && node.unasked().is_some());
         true
     }
 
@@ -851,7 +852,7 @@ impl Engine {
         // Others may have the same question without having had to ask it.
         self.touch(&question.key);
         if self.ledger.is_spent() {
-            self.touch_state(&State::Idle);
+            self.touch_unanswered(|why| matches!(why, Why::Idle(_)));
         }
         true
     }
@@ -869,8 +870,7 @@ impl Engine {
                 CompiledAction::Capture { .. } | CompiledAction::SaveTrace => {
                     let truth = scene.eval(&rule.condition, &mut reads);
                     if let Truth::Unknown(unknown) = &truth
-                        && unknown.may_be_true
-                        && let Next::Ask(wants) = unknown.next()
+                        && let Next::Ask(wants) = &unknown.to_hold
                     {
                         ruling.wants.extend(wants);
                     }
@@ -884,23 +884,18 @@ impl Engine {
                 _ if !listed => {}
                 CompiledAction::Filter => {
                     let truth = weigh(&scene, rule, &mut reads);
-                    match &truth {
-                        Truth::True => {}
-                        Truth::False => {
-                            ruling.hidden_by.get_or_insert(number);
-                        }
-                        Truth::Unknown(unknown) => {
-                            if rule.on_unknown == OnUnknown::Hide {
-                                ruling.hidden_by.get_or_insert(number);
-                            }
-                            ruling.undecided.push(Undecided {
-                                rule: rule.name.clone(),
-                                open: unknown.can_change(),
-                                causes: self.causes(&unknown.causes),
-                            });
-                        }
+                    let hide = rule.on_unknown == OnUnknown::Hide;
+                    if let Truth::Unknown(unknown) = &truth {
+                        ruling.undecided.push(Undecided {
+                            rule: rule.name.clone(),
+                            open: unknown.can_change(),
+                            causes: self.causes(&unknown.causes),
+                        });
                     }
-                    filters.push(truth);
+                    if truth == Truth::False || hide && truth != Truth::True {
+                        ruling.hidden_by.get_or_insert(number);
+                    }
+                    filters.push(if hide { truth.or_false() } else { truth });
                 }
                 CompiledAction::Pin(_) => {
                     let truth = scene.eval(&rule.condition, &mut reads);
@@ -922,17 +917,15 @@ impl Engine {
             // Filters work together like all(), rules with the same effect like any().
             match Truth::all(filters) {
                 Truth::Unknown(unknown) if unknown.can_change() => {
-                    if let Next::Ask(wants) = unknown.next() {
+                    if let Next::Ask(wants) = unknown.to_tell() {
                         ruling.wants.extend(wants);
                     }
                 }
                 Truth::False => {}
-                _ if ruling.hidden_by.is_some() => {}
                 _ => {
                     for rules in [pins, highlights] {
                         if let Truth::Unknown(unknown) = Truth::any(rules)
-                            && unknown.may_be_true
-                            && let Next::Ask(wants) = unknown.next()
+                            && let Next::Ask(wants) = unknown.to_hold
                         {
                             ruling.wants.extend(wants);
                         }
@@ -986,14 +979,14 @@ impl Engine {
     fn labels(&self, window: &Window) -> Vec<(String, State)> {
         let nodes = self.program.nodes.iter().zip(&window.nodes);
         nodes
-            .filter(|(_, standing)| match standing.state {
-                State::Ready(_) | State::Failed(_) => true,
+            .filter(|(_, standing)| match &standing.result {
+                Ok(_) | Err(Why::Failed(_) | Why::Missing(Reason::Ambiguous(_))) => true,
                 // Waiting for itself, not for something it builds on.
-                State::Pending(_) => standing.question.is_some(),
-                State::Unknown(_) => standing.question.is_some(),
-                State::Idle => false,
+                Err(Why::Pending(_)) => matches!(standing.unanswered(), Some(Why::Pending(_))),
+                Err(Why::Missing(_)) => standing.question.is_some(),
+                Err(Why::Idle(_)) => false,
             })
-            .map(|(node, standing)| (node.name.clone(), standing.state.clone()))
+            .map(|(node, standing)| (node.name.clone(), standing.state()))
             .collect()
     }
 
@@ -1037,7 +1030,7 @@ impl Engine {
         let live = self.windows.values().flat_map(|window| &window.nodes);
         let runs = self.runs.values().flat_map(Run::standings);
         for standing in live.chain(runs) {
-            if let (State::Pending(_), Some(key)) = (&standing.state, standing.key()) {
+            if let (Some(Why::Pending(_)), Some(key)) = (standing.unanswered(), standing.key()) {
                 wanted.insert(key.clone());
             }
         }
@@ -1100,7 +1093,9 @@ impl Via {
 /// filter that needs such an answer to hide one is undecided.
 pub(super) fn weigh(scene: &Scene, rule: &CompiledRule, reads: &mut Reads) -> Truth {
     match scene.eval(&rule.condition, reads) {
-        Truth::False if rule.action == CompiledAction::Filter => scene.eval_proven(&rule.condition),
+        Truth::False if rule.action == CompiledAction::Filter => {
+            scene.eval_strictly(&rule.condition)
+        }
         truth => truth,
     }
 }
@@ -1432,8 +1427,8 @@ mod tests {
             let nodes = engine.windows.values().flat_map(|window| &window.nodes);
             nodes
                 .map(|node| {
-                    let settled = (node.state.clone(), node.via.clone(), node.proven);
-                    (settled, node.skipped.clone(), node.wants.clone())
+                    let possible = (node.possible.clone(), node.strict.clone());
+                    (possible, node.via.clone(), node.skipped.clone())
                 })
                 .collect()
         };

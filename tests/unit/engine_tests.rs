@@ -380,6 +380,135 @@ fn facts_hide_windows_whoever_would_answer() {
     assert!(sim.row(key).is_none());
 }
 
+/// A client may say something that nobody can read. What it says could be anything, so the
+/// decision can still go either way.
+#[test]
+fn a_branch_that_cannot_be_judged_hides_no_window() {
+    let rules = "enum Kind { dialog, work, other }
+        decision kind: Kind {
+            when wm.modal=true => dialog;
+            when attrs.override_redirect=false => work;
+        }";
+    let run = |filter: &str, modal: Option<Observation>| {
+        let mut sim = Sim::new(&format!("{rules} {filter}"), Config::default());
+        let key = window(1, 1);
+        let mut event = sim.event(0, EventKind::Create, key, &ordinary("w"));
+        event.facts.extend(modal.map(|it| (FieldId::WmModal, it)));
+        sim.step(0, vec![Input::Event(event)]);
+        (sim.row(key), sim.engine.explain(key).unwrap().to_string())
+    };
+    let missing = |reason| Some(Observation::missing(reason, "test", 0));
+    let malformed = || missing(Reason::Unreadable("not atoms".into()));
+
+    let (row, why) = run("kind=dialog: filter;", malformed());
+    let row = row.expect("the window is still there");
+    assert_eq!(row.undecided[0].causes, ["kind may be dialog or work"]);
+    assert!(!row.undecided[0].open);
+    assert!(row.labels.iter().any(|(name, _)| name == "kind"));
+    assert!(why.contains("kind                   unknown: may be dialog or work  branch 2: "));
+    assert!(why.contains("branch 1 may give dialog: wm.modal unreadable(not atoms)"));
+    // It is no other kind whatever the property says.
+    assert!(run("kind=other: filter;", malformed()).0.is_none());
+    let (row, _) = run("not(kind=other): filter;", malformed());
+    assert_eq!(row.unwrap().undecided, []);
+
+    // Without the property the window is certainly not modal.
+    for modal in [None, missing(Reason::NotSet)] {
+        let (row, why) = run("kind=dialog: filter;", modal);
+        assert!(row.is_none());
+        assert!(why.contains("branch 1 skipped: wm.modal not_set"), "{why}");
+    }
+}
+
+/// The reference shows an example with what `--explain` says about it.
+#[test]
+fn the_reference_quotes_explanations_correctly() {
+    let reference = include_str!("../../docs/dsl.md");
+    let blocks: Vec<&str> = reference.split("```").skip(1).step_by(2).collect();
+    let example = |block: &&str| block.contains("decision at_work");
+    let position = blocks.iter().position(example).unwrap();
+    let rules = blocks[position].trim_start().strip_prefix("version 2;");
+    let mut sim = Sim::with_model(rules.unwrap());
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Create, key, &ordinary("tide.rs"));
+    sim.reply(0, 1, Outcome::Failed(ProviderError::Timeout));
+    assert!(sim.row(key).is_some());
+    let why = sim.engine.explain(key).unwrap().to_string();
+    for line in blocks[position + 1].trim().lines() {
+        assert!(why.contains(line), "{line}\n{why}");
+    }
+}
+
+/// An answer about something doubtful is no better, even if the model is known to be good at
+/// the question.
+#[test]
+fn doubt_carries_over_to_the_questions_that_build_on_it() {
+    let rules = "enum Kind { work, overlay }
+        decision role: Kind = choose(\"what role\", inputs=[window.title], options=Kind);
+        decision kind: Kind = choose(\"what is it\", inputs=[ROLE window.title], options=Kind);
+        kind=work: filter;";
+    let run = |inputs: &str, names: &[&str]| {
+        let mut policy = measured(Some(0.8));
+        let models = &mut policy.profile.as_mut().unwrap().models;
+        let record = &mut models.get_mut("known").unwrap()[0];
+        record.inputs = names.iter().map(|name| name.to_string()).collect();
+        let config = Config {
+            model: Some(policy),
+            ..Default::default()
+        };
+        let mut sim = Sim::new(&rules.replace("ROLE", inputs), config);
+        let key = window(1, 1);
+        sim.happens(0, EventKind::Create, key, &ordinary("tide.rs"));
+        for step in 1.. {
+            let Some(request) = sim.requests().get(step as usize - 1).cloned() else {
+                break;
+            };
+            let outcome = Outcome::Answer(Answer {
+                verdict: Verdict::Choice("overlay".into()),
+                confidence: Some(0.9),
+                model: Some("known".into()),
+            });
+            sim.reply(step * SECOND, request.id, outcome);
+        }
+        (sim.requests().len(), sim.row(key))
+    };
+    assert_eq!(run("", &["window.title"]), (1, None));
+    let (asked, row) = run("role,", &["role", "window.title"]);
+    assert_eq!(asked, 2);
+    let row = row.expect("the window is still there");
+    assert_eq!(row.undecided[0].causes, ["kind unproven(overlay)"]);
+}
+
+/// A question costs time and money, so it has to be able to make a difference.
+#[test]
+fn only_answers_that_can_matter_are_asked_for() {
+    let rules = "decision first: Bool = decide(\"first\", inputs=[window.title]);
+        decision second: Bool = decide(\"second\", inputs=[window.title]);";
+    let asked = |rule: &str, answers: &[bool]| -> Vec<String> {
+        let mut sim = Sim::with_model(&format!("{rules} {rule}"));
+        sim.happens(0, EventKind::Create, window(1, 1), &ordinary("w"));
+        for (request, answer) in (1..).zip(answers) {
+            sim.answer(request * MS, request, Verdict::Bool(*answer));
+        }
+        let requests = sim.requests().into_iter();
+        requests.map(|request| request.name).collect()
+    };
+    // Nothing binds the window to a project, so the first answer cannot make this hold.
+    let either = "any(all(binding.project=\"tidepool\", first), second)";
+    assert_eq!(asked(&format!("{either}: highlight;"), &[]), ["second"]);
+    assert_eq!(asked(&format!("{either}: pin;"), &[false]), ["second"]);
+    // It takes both to be sure that a filter fails, but one to be sure that it holds.
+    let filter = format!("{either}: filter;");
+    assert_eq!(asked(&filter, &[true]), ["second"]);
+    assert_eq!(asked(&filter, &[false]), ["second", "first"]);
+    // If unknown is as good as no, only a yes is of interest.
+    let hide = format!("rule {{ match {either}; on_unknown hide; action filter; }}");
+    assert_eq!(asked(&hide, &[false]), ["second"]);
+    let hopeless =
+        "rule { match all(binding.project=\"tidepool\", first); on_unknown hide; action filter; }";
+    assert_eq!(asked(hopeless, &[]), [""; 0]);
+}
+
 /// The experiment in section 11 of the design.
 #[test]
 fn answers_go_to_the_window_that_asked() {

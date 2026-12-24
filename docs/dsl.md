@@ -474,7 +474,7 @@ Sets are tested with `has(app.categories, "WebBrowser")`, which compares whole e
 
 ### Decisions
 
-A decision gives a name to something worth knowing about a window. Its branches are tried in order, and the first one that holds decides. `otherwise` asks a model.
+A decision gives a name to something worth knowing about a window. Its branches are tried in order, and the first one that holds decides. If none does, `otherwise` asks a model.
 
 ```
 version 2;
@@ -495,14 +495,45 @@ rule ordinary { match role=application; on_unknown show; action filter; }
 - `choose` picks one of the options, `decide` answers yes or no (type `Bool`), and `score` gives a number from 0 to 1 (type `Score`).
 - `inputs` lists all that a model gets to see. Decisions can be inputs of other decisions.
 - `requires context.project` makes the result unknown, without a question, as long as no project is given.
-- A question is only put when a rule cannot be settled without the answer: not for a window that a filter has already dropped, nor for a decision that no rule uses.
+- A question is only put when a rule cannot be settled without the answer: not for a window that a filter has already dropped, nor for a decision that no rule uses, nor when the rule stays undecided whatever the answer is. Questions are put one after the other, in the order in which the conditions are written.
 - An answer is reused while the inputs stay the same. Moving a window changes nothing for a decision that does not read its position.
 
 Models are off unless `--provider` chooses one, and rules cannot turn them on. Without a model the branches still work, and the rest stays unknown.
 
 ### Unknown values
 
-`not(x)` of an unknown is unknown, `all(...)` is false as soon as one part is false, and `any(...)` is true as soon as one part is true.
+Something without a value is one of two things:
+
+- **It is not there.** The client does not set `wm.class`, or the window is not bound to a project. That much is certain: a comparison with it does not hold, and neither does its opposite.
+- **There is no telling.** A property cannot be read, the window was gone too soon, a question is open, has failed or was declined. The comparison may hold or not.
+
+A condition about either is unknown. `not(x)` of an unknown is unknown, `all(...)` is false as soon as one part is false, and `any(...)` is true as soon as one part is true.
+
+A decision keeps every value it can still have:
+
+1. The first branch that holds gives the last possible value. Without one it is the answer to the question, and without an answer it can be anything.
+2. A branch before that may hold adds its value. One about something that is not there cannot hold and is passed over.
+
+```
+version 2;
+enum Kind { work, other }
+decision at_work: Bool = decide("Is this window used for work?", inputs=[window.title]);
+decision kind: Kind {
+    when at_work=true => work;
+    when attrs.override_redirect=false => other;
+}
+rule only_work { match kind=work; action filter; }
+```
+
+A comparison with a decision holds if it holds for every possible value, fails if it fails for every one, and is unknown otherwise. Until the question here has an answer, `kind` is `work` or `other`, so an ordinary window stays and is marked. `--explain` tells which branches may still hold and why:
+
+```
+at_work                failed: timeout  request 1, mock/test, asking again in 2s
+kind                   unknown: may be work or other  branch 2: attrs.override_redirect=false
+                         branch 1 may give work: at_work failed: timeout
+```
+
+So a filter only drops a window that is out whatever the missing facts and answers turn out to be.
 
 | Action | The condition holds | The condition is unknown |
 |---|---|---|

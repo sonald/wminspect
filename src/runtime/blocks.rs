@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::engine::Engine;
 use super::history::Reach;
 use super::ledger::{Asker, Subscriber};
-use super::logic::{Next, Truth};
+use super::logic::{Next, Truth, Why};
 use super::scene::{Reads, Scene, Standing, Times};
 use super::*;
 use crate::core::facts::{FieldId, Observation, SECOND};
@@ -127,8 +127,8 @@ impl Engine {
                 previous: self.previous().cloned(),
                 session: self.session.clone(),
                 context: self.context.clone(),
-                nodes: vec![Standing::new(State::Idle); program.nodes.len()],
-                lets: vec![Standing::new(State::Idle); block.lets.len()],
+                nodes: vec![Standing::default(); program.nodes.len()],
+                lets: vec![Standing::default(); block.lets.len()],
                 done: BTreeSet::new(),
                 bursts: BTreeMap::new(),
                 first: true,
@@ -179,8 +179,7 @@ impl Engine {
     fn ask_nodes(&mut self, run: &mut Run, block: &CompiledBlock, wants: &[NodeId]) -> bool {
         let mut progress = false;
         for &id in wants {
-            let node = &run.nodes[id];
-            if let Some(question) = node.question.clone().filter(|_| node.state == State::Idle) {
+            if let Some(question) = run.nodes[id].unasked().cloned() {
                 let name = self.program.nodes[id].name.clone();
                 self.put(&name, &question);
                 progress = true;
@@ -241,12 +240,11 @@ impl Engine {
                             self.unjudged.insert(run.event.id);
                             break false;
                         }
-                        Truth::Unknown(unknown) if unknown.may_be_true => match unknown.next() {
+                        Truth::Unknown(unknown) => match unknown.to_hold {
                             Next::Ask(wants) if self.ask_nodes(run, block, &wants) => {}
                             Next::Wait(_) => break true,
                             _ => break false,
                         },
-                        Truth::Unknown(_) => break false,
                     }
                 },
             };
@@ -258,26 +256,18 @@ impl Engine {
     fn ask_let(&mut self, run: &mut Run, block: &CompiledBlock, number: usize) -> bool {
         let def = &block.lets[number];
         loop {
-            let mut new = Standing::new(State::Idle);
-            run.scene(self)
-                .pose(&def.query, None, &self.ledger, &mut new);
+            let mut new = run.scene(self).ask(&def.query, &self.ledger);
             let old = &run.lets[number];
             self.succeed(&def.name, old, &mut new, run.subscriber(), Place::Block);
+            let (question, result) = (new.unasked().cloned(), new.result.clone());
             run.lets[number] = new;
-            let new = &run.lets[number];
-            match (&new.state, new.question.clone()) {
-                (State::Pending(_), _) => return true,
-                (State::Idle, Some(question)) => {
+            match (question, result) {
+                (Some(question), _) => {
                     self.put(&def.name, &question);
                     self.refresh_run(run, block);
                 }
-                (State::Idle, None) => {
-                    let wants = new.wants.clone();
-                    if !self.ask_nodes(run, block, &wants) {
-                        return false;
-                    }
-                }
-                _ => return false,
+                (None, Err(Why::Idle(wants))) if self.ask_nodes(run, block, &wants) => {}
+                (None, result) => return matches!(result, Err(Why::Pending(_))),
             }
         }
     }
@@ -319,8 +309,8 @@ impl Engine {
             because: because.to_string(),
             labels: nodes
                 .chain(names)
-                .filter(|(_, standing)| standing.state != State::Idle)
-                .map(|(name, standing)| (name.clone(), standing.state.clone()))
+                .map(|(name, standing)| (name.clone(), standing.state()))
+                .filter(|(_, state)| *state != State::Idle)
                 .collect(),
             gaps: gaps(&run.lets),
             kind: ActionKind::Highlight,

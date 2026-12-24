@@ -346,6 +346,8 @@ pub enum Reason {
     NoEvidence,
     /// No branch applies and the decision has no `otherwise`.
     NoBranch,
+    /// A decision can still have any of these values, and nothing will tell which.
+    Ambiguous(String),
     /// The model declined to answer.
     Abstained,
     /// The answer is less certain than required, in percent.
@@ -367,6 +369,16 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// Nothing is unknown here: there is no such thing for this window.
+    pub fn is_absence(&self) -> bool {
+        match self {
+            Reason::NotSet => true,
+            // A decoration belongs to no application.
+            Reason::App(status) => status == "not_applicable",
+            _ => false,
+        }
+    }
+
     /// It was known at the time, but the recording does not tell.
     pub fn is_lost(&self) -> bool {
         matches!(self, Reason::Redacted | Reason::NotRecorded)
@@ -383,6 +395,7 @@ impl Reason {
             Reason::MissingContext(_) => "missing_context",
             Reason::NoEvidence => "no_evidence",
             Reason::NoBranch => "no_branch",
+            Reason::Ambiguous(_) => "ambiguous",
             Reason::Abstained => "abstained",
             Reason::LowConfidence(_) => "low_confidence",
             Reason::Unproven(_) => "unproven",
@@ -406,6 +419,7 @@ impl Display for Reason {
                 write!(f, "{}({detail})", self.code())
             }
             Reason::App(status) => write!(f, "app_{status}"),
+            Reason::Ambiguous(values) => write!(f, "may be {values}"),
             Reason::LowConfidence(percent) => write!(f, "low_confidence({percent}%)"),
             _ => f.write_str(self.code()),
         }

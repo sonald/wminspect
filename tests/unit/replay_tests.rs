@@ -190,12 +190,12 @@ fn what_was_left_out_is_not_made_up() {
         "when window.title=\"private*\" => overlay; when wm.type",
     );
     let comparison = compare(&record(RULES, BTreeSet::new()), &by_title);
-    // The later branches would give an answer, but it might be the wrong one.
+    // The later branches would give an answer, but it might be the wrong one. The first
+    // window stays in either case.
     assert_eq!(
         changes(&comparison),
         [
             "0x1#1 role: other -> unknown: redacted ?",
-            "0x1#1 shown: yes -> yes ?",
             "0x2#1 role: notification -> unknown: redacted ?",
             "0x2#1 shown: no -> yes ?",
         ]
