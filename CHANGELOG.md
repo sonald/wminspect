@@ -1,3 +1,16 @@
+##  0.5.1 (2026-12-24)
+
+#### Bug Fixes
+
+*   Version 2 rules that compare two times, like `session.mapped_for > session.user_time_hint`, are looked at again when one passes the other, not at the next event
+*   `session.mapped_for` begins anew in every decision when a window comes back
+*   A window that waits because the request budget is spent, or for a question that another one has asked meanwhile, says so at once
+*   Conditions of an event block see the state of a question asked by a `let` before them
+*   A late answer no longer makes an event block report the same burst of events twice
+*   `events.of(previous)` is an error outside `on active_window_changed`, where there is no previous window. It used to count events without noticing new ones
+*   Very small and very large numbers in rules are written so that they can be read back
+*   Absurdly long durations in rules do not crash debug builds
+
 ##  0.5.0 (2026-12-24)
 
 #### Version 2 of the Rule Language
