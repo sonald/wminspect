@@ -64,10 +64,23 @@ graph LR
 - **platform/collector**: One thread that turns X11 notifications into events with the facts they changed. Identity comes from the client window, not from its frame, and a reused window id starts a new generation.
 - **dsl/v2**: Lexer, parser and checker. The checker resolves all names and types and works out which decision reads what.
 - **runtime/engine**: A state machine without threads, clock or network. It is given events, answers and the time, and returns rows, questions and actions; that is what makes a recording replay exactly.
+- **runtime/possible**: What a decision can come to while something it depends on is not known: every value of a branch that may hold, and of what comes after it. A filter drops a window only if none of them would keep it.
+- **runtime/disclosure**: Which fields decide whether a question is put. Being asked tells a service something about them, so wminspect names those it may not see.
 - **runtime/ledger**: Which questions are under way and which answers are known. An answer only reaches a window through the question that window has now, so a late one ends up in the history.
 - **runtime/profile**: What was measured about models, by name and question: what their numbers mean, and when an answer may hide a window. Recordings keep the raw answers and the records.
 - **providers**: Whoever answers: a script for tests, or a decision service. They have a bounded queue and never block the engine.
 - **teach**: Corrections, the conditions they suggest, and their check against other sessions.
+
+Whatever the rules are, the following holds. The tests in `runtime/laws` try it with random rules, windows and answers:
+
+1. What is certain stays so when more becomes known.
+2. A question that is not put would have changed nothing.
+3. Every question that is put can make a difference.
+4. The order in which answers come makes none.
+5. No window is hidden because of an answer that nothing backs.
+6. `semantic-clean` judges every state it can tell apart as the values it has not seen would have it.
+7. One burst of events is reported once.
+8. Being asked tells a model nothing it may not see, unless the user was warned.
 
 ## Diagrams
 

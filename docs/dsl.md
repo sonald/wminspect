@@ -525,7 +525,7 @@ decision kind: Kind {
 rule only_work { match kind=work; action filter; }
 ```
 
-A comparison with a decision holds if it holds for every possible value, fails if it fails for every one, and is unknown otherwise. So does a condition that names a decision more than once: `any(kind=work, kind=other)` holds for an ordinary window here whatever `at_work` is.
+A comparison with a decision holds if it holds for every possible value, fails if it fails for every one, and is unknown otherwise. So does a condition that names a decision more than once: `any(kind=work, kind=other)` holds for an ordinary window here whatever `at_work` is. Every rule is judged by itself, though: of two filters `kind=work` and `kind=other` one must fail, but as long as neither is known to, the window stays and is marked. And if one condition has more than 1000 combinations of values to look at, each comparison in it is taken by itself.
 
 Until the question has an answer, `kind` is `work` or `other`, so an ordinary window stays and is marked. `--explain` tells which branches may still hold and why, and in a line `otherwise ...` what keeps a question after them from having an answer:
 

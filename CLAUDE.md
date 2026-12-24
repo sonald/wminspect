@@ -99,7 +99,9 @@ src/
 │   └── collector.rs # Version 2: notifications to events with facts
 ├── desktop/        # Desktop entry index, and which entry a window belongs to
 ├── runtime/        # Version 2: engine (no threads, clock or network), requests,
-│                   # history, explanations, recording and replay, records of models
+│                   # history, explanations, recording and replay, records of models,
+│                   # what decisions can still be, what being asked gives away; laws
+│                   # that hold for every program, tried with random ones
 ├── providers/      # Who answers questions: scripted replies, System One services
 ├── driver.rs       # Threads of a version 2 run
 ├── terminal.rs     # Output of version 2 runs
@@ -133,7 +135,7 @@ Key types:
 - `FilterItem`: Complete rule with condition and action
 - `Op`: Comparison operators (=, <>, >, <, etc.)
 
-Version 2 sources start with `version 2;`. `v2::parse` gives a `Program`, `v2::compile` checks names, types and cycles and gives a `Compiled` for the engine. Values are three-valued: an unknown keeps its reason and is never treated as false.
+Version 2 sources start with `version 2;`. `v2::parse` gives a `Program`, `v2::compile` checks names, types and cycles and gives a `Compiled` for the engine. Values are three-valued: an unknown keeps its reason and is never treated as false. A decision keeps every value it can still have (`runtime/possible.rs`), and only something that is certainly not there (`Reason::NotSet`) lets a branch be passed over. The meaning is written down in docs/dsl.md under "Unknown values" and "Asking a Model".
 
 ### Pattern Matching System
 `OptimizedWildcardMatcher` provides:
@@ -156,6 +158,7 @@ The codebase uses Rust features for conditional compilation:
 ### Test Organization
 - Unit tests: Embedded in each module with `#[cfg(test)]`
 - Integration tests: `tests/` directory with CLI and X11 interaction tests
+- Laws: `src/runtime/laws.rs` has what must hold of every version 2 program, tried with the random programs and worlds of `runtime/random.rs` and with every state of `semantic-clean`. `WMINSPECT_PROGRAMS=100000 cargo test --release --lib laws` tries more of them, and a failure names its seed. A change of the meaning of rules keeps these laws or changes them on purpose
 - Benchmarks: `benches/filter_bench.rs` for performance testing
 
 ### Key Test Patterns
@@ -191,6 +194,7 @@ The project uses a layered error handling approach:
 - DSL modifications require updating both parser (`filter.rs`) and grammar documentation
 - Version 2 syntax changes also go into `dsl/v2/grammar.ebnf` and docs/dsl.md, which tests compare; a new field is a line in the table of `core/facts.rs`, whatever fills it, and a row in docs/dsl.md
 - New built-in sheets need a file in `sheets/` and an entry in `dsl/presets.rs`
+- What a model may get to see is settled by the checker (`InputDef::groups`, `Basis` in `dsl/v2/check.rs`), never at run time: anything new that rules can read needs its group in `Checker::note`
 - No model is the standard: numbers of a model (scores, confidence) mean something only through its record (`runtime/profile.rs`, written by `evals/cases.py profile`). Built-in sheets name kinds instead of comparing scores, and nothing is tuned to the model at hand
 - Answers of a model that turn out wrong go into a dataset: `evals/cases.py add`, for the made-up desktop of `evals/desk.py` into `evals/made-up.jsonl`, for real applications (`evals/apps.py`) into `evals/apps.jsonl`. Cases of a real desktop hold window titles and never go into the repository or to a hosted service
 - New predicates need enum updates and parsing logic in `parse_cond()`
