@@ -699,37 +699,60 @@ def Truth.known? : Truth → Option Bool
   | no => some false
   | unknown _ => none
 
+/-- The filters among rules that come to this, by number, and whether they leave out what is
+unknown. -/
+def filters (rules : List (Action × Truth)) : List (Nat × Bool × Truth) :=
+  rules.zipIdx.filterMap fun
+    | ((.filter hide, truth), number) => some (number, hide, truth)
+    | _ => none
+
+def Action.isPin : Action → Bool
+  | pin => true
+  | _ => false
+
+def Action.isHighlight : Action → Bool
+  | highlight => true
+  | _ => false
+
+def Action.isGather : Action → Bool
+  | gather => true
+  | _ => false
+
+/-- The rules with some other action, by number. -/
+def chosen (kind : Action → Bool) (rules : List (Action × Truth)) : List (Nat × Truth) :=
+  rules.zipIdx.filterMap fun ((action, truth), number) =>
+    if kind action then some (number, truth) else none
+
+/-- The first one that holds. -/
+def holding (rules : List (Nat × Truth)) : Option Nat :=
+  (rules.find? fun (_, truth) => truth matches .yes).map (·.1)
+
+/-- What the filters come to together. -/
+def together (rules : List (Nat × Bool × Truth)) : Truth :=
+  .all (rules.map fun (_, hide, truth) => if hide then truth.orFalse else truth)
+
+/-- What to ask so that one of them holds. -/
+def wantsOne (rules : List (Nat × Truth)) : List Nat :=
+  (Truth.any (rules.map (·.2))).wantsToHold
+
 /-- `Engine::judge`, once it is known what each rule comes to. Evidence is gathered for every
 window, while the other rules only matter for those that are listed. -/
 def judge (rules : List (Action × Truth)) (listed : Bool) : Ruling :=
-  let numbered := rules.zipIdx
-  let evidence := numbered.filterMap fun
-    | ((.gather, truth), number) => some (number, truth)
-    | _ => none
-  let filters := numbered.filterMap fun
-    | ((.filter hide, truth), number) => some (number, hide, truth)
-    | _ => none
-  let pins := numbered.filterMap fun
-    | ((.pin, truth), number) => some (number, truth)
-    | _ => none
-  let highlights := numbered.filterMap fun
-    | ((.highlight, truth), number) => some (number, truth)
-    | _ => none
-  let holding (rules : List (Nat × Truth)) : Option Nat :=
-    (rules.find? fun (_, truth) => truth matches .yes).map (·.1)
+  let evidence := chosen Action.isGather rules
   let ruling : Ruling := {
     evidence := evidence.map fun (number, truth) => (number, truth.known?)
     wants := evidence.flatMap fun (_, truth) => truth.wantsToHold }
   if listed then
-    let marks := [pins, highlights].flatMap fun rules => (Truth.any (rules.map (·.2))).wantsToHold
-    let together := Truth.all (filters.map fun (_, hide, truth) =>
-      if hide then truth.orFalse else truth)
+    let filters := filters rules
+    let pins := chosen Action.isPin rules
+    let highlights := chosen Action.isHighlight rules
+    let marks := wantsOne pins ++ wantsOne highlights
     { ruling with
       hiddenBy := (filters.find? fun (_, hide, truth) => truth.isOut hide).map (·.1)
       undecided := filters.filterMap fun (number, _, truth) => truth.open?.map (number, ·)
       pinnedBy := holding pins
       highlightedBy := holding highlights
-      wants := ruling.wants ++ match together with
+      wants := ruling.wants ++ match together filters with
         | .no => []
         | .yes => marks
         | .unknown it => if it.canChange then it.toTell.wants else marks }

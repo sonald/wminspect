@@ -6,3 +6,7 @@ import Wminspect.Relate
 import Wminspect.Steps
 import Wminspect.Decide
 import Wminspect.World
+import Wminspect.Question
+import Wminspect.Answers
+import Wminspect.Judge
+import Wminspect.Claims

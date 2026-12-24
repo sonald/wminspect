@@ -279,6 +279,28 @@ theorem all_nodes (it : Situation) (program : Program) {holds : Nat → Standing
   have := all program.decisions.length
   rwa [List.take_length] at this
 
+/-- The same for two situations. -/
+theorem both_nodes (a b : Situation) (program : Program) {holds : Nat → Standing → Standing → Prop}
+    (nothing : ∀ node, holds node .nothing .nothing)
+    (put : ∀ node decision, program.decisions[node]? = some decision →
+      (∀ other, holds other ((a.before program node).nodes other) ((b.before program node).nodes other)) →
+      holds node ((a.before program node).decide a.ledger node decision)
+        ((b.before program node).decide b.ledger node decision)) :
+    ∀ node, holds node ((a.after program).nodes node) ((b.after program).nodes node) := by
+  have := fold_both (items := program.decisions) (none := Standing.nothing) (none' := Standing.nothing)
+    (holds := holds)
+    (next := fun nodes decision => (a.scene nodes).decide a.ledger nodes.size decision)
+    (next' := fun nodes decision => (b.scene nodes).decide b.ledger nodes.size decision) nothing
+    (fun node decision known before => by
+      show holds node ((a.before program node).decide a.ledger
+        (a.standings (program.decisions.take node)).size decision)
+        ((b.before program node).decide b.ledger
+          (b.standings (program.decisions.take node)).size decision)
+      rw [a.size_before known, b.size_before known]
+      exact put node decision known before)
+    program.decisions.length
+  rwa [List.take_length] at this
+
 theorem sound_nodes (it : Situation) (program : Program) :
     (∀ node, (it.before program node).Sound program) ∧ (it.after program).Sound program := by
   have ⟨before, after⟩ := it.all_nodes program (holds := fun node standing =>
