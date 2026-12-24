@@ -417,6 +417,10 @@ mod tests {
             otherwise choose(\"What is it for?\", inputs=[window.title], options=[work, chat]);
         }";
 
+    /// What else conditions can be about, with something that uses all of it.
+    const SHARE: &str = "kind=chat: pin; share=0.5: pin;
+        decision share: Score = score(\"How much?\", inputs=[window.title]);";
+
     #[test]
     fn conditions_that_never_hold_are_found() {
         for never in [
@@ -428,16 +432,19 @@ mod tests {
             "all(window.title=\"mail\", window.title<>\"m*\")",
             "all(window.title=\"mail*\", window.title=\"* - chat\", window.title=\"????\")",
             "all(window.title=\"*mail*\", not(window.title=\"*a*\"))",
+            "all(not(window.title=\"*a*\"), window.title=\"*mail*\")",
             "window.title<>\"*\"",
             "geom.width<>geom.width",
             "all(geom.width<geom.height, geom.height<geom.width)",
             "all(has(app.categories, \"Game\"), not(has(app.categories, \"Game\")))",
+            "events.of(window).last(1s).count()<0",
+            "all(share>0.4, share<0.3)",
             // Neither the branch nor the question gives this.
             "kind=other",
             // Then it is work.
             "all(kind=chat, window.title=\"*a mail*\")",
         ] {
-            let lines = check(&format!("{KIND}\n{never}: pin; kind=chat: pin;"));
+            let lines = check(&format!("{KIND}\n{never}: pin; {SHARE}"));
             assert_eq!(lines, [format!("line 7:1: `{never}` never holds")]);
         }
     }
@@ -450,12 +457,18 @@ mod tests {
             "geom.width<0",
             "all(window.title=\"mail*\", window.title=\"* - chat\")",
             "all(window.title<>\"mail\", window.title=\"m*\")",
+            // With one of the patterns the other one matches, too, and without it need not.
+            "all(any(all(window.title=\"*mail*\", wm.modal), window.title<>\"*a*\"), not(wm.modal))",
             "all(has(app.categories, \"Game\"), not(has(app.categories, \"Office\")))",
             "all(geom.width<=geom.height, geom.height<=geom.width)",
+            "window.title=app.name",
+            "share>0.99",
+            "share<0.01",
+            "all(share>0.3, share<0.31)",
             "all(kind=chat, window.title=\"*mai*\")",
             "all(events.of(window).last(1s).count()=0, session.mapped_for=0ms)",
         ] {
-            let lines = check(&format!("{KIND} {may}: pin; kind=chat: pin;"));
+            let lines = check(&format!("{KIND} {may}: pin; {SHARE}"));
             assert_eq!(lines, [""; 0], "{may}");
         }
     }
@@ -486,6 +499,22 @@ mod tests {
                 "line 8:17: `all(wm.modal, not(wm.modal))` never holds, \
                  so this branch of `size` never decides",
             ]
+        );
+        // Having a goal is enough to be a project, but not to have a name.
+        let decision = |needs: &str| {
+            check(&format!(
+                "decision known: Bool requires {needs} {{
+                    when any(context.project.name=\"x\", context.project.name<>\"x\") => true;
+                    when context.project.goal=\"*\" => false;
+                 }}
+                 known: pin;"
+            ))
+        };
+        assert_eq!(decision("context.project"), [""; 0]);
+        assert_eq!(
+            decision("context.project.name"),
+            ["line 4:21: this branch of `known` never decides: \
+                 whenever `context.project.goal=\"*\"` holds, branch 1 does"]
         );
     }
 
@@ -527,7 +556,8 @@ mod tests {
              geom.width>200: filter;
              not(clients): filter;
              any(clients, wm.modal=false): filter;
-             geom.width>300: pin;
+             geom.width<90: pin;
+             all(wm.pid=1, wm.pid=2): filter;
              wm.pid=1: filter;",
         );
         assert_eq!(
@@ -537,6 +567,7 @@ mod tests {
                  so no window passes",
                 "line 7:14: `wm.modal`, `not(clients)` and `any(clients, wm.modal=false)` \
                  never hold together, so no window passes",
+                "line 9:14: `all(wm.pid=1, wm.pid=2)` never holds",
             ]
         );
         // Whoever hides what is unknown hides it for certain.
@@ -551,6 +582,7 @@ mod tests {
         let unused = "line 3:9: nothing uses `kind`, so its question is never put";
         let useless = "line 3:9: whatever the answer for `kind` is, it makes no difference";
         let nothing: [&str; 0] = [];
+        let no_class = "any(all(kind=chat, wm.class=\"x\", wm.class<>\"x\"), clients)";
         assert_eq!(checked("clients: pin;"), [unused]);
         for (rest, lines) in [
             ("kind=chat: pin;", &nothing[..]),
@@ -560,6 +592,35 @@ mod tests {
             (
                 "all(kind=chat, kind=work): pin;",
                 &["line 7:1: `all(kind=chat, kind=work)` never holds"],
+            ),
+            // Of a condition that never holds nobody knows yet what it is going to need.
+            (
+                "on map { when all(kind=chat, kind=work) { pin; } }",
+                &["line 7:10: `all(kind=chat, kind=work)` never holds"],
+            ),
+            (
+                "decision d: Bool { when all(kind=chat, kind=work) => false; when clients => true; }
+                 d: pin;",
+                &["line 7:20: `all(kind=chat, kind=work)` never holds, \
+                   so this branch of `d` never decides"],
+            ),
+            // If there is no class, this neither holds nor fails for a chat. That counts for
+            // filters that mark such windows, and for nothing else.
+            (&format!("{no_class}: filter;"), &nothing),
+            (&format!("{no_class}: pin;"), &[useless]),
+            (
+                &format!("rule {{ match {no_class}; on_unknown hide; action filter; }}"),
+                &[useless],
+            ),
+            // Where a window is has nothing to do with the answer.
+            (
+                "any(all(kind=chat, geom.x<geom.y), all(kind=work, geom.x<geom.y)): pin;",
+                &[useless],
+            ),
+            (
+                "decision d: Kind = choose(\"And now?\", inputs=[wm.class], options=[work, chat]);
+                 kind=d: pin;",
+                &nothing,
             ),
             // With such a title there is no question, and without a title there is.
             ("all(kind=work, window.title=\"*mail*\"): pin;", &[useless]),
@@ -578,10 +639,21 @@ mod tests {
                 "decision d: Bool = decide(\"Yes?\", inputs=[kind]); d: pin;",
                 &nothing,
             ),
+            (
+                "decision d: Bool { when kind=chat => true; }
+                 on map { let a = decide(\"Yes?\", inputs=[d]); pin; }",
+                &nothing,
+            ),
             // Then it is the other question that nobody needs.
             (
                 "decision d: Bool = decide(\"Yes?\", inputs=[kind]);",
                 &["line 7:1: nothing uses `d`, so its question is never put"],
+            ),
+            // Without a project nobody asks, and with one this holds anyway.
+            (
+                "decision d: Bool requires context.project.name = decide(\"Yes?\", inputs=[kind]);
+                 any(d, context.project.name=\"x\", context.project.name<>\"x\"): pin;",
+                &["line 7:1: whatever the answer for `d` is, it makes no difference"],
             ),
         ] {
             assert_eq!(checked(rest), lines, "{rest}");
@@ -630,12 +702,15 @@ mod tests {
                 )
             }));
         }
-        let text = format!("version 2;\nall({}): pin;", all.join(", "));
+        let text = format!(
+            "version 2;\n{KIND}\nall(kind=chat, {}): pin;",
+            all.join(", ")
+        );
         let program = compile(&text);
         let checkup = Checkup::of(&program);
         assert_eq!(
             (checkup.problems, checkup.open),
-            (vec![], vec![Problem::Rule(0)])
+            (vec![], vec![Problem::Rule(0), Problem::Question(0)])
         );
     }
 

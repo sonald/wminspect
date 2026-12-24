@@ -474,15 +474,9 @@ impl<'a> Search<'a> {
             (left, right)
         };
         let orders = [Ordering::Less, Ordering::Equal, Ordering::Greater];
-        let has_order = matches!(
-            type_of(self.program, self.lets, left),
-            ValueType::Int | ValueType::Num | ValueType::Duration
-        );
-        let all = match (left == right, has_order) {
-            (true, _) => vec![1],
-            (false, true) => vec![0, 1, 2],
-            // They are the same, or they are not.
-            (false, false) => vec![0, 1],
+        let all = match left == right {
+            true => vec![1],
+            false => vec![0, 1, 2],
         };
         // Another answer can only change what decisions come to.
         let is_fixed = ![left, right].iter().any(|it| matches!(it, Ref::Node(_)));

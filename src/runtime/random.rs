@@ -135,7 +135,8 @@ impl Writer<'_> {
         let r = &mut *self.random;
         let same = r.one(&["=", "<>"]);
         let order = r.one(&["<", "<=", ">", ">=", "=", "<>"]);
-        let title = r.one(&["alpha*", "gamma", "*a", "?????"]);
+        // What matches the second one matches the first one, too, and never the last one.
+        let title = r.one(&["alpha*", "alpha *", "gamma", "*a", "?????"]);
         let mut tests = vec![
             format!("window.title{same}\"{title}\""),
             format!("wm.class{same}\"{}\"", r.one(&["Calc", "V*"])),
