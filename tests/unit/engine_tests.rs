@@ -836,6 +836,67 @@ fn time_passes_without_events() {
     assert_eq!(sim.engine.next_wake(), None);
 }
 
+/// What a clock is compared to need not be written in the rule.
+#[test]
+fn a_clock_is_watched_until_it_passes_another_value() {
+    let rules = "session.mapped_for>session.user_time_hint: highlight;
+        session.mapped_for<session.user_time_hint: pin;
+        session.mapped_for<=session.observed_for: pin;";
+    let mut sim = Sim::new(rules, Config::default());
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Create, key, &ordinary("w"));
+    // Clocks that run side by side never pass each other.
+    assert_eq!(sim.engine.next_wake(), None);
+    let hint = (FieldId::UserTimeHint, Value::Duration(400 * MS));
+    let active = (FieldId::ActiveId, Value::Id(1));
+    sim.happens(
+        10 * MS,
+        EventKind::ActiveWindowChanged,
+        key,
+        &[active, hint],
+    );
+    for wake in [400 * MS, 400 * MS + 1] {
+        assert!(sim.row(key).unwrap().highlighted_by.is_none());
+        assert_eq!(sim.engine.next_wake(), Some(wake));
+        sim.tick(wake);
+    }
+    assert!(sim.row(key).unwrap().highlighted_by.is_some());
+    assert_eq!(sim.engine.next_wake(), None);
+}
+
+#[test]
+fn a_time_that_never_comes_needs_no_waking() {
+    let mut sim = Sim::new(
+        "session.mapped_for<18446744073709s: highlight;",
+        Config::default(),
+    );
+    let key = window(1, 1);
+    sim.happens(SECOND, EventKind::Create, key, &ordinary("w"));
+    assert!(sim.row(key).unwrap().highlighted_by.is_some());
+    assert_eq!(sim.engine.next_wake(), None);
+}
+
+#[test]
+fn a_window_that_comes_back_is_as_new() {
+    let rules = "enum Age { young, old }
+        decision age: Age { when session.mapped_for>=300ms => old; when session.mapped_for<300ms => young; }
+        age=old: highlight;";
+    let mut sim = Sim::new(rules, Config::default());
+    let key = window(1, 1);
+    let highlighted = |sim: &Sim| sim.row(key).unwrap().highlighted_by.is_some();
+    sim.happens(0, EventKind::Create, key, &ordinary("w"));
+    sim.tick(300 * MS);
+    assert_eq!(sim.shown(key, "age").as_deref(), Some("old"));
+    let state = |name: &str| (FieldId::MapState, Value::sym(name));
+    sim.happens(400 * MS, EventKind::Unmap, key, &[state("Unmapped")]);
+    assert_eq!(sim.shown(key, "age"), None);
+    assert!(!highlighted(&sim));
+    sim.happens(500 * MS, EventKind::Map, key, &[state("Viewable")]);
+    assert_eq!(sim.shown(key, "age").as_deref(), Some("young"));
+    sim.tick(800 * MS);
+    assert!(highlighted(&sim));
+}
+
 #[test]
 fn a_window_that_was_already_there_has_no_age() {
     let rules = "session.mapped_for>1s: highlight; session.observed_for>1s: pin;";

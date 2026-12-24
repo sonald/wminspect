@@ -251,14 +251,12 @@ impl Scene<'_> {
             Got::Value(value) => value,
             Got::Not(why) => return unknown(&test.read, why),
         };
+        let is_clock = |what: &Ref| what.field().is_some_and(FieldId::is_clock);
         if let (Value::Duration(passed), Check::Value { value, .. }) = (&left, &test.check)
-            && let (Value::Duration(limit), Ref::Field(field)) = (value, &test.read)
-            && field.is_clock()
+            && let Value::Duration(limit) = value
+            && is_clock(&test.read)
         {
-            // The comparison can only change at the limit and right after it.
-            let start = self.now() - passed;
-            let next = [start + limit, start + limit + 1];
-            reads.wake_at(next.into_iter().find(|at| *at > self.now()));
+            self.watch(*passed, *limit, reads);
         }
         let redacted = |known: Option<&bool>| match known {
             Some(&matches) => Truth::known(matches),
@@ -285,10 +283,20 @@ impl Scene<'_> {
             (Check::Has(item), Value::Set(items)) => Truth::known(items.contains(item)),
             (Check::Other { op, right }, left) => match self.read(right, reads) {
                 Got::Not(why) => unknown(right, why),
-                Got::Value(right) => compare(&left, *op, &right).map_or_else(
-                    || unknown(&test.read, Why::Missing(Reason::Redacted)),
-                    Truth::known,
-                ),
+                Got::Value(value) => {
+                    if let (Value::Duration(a), Value::Duration(b)) = (&left, &value) {
+                        match (is_clock(&test.read), is_clock(right)) {
+                            (true, false) => self.watch(*a, *b, reads),
+                            (false, true) => self.watch(*b, *a, reads),
+                            // Two clocks run side by side and never pass each other.
+                            _ => {}
+                        }
+                    }
+                    compare(&left, *op, &value).map_or_else(
+                        || unknown(&test.read, Why::Missing(Reason::Redacted)),
+                        Truth::known,
+                    )
+                }
             },
             // The checker lets no other combination through.
             (_, left) => unknown(
@@ -296,6 +304,15 @@ impl Scene<'_> {
                 Why::Missing(Reason::Unreadable(format!("unexpected {left}"))),
             ),
         }
+    }
+
+    /// A clock at `passed` compares differently once it reaches the limit, and again right
+    /// after it.
+    fn watch(&self, passed: Micros, limit: Micros, reads: &mut Reads) {
+        let at = (self.now() - passed).checked_add(limit);
+        let after = at.and_then(|at| at.checked_add(1));
+        let next = [at, after].into_iter().flatten();
+        reads.wake_at(next.filter(|at| *at > self.now()).min());
     }
 
     /// The same condition without the answers that are not proven. It is unknown where they

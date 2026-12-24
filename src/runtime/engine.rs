@@ -433,6 +433,7 @@ impl Engine {
             self.windows.insert(key, window);
         }
         let window = self.windows.get_mut(&key).unwrap();
+        let mapped = window.times.mapped;
         let changed = merge_facts(&mut window.facts, &event.facts);
         window.changed = window.changed.union(changed);
         window.note(event);
@@ -453,6 +454,9 @@ impl Engine {
                 }
             }
             _ => {}
+        }
+        if window.times.mapped != mapped {
+            window.changed.insert(FieldId::MappedFor);
         }
         if self.active == Some(key) {
             self.describe_active(event.at);
