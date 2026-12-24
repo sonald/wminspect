@@ -572,6 +572,69 @@ fn doubt_carries_over_to_the_questions_that_build_on_it() {
     }
 }
 
+/// Without the answer about `popup` the question about the role would be another one, and its
+/// answer could settle what is passed on as undecided here.
+#[test]
+fn doubt_carries_over_by_way_of_what_cannot_be_decided() {
+    let run = |branch: &str, role: Verdict| {
+        let rules = format!(
+            "enum Kind {{ work, overlay }}
+             decision popup: Bool = decide(\"is it a popup\", inputs=[window.title]);
+             decision vague: Bool = decide(\"is it vague\", inputs=[window.title]);
+             decision role: Kind = choose(\"what role\", inputs=[popup, window.title],
+                 options=Kind);
+             decision passed: Kind {{
+                 when {branch} => work;
+                 when attrs.override_redirect=false => overlay;
+             }}
+             decision kind: Kind = choose(\"what is it\", inputs=[passed, window.title],
+                 options=Kind);
+             kind=work: filter;"
+        );
+        let mut policy = measured(Some(0.8));
+        let models = &mut policy.profile.as_mut().unwrap().models;
+        let record = &mut models.get_mut("known").unwrap()[0];
+        record.inputs = ["passed", "window.title"].map(String::from).into();
+        let config = Config {
+            model: Some(policy),
+            ..Default::default()
+        };
+        let mut sim = Sim::new(&rules, config);
+        let key = window(1, 1);
+        sim.happens(0, EventKind::Create, key, &ordinary("tide.rs"));
+        let mut answered = 0;
+        while let Some(request) = sim.requests().get(answered).cloned() {
+            answered += 1;
+            let verdict = match request.name.as_str() {
+                "popup" => Verdict::Bool(true),
+                "vague" => Verdict::Abstain,
+                "role" => role.clone(),
+                _ => Verdict::Choice("overlay".into()),
+            };
+            let outcome = Outcome::Answer(Answer {
+                verdict,
+                confidence: Some(0.9),
+                model: Some("known".into()),
+            });
+            sim.reply(request.id * SECOND, request.id, outcome);
+        }
+        let last = sim.requests().pop().unwrap();
+        assert_eq!(last.name, "kind");
+        let undecided = Content::Fact(Fact::Missing(Reason::Undecided));
+        assert_eq!(last.inputs[0].content, undecided);
+        sim.row(key)
+    };
+    for (branch, role) in [
+        ("all(role=work, vague)", Verdict::Choice("work".into())),
+        ("role=work", Verdict::Abstain),
+    ] {
+        let row = run(branch, role).expect("the window is still there");
+        assert_eq!(row.undecided[0].causes, ["kind unproven(overlay)"]);
+    }
+    // That something is missing is no doubt by itself.
+    assert_eq!(run("vague", Verdict::Abstain), None);
+}
+
 /// An answer that nothing backs may have led to the wrong branch. Then what comes after the
 /// branch matters as well.
 #[test]

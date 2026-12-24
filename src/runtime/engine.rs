@@ -812,7 +812,7 @@ impl Engine {
                 place,
             }));
         }
-        new.possible != old.possible || new.strict != old.strict
+        new.possible != old.possible || new.strict != old.strict || new.firm != old.firm
     }
 
     /// Put the question of a decision, or find out that this is no longer possible.
@@ -1452,7 +1452,7 @@ mod tests {
             let nodes = engine.windows.values().flat_map(|window| &window.nodes);
             nodes
                 .map(|node| {
-                    let possible = (node.possible.clone(), node.strict.clone());
+                    let possible = (node.possible.clone(), node.strict.clone(), node.firm);
                     (possible, node.via.clone(), node.skipped.clone())
                 })
                 .collect()
@@ -1461,7 +1461,11 @@ mod tests {
         let programs = random::runs(400);
         for seed in 0..programs {
             let mut random = random::Random(seed);
-            let (text, program) = random::program(&mut random, random::Shape::EVERYTHING);
+            let shape = random::Shape {
+                deep: random.chance(30),
+                ..random::Shape::EVERYTHING
+            };
+            let (text, program) = random::program(&mut random, shape);
             let config = random::config(&mut random, &program);
             let mut engine = Engine::new(program, config);
             let mut world = random::World::default();

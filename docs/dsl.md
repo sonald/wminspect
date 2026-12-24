@@ -602,7 +602,7 @@ Definitions that several sheets share word for word count once, so presets can b
 | `--trust-answers` | Take answers and scores as they are, whatever is known about the model |
 | `--deadline TIME` | How long a single query waits, 10 seconds by default |
 
-Any model can be wrong and sure of it. A wrong mark does little harm, but nobody misses a window that is not there. So an answer can always pin and highlight, but a filter only drops a window because of facts, or because of a model with a record of enough right answers to this very question. Without one the window stays and is marked, for example `[undecided ordinary: role unproven(overlay)]`; a rule with `on_unknown hide` drops it. An answer to a question that passes on such an answer is no better, however good the model is at it. The answers of a script count as your own.
+Any model can be wrong and sure of it. A wrong mark does little harm, but nobody misses a window that is not there. So an answer can always pin and highlight, but a filter only drops a window because of facts, or because of a model with a record of enough right answers to this very question. Without one the window stays and is marked, for example `[undecided ordinary: role unproven(overlay)]`; a rule with `on_unknown hide` drops it. An answer to a question that would have been another one without such an answer is no better, however good the model is at it. The answers of a script count as your own.
 
 The rules alone say what is asked. A record only says what an answer is good for, so a question without one is put all the same.
 

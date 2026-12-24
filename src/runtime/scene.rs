@@ -86,7 +86,8 @@ pub struct Standing {
     pub answer: Result<Value, Why>,
     /// Whether that counts when it comes to hiding windows.
     pub backed: bool,
-    /// Whether it would be the same question without the answers that nothing backs.
+    /// Whether every question behind it would be the same without the answers that nothing
+    /// backs. Then it would come to the same without them, or to less, but to nothing else.
     pub firm: bool,
     /// When a failed question may be put again.
     pub retry: Option<Micros>,
@@ -154,9 +155,12 @@ impl Standing {
     }
 
     /// Whether a question that passes this on might be another one without the answers that
-    /// nothing backs. It would then have no value, or the answer to some other question.
-    fn is_doubtful(&self) -> bool {
-        self.strict.is_some() && (self.result.is_ok() || !self.firm)
+    /// nothing backs. It would then have no value, or one that comes from other questions.
+    pub(super) fn is_doubtful(&self) -> bool {
+        match self.result {
+            Ok(_) => self.strict.is_some(),
+            Err(_) => !self.firm,
+        }
     }
 }
 
@@ -521,8 +525,11 @@ impl Scene<'_> {
     /// Work out what a decision can come to without the answers that nothing backs. That is
     /// the same once more, only that less is known.
     pub fn doubt(&self, node: &Node, id: NodeId, ledger: &Ledger, result: &mut Standing) {
-        let mut nodes = result.reads.nodes.iter();
-        if result.backed && nodes.all(|id| self.nodes[*id].strict.is_none()) {
+        let is_sure = |id: &NodeId| {
+            let node = &self.nodes[*id];
+            node.strict.is_none() && !node.is_doubtful()
+        };
+        if result.backed && result.reads.nodes.iter().all(is_sure) {
             return;
         }
         let strictly = self.strictly();
@@ -545,6 +552,8 @@ impl Scene<'_> {
         let strict = Possible { branches, end };
         let same = strict == result.possible || strict.single().is_ok();
         result.strict = (!same).then_some(strict);
+        let mut nodes = result.reads.nodes.iter().map(|id| &self.nodes[*id]);
+        result.firm &= nodes.all(|node| node.firm || !node.is_doubtful());
     }
 
     /// The branches that may hold, down to the first one that does.

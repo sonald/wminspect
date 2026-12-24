@@ -57,6 +57,8 @@ pub struct Shape {
     /// Decisions that are used in several places. Without this no two things that are unknown
     /// have to do with each other.
     pub repeats: bool,
+    /// Many decisions, that mostly look at others.
+    pub deep: bool,
 }
 
 impl Shape {
@@ -66,6 +68,7 @@ impl Shape {
         blocks: true,
         chains: true,
         repeats: true,
+        deep: false,
     };
 }
 
@@ -190,7 +193,8 @@ impl Writer<'_> {
         // Half of what there is to compare should be decisions, once there are some.
         let fields = tests.len();
         let mut used = Vec::new();
-        while !self.names.is_empty() && tests.len() < 2 * fields {
+        let all = fields * if self.shape.deep { 5 } else { 2 };
+        while !self.names.is_empty() && tests.len() < all {
             let (name, kind) = r.one(&self.names);
             used.push(name.clone());
             tests.push(match kind {
@@ -239,7 +243,9 @@ impl Writer<'_> {
         .map(str::to_string)
         .into();
         if self.shape.chains {
-            known.extend(self.names.iter().map(|(name, _)| name.clone()));
+            for _ in 0..if self.shape.deep { 5 } else { 1 } {
+                known.extend(self.names.iter().map(|(name, _)| name.clone()));
+            }
             known.extend(self.names.last().map(|(name, _)| name.clone()));
         }
         if let Some(event) = self.on {
@@ -370,7 +376,11 @@ pub fn program(random: &mut Random, shape: Shape) -> (String, Arc<Compiled>) {
         on: None,
         text: "version 2;\nenum Color { red, green, blue }\n".to_string(),
     };
-    for _ in 0..writer.random.below(5) {
+    let decisions = match shape.deep {
+        true => 4 + writer.random.below(5),
+        false => writer.random.below(5),
+    };
+    for _ in 0..decisions {
         writer.decision();
     }
     for number in 0..1 + writer.random.below(4) {

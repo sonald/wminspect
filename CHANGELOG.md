@@ -4,7 +4,7 @@
 
 *   A decision keeps every value it can still have. A branch that could not be judged was passed over, as if it did not hold, and a filter could drop a window because of a value that was not certain. Now a filter only drops a window that is out whatever turns out
 *   A rule that names a decision more than once is looked at for each value the decision can have, so `any(k=a, k=b)` holds if `k` is one of the two
-*   An answer to a question that passes on an answer without a record hides no window either
+*   An answer to a question that would have been another one without some answer that has no record hides no window either, however many decisions lie between the two
 *   What is not there is told from what nobody could read or see. A property of the wrong kind, or a window that was active before wminspect started, no longer counts as absent
 *   A `when` about recent events acts once per burst. It no longer repeats itself when a number goes back and forth around its limit, and with `events.of(window)` every window has bursts of its own
 

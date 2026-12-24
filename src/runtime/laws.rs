@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use super::engine::{Engine, weigh};
 use super::ledger::{Ledger, Question};
-use super::logic::Truth;
+use super::logic::{Truth, Why};
 use super::random::{self, Random, Shape, World};
-use super::scene::Reads;
+use super::scene::{Reads, Standing};
 use super::*;
 use crate::core::facts::*;
 use crate::dsl::v2::check::{
@@ -191,6 +191,7 @@ fn vague_program(random: &mut Random) -> (String, Arc<Compiled>, Config) {
     let shape = Shape {
         chains,
         repeats: chains,
+        deep: random.chance(30),
         ..NO_BLOCKS
     };
     let (text, program) = random::program(random, shape);
@@ -311,7 +312,11 @@ fn what_is_not_asked_would_change_nothing() {
     let mut seen = Seen::default();
     for seed in 0..random::runs(800) {
         let mut random = Random(seed);
-        let (text, program) = random::program(&mut random, NO_BLOCKS);
+        let shape = Shape {
+            deep: random.chance(30),
+            ..NO_BLOCKS
+        };
+        let (text, program) = random::program(&mut random, shape);
         let config = patient(random::config(&mut random, &program));
         let script = World::default().script(&mut random, 25);
         let mut desk = Desk::new(&program, &config, |request| random::answer(request, seed));
@@ -478,6 +483,7 @@ fn the_order_of_answers_makes_no_difference() {
         let shape = Shape {
             blocks,
             measures: !blocks,
+            deep: random.chance(30),
             ..Shape::EVERYTHING
         };
         let (text, program) = random::program(&mut random, shape);
@@ -608,7 +614,11 @@ fn answers_that_nothing_backs_hide_no_window() {
     let mut seen = Seen::default();
     for seed in 0..random::runs(400) {
         let mut random = Random(seed);
-        let (text, program) = random::program(&mut random, NO_BLOCKS);
+        let shape = Shape {
+            deep: random.chance(50),
+            ..NO_BLOCKS
+        };
+        let (text, program) = random::program(&mut random, shape);
         let config = patient(random::config(&mut random, &program));
         let script = World::default().script(&mut random, 25);
         let mut desk = Desk::new(&program, &config, |request| random::answer(request, seed));
@@ -622,8 +632,29 @@ fn answers_that_nothing_backs_hide_no_window() {
         for (step, (at, inputs)) in script.into_iter().enumerate() {
             desk.step(at, inputs.clone());
             wary.step(at, inputs);
+            if shape.deep {
+                desk.ask_everything(at);
+                wary.ask_everything(at);
+            }
             let looks = wary.looks();
             for key in desk.engine.keys() {
+                let nodes = |desk: &Desk| desk.engine.windows[&key].nodes.clone();
+                for (number, (node, other)) in nodes(&desk).iter().zip(&nodes(&wary)).enumerate() {
+                    let shown = |it: &Standing| match &it.result {
+                        Ok(value) => Some(Some(value.clone())),
+                        Err(Why::Missing(_) | Why::Failed(_)) => Some(None),
+                        Err(Why::Pending(_) | Why::Idle(_)) => None,
+                    };
+                    let (Some(shown), Some(other)) = (shown(node), shown(other)) else {
+                        continue;
+                    };
+                    seen.note("passed on without a doubt", !node.is_doubtful());
+                    seen.note("passed on with a doubt", node.is_doubtful());
+                    assert!(
+                        node.is_doubtful() || shown == other,
+                        "seed {seed} step {step} {key} decision {number}: {shown:?} {other:?}\n{text}"
+                    );
+                }
                 let (hidden, also) = (desk.fails(key), looks[&key] == Look::Hidden);
                 seen.note("hidden", hidden);
                 seen.note(
@@ -645,7 +676,11 @@ fn being_asked_gives_away_nothing_without_a_warning() {
     let mut seen = Seen::default();
     for seed in 0..random::runs(1500) {
         let mut random = Random(seed);
-        let (text, program) = random::program(&mut random, Shape::EVERYTHING);
+        let shape = Shape {
+            deep: random.chance(30),
+            ..Shape::EVERYTHING
+        };
+        let (text, program) = random::program(&mut random, shape);
         let config = random::config(&mut random, &program);
         let Some(model) = &config.model else { continue };
         let script = World::default().script(&mut random, 25);
