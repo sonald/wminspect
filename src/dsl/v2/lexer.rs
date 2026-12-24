@@ -159,7 +159,8 @@ impl<'a> Scanner<'a> {
                 let sign = if negative { "-" } else { "" };
                 let text = format!("{sign}{digits}");
                 return if decimal {
-                    text.parse().map(Token::Num).map_err(|_| bad())
+                    let value = text.parse().ok().filter(|value: &f64| value.is_finite());
+                    value.map(Token::Num).ok_or_else(bad)
                 } else {
                     text.parse().map(Token::Int).map_err(|_| bad())
                 };

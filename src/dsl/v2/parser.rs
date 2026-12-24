@@ -681,6 +681,28 @@ mod tests {
     }
 
     #[test]
+    fn printed_numbers_can_be_read_back() {
+        for number in [
+            "0.5",
+            "0.00001",
+            "0.000000000000123",
+            "1.0",
+            "10000000000000000000000.0",
+            "-0.000001",
+            "7",
+            "0.0015s",
+            "1.234567ms",
+        ] {
+            let source = format!("version 2;\ns>{number}: pin;\n");
+            let program = parse(&source).unwrap();
+            let printed = program.to_string();
+            assert_eq!(parse(&printed).as_ref(), Ok(&program), "{printed}");
+        }
+        let endless = format!("version 2; s>{}.0: pin;", "9".repeat(400));
+        assert!(errors(&endless)[0].contains("is not a number"));
+    }
+
+    #[test]
     fn a_wrong_version_is_the_only_error() {
         let found = errors("version 3; nonsense nonsense;");
         assert_eq!(found.len(), 1);

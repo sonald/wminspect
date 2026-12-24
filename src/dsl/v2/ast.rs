@@ -323,6 +323,16 @@ pub fn duration(value: Micros) -> String {
     }
 }
 
+/// Always with a decimal point, and never as `1e-5`, which cannot be read back.
+fn decimal(value: f64) -> String {
+    let text = value.to_string();
+    if text.contains('.') {
+        text
+    } else {
+        text + ".0"
+    }
+}
+
 fn list<T: Display>(f: &mut Formatter, items: &[T]) -> fmt::Result {
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
@@ -355,7 +365,7 @@ impl Display for Operand {
         match self {
             Operand::Bool(value) => write!(f, "{value}"),
             Operand::Int(value) => write!(f, "{value}"),
-            Operand::Num(value) => write!(f, "{value:?}"),
+            Operand::Num(value) => f.write_str(&decimal(*value)),
             Operand::Str(literal) => f.write_str(&quote(literal)),
             Operand::Duration(value) => f.write_str(&duration(*value)),
             Operand::Path(path) => write!(f, "{path}"),
