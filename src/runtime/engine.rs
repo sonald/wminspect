@@ -119,6 +119,9 @@ pub struct Engine {
     pub(super) now: Micros,
     /// The latest event.
     pub(super) event: EventId,
+    /// When it happened. The next one may have happened before `now`, for it takes a while to
+    /// read what a window looks like, but not before this.
+    event_at: Micros,
     observing: bool,
     pub(super) windows: BTreeMap<WindowKey, Window>,
     by_xid: HashMap<u32, WindowKey>,
@@ -149,6 +152,7 @@ impl Engine {
             config,
             now: 0,
             event: 0,
+            event_at: 0,
             observing: false,
             windows: BTreeMap::new(),
             by_xid: HashMap::new(),
@@ -364,6 +368,7 @@ impl Engine {
     fn happened(&mut self, event: WindowEvent) {
         self.ledger.stats.events += 1;
         self.event = event.id;
+        self.event_at = event.at;
         self.now = self.now.max(event.at);
         if let Some(stacking) = &event.stacking {
             self.stacking = stacking.clone();
@@ -1067,7 +1072,7 @@ impl Engine {
             .chain(collections)
             .min()
             .unwrap_or(Micros::MAX)
-            .min(self.now.saturating_sub(lookback + patience));
+            .min(self.event_at.saturating_sub(lookback + patience));
         self.history.forget_before(keep);
         self.held.retain(|_, times| {
             times.retain(|at| *at >= keep);

@@ -667,12 +667,11 @@ impl Scene<'_> {
                     })
                 }
                 InputSource::Events(events) => {
-                    match events.of.map(|moment| self.about(moment)).transpose() {
+                    let titles = allowed(&[Sensitivity::Title].into());
+                    match self.event_lines(events, titles) {
                         Err(reason) => Content::Fact(Fact::Missing(reason)),
-                        Ok(_) => {
-                            let titles = allowed(&[Sensitivity::Title].into());
+                        Ok(lines) => {
                             inputs.withheld |= !titles;
-                            let lines = self.event_lines(events, titles);
                             inputs.any |= !lines.is_empty();
                             Content::Events(lines)
                         }
@@ -697,7 +696,11 @@ impl Scene<'_> {
         self.nodes.iter().any(|node| node.strict.is_some())
     }
 
-    pub(super) fn event_lines(&self, query: &EventQuery, titles: bool) -> Vec<EventLine> {
+    /// The last events a query selects, unless one of them may have been dropped.
+    fn event_lines(&self, query: &EventQuery, titles: bool) -> Result<Vec<EventLine>, Reason> {
+        if let Some(moment) = query.of {
+            self.about(moment)?;
+        }
         let mut names: HashMap<WindowKey, String> = HashMap::new();
         if let Some((key, _)) = self.previous {
             names.insert(key, "previous".to_string());
@@ -738,9 +741,11 @@ impl Scene<'_> {
                 },
             })
             .collect();
-        let extra = lines.len().saturating_sub(MAX_EVENT_LINES);
-        lines.drain(..extra);
-        lines
+        if lines.len() < MAX_EVENT_LINES && self.history.cut_until(query, self.reach).is_some() {
+            return Err(Reason::TooManyEvents);
+        }
+        lines.drain(..lines.len().saturating_sub(MAX_EVENT_LINES));
+        Ok(lines)
     }
 }
 

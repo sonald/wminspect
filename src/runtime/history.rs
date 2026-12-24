@@ -97,6 +97,12 @@ impl History {
             .filter(move |past| !restricted || (window.is_some() && past.event.window == window))
     }
 
+    /// Until when some of the events a query selects may be missing because they were dropped.
+    pub fn cut_until(&self, query: &EventQuery, reach: Reach) -> Option<Micros> {
+        let until = self.dropped? + query.last;
+        (until > reach.now).then_some(until)
+    }
+
     /// A number about the selected events, unless something about them is not known or one of
     /// them may have been dropped, and when it changes if nothing else happens.
     pub fn measure(
@@ -106,8 +112,8 @@ impl History {
         window: Option<WindowKey>,
         reach: Reach,
     ) -> (Result<i64, Reason>, Option<Micros>) {
-        if let Some(at) = self.dropped.filter(|at| at + query.last > reach.now) {
-            return (Err(Reason::TooManyEvents), Some(at + query.last));
+        if let Some(until) = self.cut_until(query, reach) {
+            return (Err(Reason::TooManyEvents), Some(until));
         }
         let mut selected = self.select(query, window, reach).peekable();
         let expires = selected.peek().map(|past| past.event.at + query.last);

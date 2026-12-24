@@ -1419,6 +1419,50 @@ fn every_focus_switch_leaves_evidence() {
     assert_eq!(sim.requests(), []);
 }
 
+/// It takes a while to read what a window looks like, so events come later than they happen.
+#[test]
+fn a_late_event_finds_everything_that_counted_when_it_happened() {
+    let rules = "on title_changed {
+        when events.of(window).last(100ms).count()=3 { highlight(window); }
+    }";
+    let mut sim = Sim::new(rules, Config::default());
+    let editor = window(1, 1);
+    sim.happens(0, EventKind::Create, editor, &ordinary("a"));
+    sim.happens(10 * MS, EventKind::TitleChanged, editor, &[title("b")]);
+    let late = sim.event(90 * MS, EventKind::TitleChanged, editor, &[title("c")]);
+    sim.tick(105 * MS);
+    sim.step(110 * MS, vec![Input::Event(late)]);
+    assert_eq!(sim.actions().len(), 1);
+}
+
+#[test]
+fn a_question_is_told_when_events_had_to_be_dropped() {
+    let rules = "on destroy {
+        let why = choose(\"why\", inputs=[window.title, events.of(window).last(1s)], options=[a, b]);
+        when why=a { highlight(window); }
+    }";
+    let mut sim = Sim::with_model(rules);
+    let (quiet, busy) = (window(1, 1), window(2, 1));
+    sim.happens(0, EventKind::Create, quiet, &ordinary("quiet"));
+    sim.happens(0, EventKind::Create, busy, &ordinary("busy"));
+    // More than is remembered, and all of it within the last second.
+    let resized = |_| Input::Event(sim.event(MS, EventKind::Configure, busy, &[]));
+    let resized = (0..50_000).map(resized).collect();
+    sim.step(MS, resized);
+    for window in [quiet, busy] {
+        sim.happens(2 * MS, EventKind::Destroy, window, &[]);
+    }
+    let requests = sim.requests();
+    let lists: Vec<_> = requests.iter().map(|it| &it.inputs[1].content).collect();
+    let unknown = Content::Fact(Fact::Missing(Reason::TooManyEvents));
+    assert_eq!(lists[0], &unknown);
+    // A question only gets the last events anyway, and those of this window are all there.
+    let Content::Events(lines) = lists[1] else {
+        panic!("{:?}", lists[1])
+    };
+    assert_eq!(lines.len(), 40);
+}
+
 /// Section 9, first scenario.
 #[test]
 fn a_stolen_focus_leaves_evidence() {
