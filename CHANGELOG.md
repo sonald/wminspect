@@ -20,6 +20,10 @@
 
 *   `--explain` shows which values a decision can still have, which branches may give them, and what keeps the question after them from having an answer
 
+#### Speed
+
+*   What a comparison came to is kept, and rules are only looked at again where one comes out differently. With a built-in sheet and 1000 windows, a change of focus takes about 10 microseconds instead of several hundred. With 1000 rules, moving a window takes 5 instead of 90
+
 #### Breaking Changes
 
 *   Recordings of earlier versions are replayed with the new meaning. `replay` names the first step that turns out differently, usually a question that passed on a decision without a value, or one put before the active window had changed for the first time

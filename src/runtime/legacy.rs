@@ -3,6 +3,7 @@
 //! nothing about them.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::core::facts::{
     EventKind, Fact, Facts, FieldId, Observation, Reason, Value, WindowEvent, WindowKey,
@@ -49,11 +50,11 @@ pub fn add_to(program: &mut Compiled, rules: &Filter) {
         CompiledRule {
             name: NAME.to_string(),
             text: NAME.to_string(),
-            condition: Cond::Test(Test {
+            condition: Cond::Test(Arc::new(Test {
                 read: Ref::Field(field),
                 check: Check::IsTrue,
                 text: NAME.to_string(),
-            }),
+            })),
             on_unknown: OnUnknown::Show,
             action,
             uses: Uses {

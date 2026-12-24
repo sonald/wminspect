@@ -39,7 +39,7 @@ def told : Option Bool → Prof
   | some false => .no
   | none => .flat .never
 
-/-- `Scene::combine`, by levels. -/
+/-- `combine`, by levels. -/
 def look (facts : Nat → Fact) (env : Env) : Cond → Prof
   | .top => .yes
   | .test (.one left check) => lookEach facts env left fun a => told (check.holds a)

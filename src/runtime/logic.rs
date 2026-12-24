@@ -209,8 +209,8 @@ impl Unknown {
         }
     }
 
-    /// All of them have to hold, but one that fails is enough.
-    fn all(mut self, mut other: Self) -> Self {
+    /// Both of them have to hold, but one that fails is enough.
+    fn and(mut self, mut other: Self) -> Self {
         self.causes.append(&mut other.causes);
         Self {
             to_hold: self.to_hold.and(&other.to_hold),
@@ -219,6 +219,11 @@ impl Unknown {
             to_not_fail: self.to_not_fail.and(&other.to_not_fail),
             causes: self.causes,
         }
+    }
+
+    /// One of them that holds is enough, but both have to fail.
+    fn or(self, other: Self) -> Self {
+        self.negate().and(other.negate()).negate()
     }
 }
 
@@ -251,25 +256,30 @@ impl Truth {
         }
     }
 
-    pub fn all(items: impl IntoIterator<Item = Truth>) -> Truth {
-        let mut merged: Option<Unknown> = None;
-        for item in items {
-            match item {
-                Truth::False => return Truth::False,
-                Truth::True => {}
-                Truth::Unknown(unknown) => {
-                    merged = Some(match merged {
-                        None => unknown,
-                        Some(merged) => merged.all(unknown),
-                    });
-                }
-            }
+    pub fn and(self, other: Truth) -> Truth {
+        match (self, other) {
+            (Truth::False, _) | (_, Truth::False) => Truth::False,
+            (Truth::True, other) => other,
+            (it, Truth::True) => it,
+            (Truth::Unknown(one), Truth::Unknown(other)) => Truth::Unknown(one.and(other)),
         }
-        merged.map_or(Truth::True, Truth::Unknown)
+    }
+
+    pub fn or(self, other: Truth) -> Truth {
+        match (self, other) {
+            (Truth::True, _) | (_, Truth::True) => Truth::True,
+            (Truth::False, other) => other,
+            (it, Truth::False) => it,
+            (Truth::Unknown(one), Truth::Unknown(other)) => Truth::Unknown(one.or(other)),
+        }
+    }
+
+    pub fn all(items: impl IntoIterator<Item = Truth>) -> Truth {
+        items.into_iter().fold(Truth::True, Truth::and)
     }
 
     pub fn any(items: impl IntoIterator<Item = Truth>) -> Truth {
-        Truth::all(items.into_iter().map(Truth::negate)).negate()
+        items.into_iter().fold(Truth::False, Truth::or)
     }
 
     /// What it comes to: `then` where `when` holds, and otherwise `rest`.

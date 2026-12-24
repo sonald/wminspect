@@ -110,7 +110,7 @@ pub enum Cond {
     All(Vec<Cond>),
     Any(Vec<Cond>),
     Not(Box<Cond>),
-    Test(Test),
+    Test(Arc<Test>),
 }
 
 impl Cond {
@@ -160,7 +160,7 @@ impl Test {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Check {
     IsTrue,
     Value { op: CmpOp, value: Value },
@@ -959,11 +959,11 @@ impl Checker {
     }
 
     fn test(&self, read: Ref, check: Check, source: &Expr) -> Cond {
-        Cond::Test(Test {
+        Cond::Test(Arc::new(Test {
             read,
             check,
             text: source.to_string(),
-        })
+        }))
     }
 
     fn value(

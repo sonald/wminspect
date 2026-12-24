@@ -148,7 +148,7 @@ impl<'a> Desk<'a> {
 }
 
 fn looks(engine: &Engine) -> BTreeMap<WindowKey, Look> {
-    let look = |row: &Option<Row>| match row {
+    let look = |row: Option<&Row>| match row {
         None => Look::Hidden,
         Some(row) => Look::Listed {
             certain: row.undecided.is_empty(),
@@ -157,7 +157,9 @@ fn looks(engine: &Engine) -> BTreeMap<WindowKey, Look> {
         },
     };
     let windows = engine.windows.iter();
-    windows.map(|(key, it)| (*key, look(&it.row))).collect()
+    windows
+        .map(|(key, it)| (*key, look(it.row.as_deref())))
+        .collect()
 }
 
 fn compile(text: &str) -> Arc<Compiled> {

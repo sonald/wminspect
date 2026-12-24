@@ -36,6 +36,7 @@ pub mod record;
 pub mod replay;
 pub mod scene;
 pub mod session;
+pub mod table;
 
 pub use engine::Engine;
 pub use profile::Profile;

@@ -74,6 +74,7 @@ impl Run {
                 upto: self.event.id,
             },
             reading: Reading::default(),
+            noted: None,
         }
     }
 

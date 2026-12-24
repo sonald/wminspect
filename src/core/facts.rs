@@ -237,6 +237,10 @@ impl FieldSet {
         FieldSet(self.0 | other.0)
     }
 
+    pub fn intersection(self, other: FieldSet) -> FieldSet {
+        FieldSet(self.0 & other.0)
+    }
+
     pub fn iter(self) -> impl Iterator<Item = FieldId> {
         FieldId::ALL
             .iter()

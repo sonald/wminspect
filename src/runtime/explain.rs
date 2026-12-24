@@ -96,8 +96,8 @@ impl Engine {
     pub fn explain(&self, key: WindowKey) -> Option<Explanation> {
         let window = self.windows.get(&key)?;
         let left_out = self.left_out(window);
-        let ruling = self.judge(window, left_out.is_none());
         let scene = self.scene(window, &window.nodes);
+        let ruling = self.judge(&scene, left_out.is_none());
         let rule = |number: usize| self.program.rules[number].name.clone();
         let filters: Vec<&str> = self
             .program

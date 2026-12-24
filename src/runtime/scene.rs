@@ -2,6 +2,7 @@
 //! decisions made about it so far. Reading leaves a trace of what was read, which is how a
 //! later change finds out whom it concerns.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -9,6 +10,7 @@ use super::history::{History, Reach};
 use super::ledger::{Key, Ledger, Question};
 use super::logic::{Cause, Next, Truth, Why};
 use super::possible::{Candidate, Possible};
+use super::table::{Notes, Outcome, Table};
 use super::*;
 use crate::core::facts::{FieldId, FieldSet, FieldType, Observation, Redaction, Scope};
 use crate::dsl::v2::ast::CmpOp;
@@ -41,7 +43,7 @@ pub enum Mapped {
     Before,
 }
 
-/// What an evaluation depended on.
+/// What an evaluation depended on, apart from comparisons that are noted.
 #[derive(Debug, Clone, Default)]
 pub struct Reads {
     pub fields: FieldSet,
@@ -214,6 +216,8 @@ pub struct Scene<'a> {
     pub history: &'a History,
     pub reach: Reach,
     pub reading: Reading<'a>,
+    /// Where somebody keeps notes about the comparisons of this window.
+    pub noted: Option<(&'a Table, &'a Notes)>,
 }
 
 /// How to take what is not certain.
@@ -237,14 +241,16 @@ impl Scene<'_> {
     }
 
     /// The value of something, or why there is not a single one.
-    pub(super) fn read(&self, what: &Ref, reads: &mut Reads) -> Result<Value, Why> {
+    pub(super) fn read(&self, what: &Ref, reads: &mut Reads) -> Result<Cow<'_, Value>, Why> {
         let since = |from: Option<Micros>| match from {
             Some(from) => Ok(Value::Duration(self.now().saturating_sub(from))),
             None => Err(Reason::NotObserved),
         };
+        let since = |from| since(from).map(Cow::Owned);
         let value = match what {
             Ref::Node(_) | Ref::Let(_) => {
-                return self.standing(what, reads).unwrap().result.clone();
+                let result = &self.standing(what, reads).unwrap().result;
+                return result.as_ref().map(Cow::Borrowed).map_err(Why::clone);
             }
             Ref::Field(field) | Ref::At(Moment::Window, field) => {
                 reads.fields.insert(*field);
@@ -258,12 +264,13 @@ impl Scene<'_> {
                     (FieldId::MappedFor, Mapped::No) => Err(Reason::NotSet),
                     (FieldId::MappedFor, Mapped::Since(at)) => since(Some(at)),
                     (FieldId::MappedFor, Mapped::Before) => since(None),
-                    _ => lookup(facts, *field),
+                    _ => lookup(facts, *field).map(Cow::Borrowed),
                 })
             }
             Ref::At(Moment::Previous, field) => {
                 let facts = self.about(Moment::Previous);
-                facts.and_then(|facts| lookup(facts, *field))
+                let value = facts.and_then(|facts| lookup(facts, *field));
+                value.map(Cow::Borrowed)
             }
             Ref::Lifetime => {
                 let window = self.about(Moment::Window);
@@ -275,7 +282,9 @@ impl Scene<'_> {
                 let (number, expires) = self.history.measure(*measure, query, window, self.reach);
                 reads.wake_at(expires);
                 let about = query.of.map(|moment| self.about(moment)).transpose();
-                about.and(number).map(Value::Int)
+                about
+                    .and(number)
+                    .map(|number| Cow::Owned(Value::Int(number)))
             }
         };
         value.map_err(Why::Missing)
@@ -370,17 +379,74 @@ impl Scene<'_> {
         }
     }
 
+    /// What a condition of a decision or a rule comes to, given where it is in the table. The
+    /// notes about its comparisons are enough where they settle it. Whoever keeps them hears
+    /// about changes from there, so what it reads is not among the `reads`.
+    pub(super) fn look(
+        &self,
+        (user, number): (usize, usize),
+        cond: &Cond,
+        reads: &mut Reads,
+    ) -> Truth {
+        let noted = self.noted.and_then(|(table, notes)| {
+            let code = table.code(user, number)?;
+            Some((table, code, notes))
+        });
+        let Some((table, code, notes)) = noted else {
+            return self.eval(cond, reads);
+        };
+        let reads = &mut Reads::default();
+        // Comparisons that turn out to be open, with the reasons: those are not noted.
+        let mut open = Vec::new();
+        let outcome = table.run(code, notes, |number, test| {
+            let truth = self.test(test, reads);
+            let outcome = Outcome::of(&truth);
+            if outcome == Outcome::Open {
+                open.push((number, truth));
+            }
+            outcome
+        });
+        let truth = match outcome {
+            Outcome::Yes => Truth::True,
+            Outcome::No => Truth::False,
+            Outcome::Open => {
+                let mut numbers = table.comparisons(code);
+                let whole = combine(cond, &mut |test| {
+                    let number = numbers.next().unwrap();
+                    if let Some(holds) = notes.settled(number) {
+                        return Truth::known(holds);
+                    }
+                    let made = open.iter().position(|(other, _)| *other == number);
+                    made.map_or_else(|| self.test(test, reads), |at| open.swap_remove(at).1)
+                });
+                self.sort_out(cond, whole, reads)
+            }
+        };
+        debug_assert_eq!(truth, self.eval(cond, &mut Reads::default()));
+        truth
+    }
+
+    /// What a comparison comes to, to be noted.
+    pub(super) fn compare(&self, test: &Test) -> Outcome {
+        Outcome::of(&self.test(test, &mut Reads::default()))
+    }
+
     /// Evaluate a condition without asking anything.
     pub fn eval(&self, cond: &Cond, reads: &mut Reads) -> Truth {
-        match self.combine(cond, reads) {
-            Truth::Unknown(unknown) => {
-                let nodes = self.named_twice(cond, &unknown.causes);
-                match nodes.is_empty() {
-                    true => Truth::Unknown(unknown),
-                    false => self.case_by_case(cond, &nodes, reads),
-                }
-            }
-            known => known,
+        let whole = combine(cond, &mut |test| self.test(test, reads));
+        self.sort_out(cond, whole, reads)
+    }
+
+    /// A condition that is open as a `whole` may still be settled if it is looked at for each
+    /// value of the decisions that it names twice.
+    fn sort_out(&self, cond: &Cond, whole: Truth, reads: &mut Reads) -> Truth {
+        let Truth::Unknown(unknown) = &whole else {
+            return whole;
+        };
+        let nodes = self.named_twice(cond, &unknown.causes);
+        match nodes.is_empty() {
+            true => whole,
+            false => self.case_by_case(cond, &nodes, reads),
         }
     }
 
@@ -422,7 +488,7 @@ impl Scene<'_> {
     /// The same condition for every combination of what these decisions can be.
     fn case_by_case(&self, cond: &Cond, nodes: &[NodeId], reads: &mut Reads) -> Truth {
         let Some((&node, rest)) = nodes.split_first() else {
-            return self.combine(cond, reads);
+            return combine(cond, &mut |test| self.test(test, reads));
         };
         self.cases(&Ref::Node(node), &self.nodes[node], |case| {
             let assumed = Assumed {
@@ -436,20 +502,6 @@ impl Scene<'_> {
             };
             Scene { reading, ..*self }.case_by_case(cond, rest, reads)
         })
-    }
-
-    fn combine(&self, cond: &Cond, reads: &mut Reads) -> Truth {
-        // Everything is read, even behind a false part: a later change there may matter
-        // for the explanation, and the cost is a few comparisons.
-        let mut all = |items: &[Cond]| -> Vec<Truth> {
-            items.iter().map(|item| self.combine(item, reads)).collect()
-        };
-        match cond {
-            Cond::All(items) => Truth::all(all(items)),
-            Cond::Any(items) => Truth::any(all(items)),
-            Cond::Not(item) => self.combine(item, reads).negate(),
-            Cond::Test(test) => self.test(test, reads),
-        }
     }
 
     fn test(&self, test: &Test, reads: &mut Reads) -> Truth {
@@ -490,29 +542,32 @@ impl Scene<'_> {
 
     /// The same condition without the answers that nothing backs. It is unknown where they
     /// make the difference.
-    pub fn eval_strictly(&self, cond: &Cond) -> Truth {
-        self.strictly().eval(cond, &mut Reads::default())
+    pub fn eval_strictly(&self, cond: &Cond, reads: &mut Reads) -> Truth {
+        self.strictly().eval(cond, reads)
     }
 
+    /// The notes are not about this reading.
     fn strictly(&self) -> Self {
         let reading = Reading {
             strict: true,
             ..self.reading
         };
-        Scene { reading, ..*self }
+        Scene {
+            reading,
+            noted: None,
+            ..*self
+        }
     }
 
     /// Work out one decision. The ones it uses must be up to date.
     pub fn decide(&self, node: &Node, id: NodeId, ledger: &Ledger) -> Standing {
         let mut result = Standing::default();
-        for need in &node.requires {
-            if !self.satisfied(need, &mut result.reads) {
-                let reason = Reason::MissingContext(need.name().to_string());
-                result.settle(Vec::new(), Err(Why::Missing(reason)));
-                return result;
-            }
+        if let Some(need) = self.unmet(node, &mut result.reads) {
+            let reason = Reason::MissingContext(need.name().to_string());
+            result.settle(Vec::new(), Err(Why::Missing(reason)));
+            return result;
         }
-        let (branches, held) = self.branches(node, &mut result.reads, &mut result.skipped);
+        let (branches, held) = self.branches(node, id, &mut result.reads, &mut result.skipped);
         let end = match (held, &node.otherwise) {
             (Some((number, value)), _) => {
                 result.via = Via::Branch(number);
@@ -533,11 +588,13 @@ impl Scene<'_> {
     /// the same once more, only that less is known.
     pub fn doubt(&self, node: &Node, id: NodeId, ledger: &Ledger, result: &mut Standing) {
         let is_same = |id: &NodeId| self.nodes[*id].strict.is_none();
-        if result.backed && result.reads.nodes.iter().all(is_same) {
+        let mut names = node.nodes.iter().chain(&result.reads.nodes);
+        let is_certain = result.backed && names.all(is_same);
+        if is_certain || self.unmet(node, &mut result.reads).is_some() {
             return;
         }
         let strictly = self.strictly();
-        let (branches, held) = strictly.branches(node, &mut result.reads, &mut Vec::new());
+        let (branches, held) = strictly.branches(node, id, &mut result.reads, &mut Vec::new());
         if let (None, Some(query), Via::Branch(_)) = (&held, &node.otherwise, &result.via) {
             // Such an answer led to the branch, so what comes after it may matter as well.
             let via = result.via.clone();
@@ -557,13 +614,14 @@ impl Scene<'_> {
     fn branches(
         &self,
         node: &Node,
+        id: NodeId,
         reads: &mut Reads,
         skipped: &mut Vec<(usize, Vec<Cause>)>,
     ) -> (Vec<Candidate>, Option<(usize, Value)>) {
         let mut open = Vec::new();
         for (number, branch) in (1..).zip(&node.branches) {
             let value = branch.value.clone();
-            match self.eval(&branch.when, reads) {
+            match self.look((id, number - 1), &branch.when, reads) {
                 Truth::True => return (open, Some((number, value))),
                 Truth::False => {}
                 Truth::Unknown(when) if when.may_hold() => open.push(Candidate {
@@ -615,17 +673,18 @@ impl Scene<'_> {
         });
     }
 
-    fn satisfied(&self, need: &Need, reads: &mut Reads) -> bool {
+    /// The first thing that a decision requires and does not have.
+    fn unmet<'a>(&self, node: &'a Node, reads: &mut Reads) -> Option<&'a Need> {
         let mut known = |field: FieldId| self.read(&Ref::Field(field), reads).is_ok();
-        match need {
-            Need::Field(field) => known(*field),
+        node.requires.iter().find(|need| match need {
+            Need::Field(field) => !known(*field),
             Need::Project => {
                 let fields = FieldId::ALL.iter().copied();
                 let context = fields.filter(|field| field.scope() == Scope::Context);
                 // Read them all, so that any of them arriving is noticed.
-                context.map(&mut known).fold(false, |any, one| any | one)
+                !context.map(&mut known).fold(false, |any, one| any | one)
             }
-        }
+        })
     }
 
     /// The inputs of a question, as far as they are settled.
@@ -669,7 +728,7 @@ impl Scene<'_> {
                         }
                         Ok(value) => {
                             inputs.any = true;
-                            Fact::Known(shorten(value))
+                            Fact::Known(shorten(value.into_owned()))
                         }
                         Err(Why::Missing(reason)) if !is_decision => Fact::Missing(reason),
                         // Why a decision has no value can depend on what else has been
@@ -760,11 +819,22 @@ impl Scene<'_> {
     }
 }
 
-fn lookup(facts: &Facts, field: FieldId) -> Result<Value, Reason> {
+/// Put a condition together. Every comparison in it is made, even behind a false part: a later
+/// change there may matter for the explanation, and the cost is a few comparisons.
+fn combine(cond: &Cond, test: &mut impl FnMut(&Test) -> Truth) -> Truth {
+    match cond {
+        Cond::All(items) => Truth::all(items.iter().map(|item| combine(item, test))),
+        Cond::Any(items) => Truth::any(items.iter().map(|item| combine(item, test))),
+        Cond::Not(item) => combine(item, test).negate(),
+        Cond::Test(it) => test(it),
+    }
+}
+
+fn lookup(facts: &Facts, field: FieldId) -> Result<&Value, Reason> {
     // What the user has not said is not there. Anything else may be.
     let by_hand = field.scope() == Scope::Context || field == FieldId::BindingProject;
     match facts.get(&field).map(|observation| &observation.fact) {
-        Some(Fact::Known(value)) => Ok(value.clone()),
+        Some(Fact::Known(value)) => Ok(value),
         Some(Fact::Missing(reason)) => Err(reason.clone()),
         None if by_hand => Err(Reason::NotSet),
         None => Err(Reason::NotObserved),

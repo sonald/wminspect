@@ -60,6 +60,12 @@ enum Kind {
     Wildcard(regex::Regex),
 }
 
+impl PartialEq for Pattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.literal == other.literal
+    }
+}
+
 impl Pattern {
     pub fn new(literal: &str) -> Result<Self, String> {
         let mut regex = String::from(r"(?s)\A");

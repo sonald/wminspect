@@ -100,8 +100,9 @@ src/
 ├── desktop/        # Desktop entry index, and which entry a window belongs to
 ├── runtime/        # Version 2: engine (no threads, clock or network), requests,
 │                   # history, explanations, recording and replay, records of models,
-│                   # what decisions can still be, what being asked gives away; laws
-│                   # that hold for every program, tried with random ones
+│                   # what decisions can still be, what comparisons came to, what being
+│                   # asked gives away; laws that hold for every program, tried with
+│                   # random ones
 ├── providers/      # Who answers questions: scripted replies, System One services
 ├── driver.rs       # Threads of a version 2 run
 ├── terminal.rs     # Output of version 2 runs
@@ -159,7 +160,7 @@ The codebase uses Rust features for conditional compilation:
 - Unit tests: Embedded in each module with `#[cfg(test)]`
 - Integration tests: `tests/` directory with CLI and X11 interaction tests
 - Laws: `src/runtime/laws.rs` has what must hold of every version 2 program, tried with the random programs and worlds of `runtime/random.rs` and with every state of `semantic-clean`. `WMINSPECT_PROGRAMS=100000 cargo test --release --lib laws` tries more of them, and a failure names its seed. A change of the meaning of rules keeps these laws or changes them on purpose. `WMINSPECT_TURNS=10` goes through longer orders of events and answers
-- Proofs: `formal/` has the meaning of version 2 rules in Lean (`Model.lean`, `Time.lean`), what is proven about it (`Claims.lean`) and a program that works out the cases which `src/runtime/formal.rs` writes. `formal/compare.sh` runs both and compares every word. It needs Lean, for example from elan, in the version of `formal/lean-toolchain`; `cd formal && lake build` checks the proofs alone. Whoever changes what `logic.rs`, `possible.rs`, `scene.rs`, `history.rs`, `ledger.rs` or `blocks.rs` come to, or how `engine.rs` judges a window, changes the model in the same way, and the proofs have to go through again without a step left out
+- Proofs: `formal/` has the meaning of version 2 rules in Lean (`Model.lean`, `Time.lean`), what is proven about it (`Claims.lean`) and a program that works out the cases which `src/runtime/formal.rs` writes. `formal/compare.sh` runs both and compares every word. It needs Lean, for example from elan, in the version of `formal/lean-toolchain`; `cd formal && lake build` checks the proofs alone. Whoever changes what `logic.rs`, `possible.rs`, `scene.rs`, `history.rs`, `ledger.rs` or `blocks.rs` come to, or how `engine.rs` judges a window, changes the model in the same way, and the proofs have to go through again without a step left out. The model works everything out anew each time; that the engine, which goes by the notes of `table.rs`, keeps up with it is what `random_programs_are_kept_up_to_date` in `engine.rs` is for
 - Benchmarks: `benches/filter_bench.rs` for performance testing
 
 ### Key Test Patterns

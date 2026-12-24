@@ -1,9 +1,10 @@
 //! The state machine: windows as they are now, what is decided about them, and what has to
 //! be worked out again after a change.
 //!
-//! A change only reaches the decisions that read the changed field, and from there the
-//! decisions that read those. Questions are asked when a rule cannot be settled without
-//! them, one at a time, so that a cheap answer can make an expensive one unnecessary.
+//! A change reaches a decision if one of its comparisons comes out differently, or if it
+//! reads what has changed in another way, and from there the decisions that read this one.
+//! Questions are asked when a rule cannot be settled without them, one at a time, so that a
+//! cheap answer can make an expensive one unnecessary.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -13,10 +14,11 @@ use super::history::{History, PastEvent, Reach};
 use super::ledger::{Asker, Key, Ledger, Question, Subscriber};
 use super::logic::{Truth, Why};
 use super::scene::{Mapped, Reading, Reads, Scene, Standing, Times, text_of};
+use super::table::{Notes, Table};
 use super::*;
 use crate::core::facts::{FieldId, FieldSet, MILLISECOND, Observation, Stacking, merge_facts};
 use crate::dsl::v2::ast::OnUnknown;
-use crate::dsl::v2::check::{Compiled, CompiledAction, CompiledRule, NodeId};
+use crate::dsl::v2::check::{Compiled, CompiledAction, CompiledRule, NodeId, Test};
 
 /// A window that exists.
 pub(super) struct Window {
@@ -33,9 +35,13 @@ pub(super) struct Window {
     pub requests: u32,
     pub pinned_by_hand: bool,
     pub pinned_by_block: Option<String>,
-    pub row: Option<Row>,
+    pub row: Option<Box<Row>>,
     /// Rules that have gathered evidence and not ceased to hold since.
     fired: BTreeSet<usize>,
+    /// What the rules said last.
+    pub(super) ruling: Ruling,
+    /// What the comparisons came to last, for as long as it is not asleep.
+    notes: Notes,
 
     // What has to be looked at again.
     changed: FieldSet,
@@ -101,6 +107,8 @@ impl Window {
 /// What the rules say about a window.
 #[derive(Default)]
 pub(super) struct Ruling {
+    /// Whether the command line leaves it in, so that all rules were looked at.
+    listed: bool,
     /// The rule that keeps it out of the view.
     pub hidden_by: Option<usize>,
     pub undecided: Vec<Undecided>,
@@ -114,6 +122,7 @@ pub(super) struct Ruling {
 
 pub struct Engine {
     pub(super) program: Arc<Compiled>,
+    table: Arc<Table>,
     pub(super) config: Config,
     pub(super) ledger: Ledger,
     pub(super) now: Micros,
@@ -150,6 +159,7 @@ impl Engine {
     pub fn new(program: Arc<Compiled>, config: Config) -> Self {
         Self {
             ledger: Ledger::new(&config),
+            table: Arc::new(Table::new(&program)),
             program,
             config,
             now: 0,
@@ -309,7 +319,7 @@ impl Engine {
         // Too new for the last look at the tree.
         self.windows.values().for_each(list);
         rows.iter()
-            .filter_map(|key| self.windows[key].row.as_ref())
+            .filter_map(|key| self.windows[key].row.as_deref())
             .collect()
     }
 
@@ -438,6 +448,8 @@ impl Engine {
                 pinned_by_block: None,
                 row: None,
                 fired: BTreeSet::new(),
+                ruling: Ruling::default(),
+                notes: Notes::new(&self.table),
                 changed: FieldSet::default(),
                 stale: BTreeSet::new(),
                 new_events: true,
@@ -567,6 +579,7 @@ impl Engine {
     }
 
     fn concerns_all(&mut self, changed: FieldSet) {
+        let changed = changed.intersection(self.table.fields);
         if changed.is_empty() {
             return;
         }
@@ -658,6 +671,7 @@ impl Engine {
                 upto: self.event,
             },
             reading: Reading::default(),
+            noted: None,
         }
     }
 
@@ -694,14 +708,19 @@ impl Engine {
                 CompiledAction::Capture { .. } | CompiledAction::SaveTrace
             )
         });
-        let mut ruling = Ruling::default();
+        let mut ruling = std::mem::take(&mut window.ruling);
         if listed || gathers {
             window.redo |= std::mem::take(&mut window.asleep);
             loop {
-                self.refresh(&mut window);
-                ruling = self.judge(&window, listed);
+                if self.refresh(&mut window, &ruling.reads) || ruling.listed != listed {
+                    let scene = Scene {
+                        noted: Some((&self.table, &window.notes)),
+                        ..self.scene(&window, &window.nodes)
+                    };
+                    ruling = self.judge(&scene, listed);
+                }
                 let mut asked = false;
-                for id in std::mem::take(&mut ruling.wants) {
+                for id in ruling.wants.clone() {
                     asked |= self.demand(&mut window, id);
                 }
                 if !asked {
@@ -717,44 +736,58 @@ impl Engine {
             }
             window.wake = wake.wake;
         } else {
+            ruling = Ruling::default();
             self.stop_waiting(&window.nodes);
             window.sleep();
         }
         self.gather(&mut window, &ruling);
         let row = (listed && ruling.hidden_by.is_none()).then(|| self.row(&window, &ruling));
-        if row != window.row {
+        if row.as_ref() != window.row.as_deref() {
             self.effects.push(match &row {
                 Some(row) => Effect::Show(row.clone()),
                 None => Effect::Hide(key),
             });
-            window.row = row;
+            window.row = row.map(Box::new);
         }
+        window.ruling = ruling;
         self.windows.insert(key, window);
     }
 
-    /// Work out again what the changes since the last time concern.
-    fn refresh(&mut self, window: &mut Window) {
+    /// Work out again which decisions the changes since the last time concern. Returns whether
+    /// they concern what the rules say, too, given what that has read.
+    fn refresh(&mut self, window: &mut Window, ruling: &Reads) -> bool {
         let program = self.program.clone();
+        let table = self.table.clone();
         let mut nodes = std::mem::take(&mut window.nodes);
+        let mut notes = std::mem::take(&mut window.notes);
         let changed = std::mem::take(&mut window.changed);
-        let stale = std::mem::take(&mut window.stale);
+        let mut stale = std::mem::take(&mut window.stale);
         let new_events = std::mem::take(&mut window.new_events);
         let redo = std::mem::take(&mut window.redo);
+        let now = self.now;
+        let due = |at: Option<Micros>| at.is_some_and(|at| at <= now);
+        let concerns = |reads: &Reads, altered: &BTreeSet<NodeId>| {
+            redo || reads.fields.intersects(changed)
+                || (new_events && reads.events)
+                || due(reads.wake)
+                || !reads.nodes.is_disjoint(altered)
+        };
+        if redo {
+            notes.forget();
+        } else {
+            let scene = self.scene(window, &nodes);
+            table.fields_changed(changed, &notes, |test| scene.compare(test), &mut stale);
+        }
         let mut altered = BTreeSet::new();
         for (id, node) in program.nodes.iter().enumerate() {
             let old = &nodes[id];
-            let due = |at: Option<Micros>| at.is_some_and(|at| at <= self.now);
-            let concerned = redo
-                || stale.contains(&id)
-                || old.reads.fields.intersects(changed)
-                || (new_events && old.reads.events)
-                || due(old.reads.wake)
-                || due(old.retry)
-                || !old.reads.nodes.is_disjoint(&altered);
-            if !concerned {
+            if !(stale.contains(&id) || due(old.retry) || concerns(&old.reads, &altered)) {
                 continue;
             }
-            let scene = self.scene(window, &nodes);
+            let scene = Scene {
+                noted: Some((&table, &notes)),
+                ..self.scene(window, &nodes)
+            };
             let mut new = scene.decide(node, id, &self.ledger);
             scene.doubt(node, id, &self.ledger, &mut new);
             let subscriber = Subscriber {
@@ -763,12 +796,21 @@ impl Engine {
                 revision: 0,
                 event: window.event,
             };
-            if self.succeed(&node.name, old, &mut new, subscriber, Place::View) {
-                altered.insert(id);
-            }
+            // Whoever has looked at a doubt of before has this decision among its reads.
+            let in_doubt = new.strict.is_some();
+            let is_other = self.succeed(&node.name, old, &mut new, subscriber, Place::View);
             nodes[id] = new;
+            if is_other {
+                altered.insert(id);
+                let scene = self.scene(window, &nodes);
+                let compare = |test: &Test| scene.compare(test);
+                table.decision_changed(id, in_doubt, &notes, compare, &mut stale);
+            }
         }
         window.nodes = nodes;
+        window.notes = notes;
+        // The rules come after the last decision.
+        stale.contains(&program.nodes.len()) || concerns(ruling, &altered)
     }
 
     /// Let `new` take the place of `old`: keep its history when the question is the same,
@@ -878,16 +920,21 @@ impl Engine {
 
     /// What the rules say. Filters come first; nothing else is worth asking for a window
     /// that they leave out.
-    pub(super) fn judge(&self, window: &Window, listed: bool) -> Ruling {
-        let scene = self.scene(window, &window.nodes);
-        let mut ruling = Ruling::default();
+    pub(super) fn judge(&self, scene: &Scene, listed: bool) -> Ruling {
+        let mut ruling = Ruling {
+            listed,
+            ..Default::default()
+        };
         let mut reads = Reads::default();
         let mut filters = Vec::new();
         let (mut pins, mut highlights) = (Vec::new(), Vec::new());
+        let look = |number, rule: &CompiledRule, reads: &mut Reads| {
+            scene.look((self.program.nodes.len(), number), &rule.condition, reads)
+        };
         for (number, rule) in self.program.rules.iter().enumerate() {
             match &rule.action {
                 CompiledAction::Capture { .. } | CompiledAction::SaveTrace => {
-                    let truth = scene.eval(&rule.condition, &mut reads);
+                    let truth = look(number, rule, &mut reads);
                     if let Truth::Unknown(unknown) = &truth {
                         ruling.wants.extend(unknown.to_hold.wants());
                     }
@@ -900,7 +947,8 @@ impl Engine {
                 }
                 _ if !listed => {}
                 CompiledAction::Filter => {
-                    let truth = weigh(&scene, rule, &mut reads);
+                    let truth = look(number, rule, &mut reads);
+                    let truth = hold_back(scene, rule, truth, &mut reads);
                     let hide = rule.on_unknown == OnUnknown::Hide;
                     if let Truth::Unknown(unknown) = &truth {
                         ruling.undecided.push(Undecided {
@@ -915,14 +963,14 @@ impl Engine {
                     filters.push(if hide { truth.or_false() } else { truth });
                 }
                 CompiledAction::Pin(_) => {
-                    let truth = scene.eval(&rule.condition, &mut reads);
+                    let truth = look(number, rule, &mut reads);
                     if truth == Truth::True {
                         ruling.pinned_by.get_or_insert(number);
                     }
                     pins.push(truth);
                 }
                 CompiledAction::Highlight(_) => {
-                    let truth = scene.eval(&rule.condition, &mut reads);
+                    let truth = look(number, rule, &mut reads);
                     if truth == Truth::True {
                         ruling.highlighted_by.get_or_insert(number);
                     }
@@ -1144,13 +1192,17 @@ impl Via {
     }
 }
 
-/// What a rule makes of a window. A model that nobody has measured may be wrong however sure
-/// it is. A wrong mark does little harm, but nobody misses a window that is not there: a
-/// filter that needs such an answer to hide one is undecided.
+/// What a rule makes of a window.
 pub(super) fn weigh(scene: &Scene, rule: &CompiledRule, reads: &mut Reads) -> Truth {
-    let truth = scene.eval(&rule.condition, reads);
+    hold_back(scene, rule, scene.eval(&rule.condition, reads), reads)
+}
+
+/// A model that nobody has measured may be wrong however sure it is. A wrong mark does little
+/// harm, but nobody misses a window that is not there: a filter that needs such an answer to
+/// hide one is undecided.
+fn hold_back(scene: &Scene, rule: &CompiledRule, truth: Truth, reads: &mut Reads) -> Truth {
     if rule.action == CompiledAction::Filter && scene.is_doubtful() {
-        truth.failing_only_if(scene.eval_strictly(&rule.condition))
+        truth.failing_only_if(scene.eval_strictly(&rule.condition, reads))
     } else {
         truth
     }
@@ -1488,6 +1540,11 @@ mod tests {
                 })
                 .collect()
         };
+        let said = |ruling: &Ruling| {
+            let marks = (ruling.hidden_by, ruling.pinned_by, ruling.highlighted_by);
+            let open = (&ruling.undecided, &ruling.evidence, &ruling.wants);
+            format!("{marks:?} {open:?} {:?}", ruling.reads.wake)
+        };
         let mut reached: BTreeMap<&str, u64> = BTreeMap::new();
         let programs = random::runs(400);
         for seed in 0..programs {
@@ -1559,6 +1616,25 @@ mod tests {
                     engine.describe_active(now);
                     assert_eq!(engine.session, copies, "{}", place());
                 }
+                for window in engine.windows.values().filter(|window| !window.asleep) {
+                    let scene = engine.scene(window, &window.nodes);
+                    for (test, noted) in window.notes.made(&engine.table) {
+                        assert_eq!(scene.compare(test), noted, "{} {}", test.text, place());
+                        *reached.entry("noted").or_default() += 1;
+                    }
+                    // This scene knows nothing of the notes.
+                    for (id, node) in engine.program.nodes.iter().enumerate() {
+                        let mut fresh = scene.decide(node, id, &engine.ledger);
+                        scene.doubt(node, id, &engine.ledger, &mut fresh);
+                        let kept = &window.nodes[id];
+                        let name = &node.name;
+                        assert_eq!(kept.possible, fresh.possible, "{name} {}", place());
+                        assert_eq!(kept.strict, fresh.strict, "{name} {}", place());
+                        assert_eq!(kept.skipped, fresh.skipped, "{name} {}", place());
+                    }
+                    let fresh = engine.judge(&scene, window.ruling.listed);
+                    assert_eq!(said(&window.ruling), said(&fresh), "{}", place());
+                }
                 let before = standings(&engine);
                 for window in engine.windows.values_mut().filter(|window| !window.asleep) {
                     window.redo = true;
@@ -1573,7 +1649,7 @@ mod tests {
         }
         // The runs have to reach the interesting corners to mean anything.
         let often = reached.values().filter(|&&count| count > 20).count();
-        assert!(often == 15 || programs < 400, "{reached:#?}");
+        assert!(often == 16 || programs < 400, "{reached:#?}");
     }
 
     #[derive(Clone, Default)]

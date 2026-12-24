@@ -145,7 +145,7 @@ def canChange (it : Unknown) : Bool := it.toTell.isOpen
 def negate (it : Unknown) : Unknown :=
   ⟨it.toFail, it.toHold, it.toNotFail, it.toNotHold, it.causes⟩
 
-/-- `Unknown::all` -/
+/-- `Unknown::and` -/
 def both (a b : Unknown) : Unknown where
   toHold := a.toHold.and b.toHold
   toFail := a.toFail.or b.toFail
@@ -172,7 +172,7 @@ def negate : Truth → Truth
   | no => yes
   | unknown it => unknown it.negate
 
-/-- One round of the loop in `Truth::all`. -/
+/-- `Truth::and` -/
 def and : Truth → Truth → Truth
   | no, _ => no
   | _, no => no
@@ -180,7 +180,7 @@ def and : Truth → Truth → Truth
   | it, yes => it
   | unknown a, unknown b => unknown (a.both b)
 
-/-- `Truth::any`, by way of `and` as there. -/
+/-- `Truth::or`, by way of `and` as there. -/
 def or (a b : Truth) : Truth := (a.negate.and b.negate).negate
 
 def all (items : List Truth) : Truth := items.foldl and yes
@@ -465,7 +465,7 @@ def test (s : Scene) : Test → Truth
   | .two left right check =>
     s.each left fun a => s.each right fun b => decided left (check.holds a b)
 
-/-- `Scene::combine` -/
+/-- `combine` in `scene.rs` -/
 def combine (s : Scene) : Cond → Truth
   | .top => .yes
   | .test it => s.test it

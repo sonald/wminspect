@@ -64,6 +64,7 @@ graph LR
 - **platform/collector**: One thread that turns X11 notifications into events with the facts they changed. Identity comes from the client window, not from its frame, and a reused window id starts a new generation.
 - **dsl/v2**: Lexer, parser and checker. The checker resolves all names and types and works out which decision reads what.
 - **runtime/engine**: A state machine without threads, clock or network. It is given events, answers and the time, and returns rows, questions and actions; that is what makes a recording replay exactly.
+- **runtime/table**: What the comparisons of decisions and rules came to for each window: yes, no or open. After a change only those that read what has changed are made again, and only where one comes out differently there is more to do. Most changes end there.
 - **runtime/possible**: What a decision can come to while something it depends on is not known: every value of a branch that may hold, and of what comes after it. A filter drops a window only if none of them would keep it.
 - **runtime/disclosure**: Which fields decide whether a question is put. Being asked tells a service something about them, so wminspect names those it may not see.
 - **runtime/ledger**: Which questions are under way and which answers are known. An answer only reaches a window through the question that window has now, so a late one ends up in the history.
@@ -95,7 +96,7 @@ What the rules mean is also written down in Lean 4, in `formal/`, function by fu
 
 The proofs do not cover everything:
 
-- That the engine does what the model says is tested, not proven.
+- That the engine does what the model says is tested, not proven. The model works everything out anew each time, while the engine only repeats what a change concerns. That both come to the same is compared after each step of random programs.
 - What a field holds is taken as given, and so is what comes of comparing anything but numbers.
 - What is said about later answers is only proven for conditions with up to 1000 combinations of values. That they change nothing in the end is not proven for a question that has failed and is put again: what has been settled without its answer may come out differently with it.
 - That nothing changes before the engine looks again is proven for rules that compare what can be compared and pass neither clocks nor numbers of events on to a question. The checker lets no others through. That is not proven either, but looked at in each of the random cases.

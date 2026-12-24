@@ -314,7 +314,13 @@ impl<'a> Sheet<'a> {
             let truth = truth_as_text(&weigh(scene, rule, &mut reads));
             writeln!(self.results, "r {truth} until {}", time(reads.wake)).unwrap();
         }
-        let ruling = engine.judge(window, listed);
+        // Asleep, a window has none of its own.
+        let asleep = engine.judge(scene, listed);
+        let ruling = if window.asleep {
+            &asleep
+        } else {
+            &window.ruling
+        };
         let number = |rule: Option<usize>| rule.map_or("-".to_string(), |it| it.to_string());
         let mut line = format!(
             "hidden {} pinned {} highlighted {} undecided",
