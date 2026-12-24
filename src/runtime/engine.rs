@@ -81,6 +81,13 @@ impl Window {
         self.new_events = true;
     }
 
+    /// Look again at these decisions.
+    fn touch(&mut self, concerned: impl Fn(&Standing) -> bool) {
+        let nodes = self.nodes.iter().enumerate();
+        let concerned = nodes.filter(|(_, node)| concerned(node));
+        self.stale.extend(concerned.map(|(id, _)| id));
+    }
+
     pub fn symbol(&self, field: FieldId) -> Option<&str> {
         self.facts.get(&field)?.value()?.as_str()
     }
@@ -345,11 +352,7 @@ impl Engine {
             Input::Deadline => {
                 self.ledger.close();
                 for window in self.windows.values_mut() {
-                    for (id, node) in window.nodes.iter().enumerate() {
-                        if matches!(node.state, State::Pending(_)) {
-                            window.stale.insert(id);
-                        }
-                    }
+                    window.touch(|node| matches!(node.state, State::Pending(_)));
                 }
                 self.runs.values_mut().for_each(Run::revisit);
             }
@@ -599,11 +602,7 @@ impl Engine {
     /// Whoever depends on this question has to look at it again.
     fn touch(&mut self, key: &Key) {
         for window in self.windows.values_mut() {
-            for (id, node) in window.nodes.iter().enumerate() {
-                if node.key() == Some(key) {
-                    window.stale.insert(id);
-                }
-            }
+            window.touch(|node| node.key() == Some(key));
         }
         for run in self.runs.values_mut() {
             if run.standings().any(|standing| standing.key() == Some(key)) {
@@ -615,11 +614,7 @@ impl Engine {
     /// Everything in this state has to be looked at again.
     fn touch_state(&mut self, state: &State) {
         for window in self.windows.values_mut() {
-            for (id, node) in window.nodes.iter().enumerate() {
-                if node.state == *state {
-                    window.stale.insert(id);
-                }
-            }
+            window.touch(|node| node.state == *state);
         }
         for run in self.runs.values_mut() {
             if run.standings().any(|standing| standing.state == *state) {
@@ -834,10 +829,12 @@ impl Engine {
             return false;
         }
         let name = self.program.nodes[id].name.clone();
-        if self.put(&name, &question) {
-            window.requests += 1;
-        }
-        window.stale.insert(id);
+        let asked = self.put(&name, &question);
+        window.requests += u32::from(asked);
+        // While it is being looked at, nobody else reaches this window.
+        let spent = asked && self.ledger.is_spent();
+        window
+            .touch(|node| node.key() == Some(&question.key) || spent && node.state == State::Idle);
         true
     }
 
@@ -1424,6 +1421,95 @@ mod tests {
         let corners = [seen.late, seen.cache_hits, seen.cancelled, seen.overloaded];
         assert!(corners.iter().all(|&count| count > 5), "{seen:?}");
         assert!(unproven > 5 && hidden > 5, "{unproven} {hidden}");
+    }
+
+    /// The same for programs that nobody has thought of.
+    #[test]
+    fn random_programs_are_kept_up_to_date() {
+        use crate::runtime::random;
+        // What an explanation says about a decision, and what may still happen to it.
+        let standings = |engine: &Engine| -> Vec<_> {
+            let nodes = engine.windows.values().flat_map(|window| &window.nodes);
+            nodes
+                .map(|node| {
+                    let settled = (node.state.clone(), node.via.clone(), node.proven);
+                    (settled, node.skipped.clone(), node.wants.clone())
+                })
+                .collect()
+        };
+        let mut reached: BTreeMap<&str, u64> = BTreeMap::new();
+        let programs = random::runs(400);
+        for seed in 0..programs {
+            let mut random = random::Random(seed);
+            let (text, program) = random::program(&mut random, random::Shape::EVERYTHING);
+            let config = random::config(&mut random, &program);
+            let mut engine = Engine::new(program, config);
+            let mut world = random::World::default();
+            let mut now = 0;
+            for step in 0..60 {
+                now += random.below(120) * MILLISECOND;
+                if random.chance(25) {
+                    now = engine.next_wake().unwrap_or(now).max(now);
+                }
+                let mut inputs = vec![Input::Observing; usize::from(step == 2)];
+                for _ in 0..random.below(3) {
+                    inputs.push(world.next(&mut random, now));
+                }
+                if random.chance(60)
+                    && let Some(request) = random.take(&mut world.open)
+                {
+                    let outcome = match random.below(12) {
+                        0 => Outcome::Failed(ProviderError::Overloaded),
+                        1 => Outcome::Failed(ProviderError::Refused("no".into())),
+                        2 => Outcome::Cancelled,
+                        _ => random::answer(&request, seed),
+                    };
+                    inputs.push(Input::Receipt(Completion {
+                        request: request.id,
+                        outcome,
+                    }));
+                }
+                let effects = engine.step(now, inputs.clone());
+                world.note(&effects);
+                for effect in &effects {
+                    let what = match effect {
+                        Effect::Show(row) if !row.undecided.is_empty() => "undecided",
+                        Effect::Show(row) if row.pinned_by.is_some() => "pinned",
+                        Effect::Show(row) if row.highlighted_by.is_some() => "highlighted",
+                        Effect::Show(_) => "shown",
+                        Effect::Hide(_) => "hidden",
+                        Effect::Ask(_) => "asked",
+                        Effect::Cancel(_) => "cancelled",
+                        Effect::Label(label) if label.place == Place::History => "late",
+                        Effect::Label(label) => match label.via {
+                            Via::Branch(_) => "decided by a branch",
+                            Via::Request(_) => "answered",
+                            Via::Cache(_) => "answered before",
+                            Via::Rule => "settled without asking",
+                        },
+                        Effect::Act(action) => action.kind.name(),
+                    };
+                    *reached.entry(what).or_default() += 1;
+                }
+                let before = standings(&engine);
+                for window in engine.windows.values_mut().filter(|window| !window.asleep) {
+                    window.redo = true;
+                }
+                engine.runs.values_mut().for_each(Run::revisit);
+                let more = engine.step(now, Vec::new());
+                let place = || {
+                    let inputs = serde_json::to_string(&inputs).unwrap();
+                    format!("seed {seed} step {step}\n{text}\n{inputs}")
+                };
+                assert_eq!(more, [], "{}", place());
+                assert_eq!(standings(&engine), before, "{}", place());
+                let next = engine.next_wake();
+                assert!(next.is_none_or(|at| at > now), "{next:?} {}", place());
+            }
+        }
+        // The runs have to reach the interesting corners to mean anything.
+        let often = reached.values().filter(|&&count| count > 40).count();
+        assert!(often == 15 || programs < 400, "{reached:#?}");
     }
 
     #[derive(Clone, Default)]

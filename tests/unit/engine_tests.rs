@@ -1133,6 +1133,28 @@ fn a_burst_of_resizes_is_reported_once() {
 
 /// The same scenario as a sheet, which asks nobody, and with a question that only explains
 /// what the numbers have already marked.
+/// An event that found its burst already reported does not think again when an answer comes.
+#[test]
+fn a_late_answer_does_not_report_a_burst_again() {
+    let rules = "on configure {
+        let why = choose(\"why\", inputs=[window], options=[a, b]);
+        when events.of(window).kind(configure).last(500ms).count()>=2 { highlight(window); }
+    }";
+    let mut sim = Sim::with_model(rules);
+    let key = window(1, 1);
+    sim.happens(0, EventKind::Create, key, &ordinary("w"));
+    let width = |width| [(FieldId::GeomWidth, Value::Int(width))];
+    for (at, size) in [(10, 100), (20, 200), (30, 300)] {
+        sim.happens(at * MS, EventKind::Configure, key, &width(size));
+    }
+    assert_eq!(sim.actions().len(), 1);
+    let third = sim.requests()[2].id;
+    // Calm again, and only then the answer to the third event.
+    sim.happens(SECOND, EventKind::Configure, key, &width(400));
+    sim.choose(SECOND + MS, third, "a");
+    assert_eq!(sim.actions().len(), 1);
+}
+
 #[test]
 fn a_resize_loop_is_marked_before_it_is_explained() {
     let found = "capture(before=1s, after=500ms);";

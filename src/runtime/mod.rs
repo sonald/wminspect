@@ -24,6 +24,8 @@ pub mod legacy;
 pub mod logic;
 pub mod mention;
 pub mod profile;
+#[cfg(test)]
+mod random;
 pub mod record;
 pub mod replay;
 pub mod scene;

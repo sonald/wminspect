@@ -1,7 +1,7 @@
 //! Event blocks: each event that sets one off gets a run of its own, with everything as it
 //! was at that moment. A run lasts until its questions are answered; the world moves on.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::engine::Engine;
@@ -34,6 +34,9 @@ pub(super) struct Run {
     lets: Vec<Standing>,
     /// Statements that have been carried out, by their position.
     done: BTreeSet<Vec<usize>>,
+    /// Conditions about a burst that held, by their position, and whether this event was the
+    /// first of the burst to find that. Settled once, however long the run lasts.
+    bursts: BTreeMap<Vec<usize>, bool>,
     first: bool,
     due: bool,
 }
@@ -127,6 +130,7 @@ impl Engine {
                 nodes: vec![Standing::new(State::Idle); program.nodes.len()],
                 lets: vec![Standing::new(State::Idle); block.lets.len()],
                 done: BTreeSet::new(),
+                bursts: BTreeMap::new(),
                 first: true,
                 due: true,
             };
@@ -218,12 +222,9 @@ impl Engine {
                     let latch = latch.map(|latch| (run.block, latch, run.window));
                     match truth {
                         Truth::True => {
-                            if let Some(latch) = latch
-                                && run.done.insert(path.clone())
-                                && !self.latched.insert(latch)
-                            {
+                            let mut first = || latch.is_none_or(|it| self.latched.insert(it));
+                            if !*run.bursts.entry(path.clone()).or_insert_with(&mut first) {
                                 // An earlier event of the same burst has seen to it.
-                                run.done.remove(path);
                                 break false;
                             }
                             break self.walk(run, block, body, text, path);
@@ -268,6 +269,7 @@ impl Engine {
                 (State::Pending(_), _) => return true,
                 (State::Idle, Some(question)) => {
                     self.put(&def.name, &question);
+                    self.refresh_run(run, block);
                 }
                 (State::Idle, None) => {
                     let wants = new.wants.clone();
