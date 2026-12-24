@@ -338,6 +338,19 @@ mod tests {
                  any(window.title=\"a\", kept): save_trace;",
                 "kept, same and wanted",
             ),
+            // Then a filter lets the window through at once, and a block goes on at once.
+            (
+                "decision kept: Bool = decide(\"Kept?\", inputs=[wm.type]);
+                 decision last: Bool = decide(\"Last?\", inputs=[window.id]);
+                 any(wanted, kept): filter; last: pin; all(window.title=\"a\", kept): save_trace;",
+                "kept, last and wanted",
+            ),
+            (
+                "decision last: Bool = decide(\"Last?\", inputs=[window.id]);
+                 on map { when wanted { when last { pin; } } }
+                 all(window.title=\"a\", wanted): save_trace;",
+                "last and wanted",
+            ),
             // What is kept back is not asked for, so nobody hears of `wanted` here.
             (
                 "decision kept: Bool { when window.title=\"a\" => true; when wanted => false; }

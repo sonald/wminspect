@@ -553,10 +553,6 @@ impl Scene<'_> {
                     _ => unproven(value),
                 }),
             },
-            // To another question there might have been an answer.
-            (None, Err(Why::Missing(_) | Why::Failed(_))) if result.firm != Next::Done => {
-                Err(Why::Missing(Reason::Upstream("unproven".into())))
-            }
             (None, answer) => answer.clone(),
         };
         let strict = Possible { branches, end };
