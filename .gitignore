@@ -4,3 +4,4 @@ target
 *.swp
 .env
 __pycache__
+/formal/.lake

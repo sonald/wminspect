@@ -1,0 +1,9 @@
+name = "wminspect"
+defaultTargets = ["Wminspect", "wminspect-model"]
+
+[[lean_lib]]
+name = "Wminspect"
+
+[[lean_exe]]
+name = "wminspect-model"
+root = "Main"
