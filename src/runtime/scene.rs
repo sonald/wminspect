@@ -86,10 +86,9 @@ pub struct Standing {
     pub answer: Result<Value, Why>,
     /// Whether that may hide windows, going by the record of whoever gave it.
     pub backed: bool,
-    /// How to find out that every question behind it would be the same without the answers
-    /// that nothing backs. Then it would come to the same without them, or to less, but to
-    /// nothing else.
-    pub firm: Next,
+    /// How to find out that this would be the same question without the answers that nothing
+    /// backs.
+    pub sure: Next,
     /// When a failed question may be put again.
     pub retry: Option<Micros>,
     /// Branches that are about something the window does not have, counted from 1.
@@ -115,7 +114,7 @@ impl Default for Standing {
             question: None,
             answer: Err(Why::Missing(Reason::NoBranch)),
             backed: true,
-            firm: Next::Done,
+            sure: Next::Done,
             retry: None,
             skipped: Vec::new(),
             revision: 0,
@@ -155,14 +154,27 @@ impl Standing {
         self.result = self.possible.single();
     }
 
-    /// How to find out that a question which passes this on would be the same without the
-    /// answers that nothing backs.
+    /// How to find out that it comes to the same without the answers that nothing backs: to the
+    /// same value, or to none.
     pub(super) fn to_be_sure(&self) -> Next {
-        match (&self.result, &self.strict) {
-            (Ok(_), None) => Next::Done,
-            (Ok(_), Some(strict)) => strict.to_one(),
-            // Other questions might have led to a value.
-            (Err(_), _) => self.firm.clone(),
+        match self.strict.as_ref().unwrap_or(&self.possible).to_one() {
+            Next::Done | Next::Stuck => Next::Done,
+            Next::Doubt(Some(step)) => Next::Open(step),
+            next => next,
+        }
+    }
+
+    /// What its question comes to without the answers that nothing backs.
+    fn strict_answer(&self) -> Result<Value, Why> {
+        match (&self.answer, &self.sure) {
+            (Ok(_), _) if !self.backed => Err(Why::Doubt(None)),
+            (_, Next::Doubt(_) | Next::Stuck) => Err(Why::Doubt(None)),
+            (Ok(_), Next::Open(step)) => Err(step.clone().into()),
+            // This one has no answer, but another one might have.
+            (Err(Why::Missing(_) | Why::Failed(_)), Next::Open(step)) => {
+                Err(Why::Doubt(Some(step.clone())))
+            }
+            (answer, _) => answer.clone(),
         }
     }
 }
@@ -174,8 +186,8 @@ struct Inputs {
     any: bool,
     /// Whether something was kept back.
     withheld: bool,
-    /// How to find out that they would be the same without the answers that nothing backs.
-    firm: Next,
+    /// How to find out that they are the same without the answers that nothing backs.
+    sure: Next,
     /// What has to be settled before the question can be put.
     open: Option<Why>,
 }
@@ -219,7 +231,7 @@ impl Scene<'_> {
     }
 
     /// The value of something, or why there is not a single one.
-    fn read(&self, what: &Ref, reads: &mut Reads) -> Result<Value, Why> {
+    pub(super) fn read(&self, what: &Ref, reads: &mut Reads) -> Result<Value, Why> {
         let since = |from: Option<Micros>| match from {
             Some(from) => Ok(Value::Duration(self.now().saturating_sub(from))),
             None => Err(Reason::NotObserved),
@@ -264,7 +276,7 @@ impl Scene<'_> {
     }
 
     /// The window of a moment, or why there is none.
-    fn about(&self, moment: Moment) -> Result<&Facts, Reason> {
+    pub(super) fn about(&self, moment: Moment) -> Result<&Facts, Reason> {
         match (moment, self.window, self.previous) {
             (Moment::Window, Some(_), _) => Ok(self.facts),
             (Moment::Previous, _, Some((_, facts))) => Ok(facts),
@@ -331,7 +343,7 @@ impl Scene<'_> {
         let strict = standing.strict.as_ref().filter(|_| self.reading.strict);
         let why = match (&standing.result, strict) {
             (Ok(value), None) => return check(Ok(value)),
-            (Ok(value), Some(_)) => unproven(value),
+            (Ok(value), Some(_)) => Why::Missing(Reason::Unproven(value.to_string())),
             (Err(why), _) => why.clone(),
         };
         match strict.unwrap_or(&standing.possible).cases(check) {
@@ -433,30 +445,8 @@ impl Scene<'_> {
         let redacted = || Truth::unknown(test.read.clone(), Why::Missing(Reason::Redacted));
         let decided = |outcome: Option<bool>| outcome.map_or_else(redacted, Truth::known);
         let is_clock = |what: &Ref| what.field().is_some_and(FieldId::is_clock);
-        self.each(&test.read, reads, |left, reads| match (&test.check, left) {
-            (Check::IsTrue, Value::Bool(value)) => Truth::known(*value),
-            (Check::Value { op, value }, left) => {
-                if let (Value::Duration(passed), Value::Duration(limit)) = (left, value)
-                    && is_clock(&test.read)
-                {
-                    self.watch(*passed, *limit, reads);
-                }
-                decided(compare(left, *op, value))
-            }
-            (Check::Text { negated, pattern }, left) => {
-                let found = match left {
-                    Value::Redacted(redaction) => {
-                        decided(redaction.tests.get(&test.check.key().unwrap()).copied())
-                    }
-                    left => Truth::known(left.as_str().is_some_and(|text| pattern.matches(text))),
-                };
-                if *negated { found.negate() } else { found }
-            }
-            (Check::Has(_), Value::Redacted(redaction)) => {
-                decided(redaction.tests.get(&test.check.key().unwrap()).copied())
-            }
-            (Check::Has(item), Value::Set(items)) => Truth::known(items.contains(item)),
-            (Check::Other { op, right }, left) => self.each(right, reads, |value, reads| {
+        self.each(&test.read, reads, |left, reads| match &test.check {
+            Check::Other { op, right } => self.each(right, reads, |value, reads| {
                 if let (Value::Duration(a), Value::Duration(b)) = (left, value) {
                     match (is_clock(&test.read), is_clock(right)) {
                         (true, false) => self.watch(*a, *b, reads),
@@ -467,11 +457,14 @@ impl Scene<'_> {
                 }
                 decided(compare(left, *op, value))
             }),
-            // The checker lets no other combination through.
-            (_, left) => Truth::unknown(
-                test.read.clone(),
-                Why::Missing(Reason::Unreadable(format!("unexpected {left}"))),
-            ),
+            check => {
+                if let (Check::Value { value, .. }, true) = (check, is_clock(&test.read))
+                    && let (Value::Duration(passed), Value::Duration(limit)) = (left, value)
+                {
+                    self.watch(*passed, *limit, reads);
+                }
+                decided(holds(check, left))
+            }
         })
     }
 
@@ -528,11 +521,8 @@ impl Scene<'_> {
     /// Work out what a decision can come to without the answers that nothing backs. That is
     /// the same once more, only that less is known.
     pub fn doubt(&self, node: &Node, id: NodeId, ledger: &Ledger, result: &mut Standing) {
-        let is_sure = |id: &NodeId| {
-            let node = &self.nodes[*id];
-            node.strict.is_none() && node.to_be_sure() == Next::Done
-        };
-        if result.backed && result.reads.nodes.iter().all(is_sure) {
+        let is_same = |id: &NodeId| self.nodes[*id].strict.is_none();
+        if result.backed && result.reads.nodes.iter().all(is_same) {
             return;
         }
         let strictly = self.strictly();
@@ -543,26 +533,13 @@ impl Scene<'_> {
             self.pose(query, Some(id), ledger, result);
             result.via = via;
         }
-        let end = match (held, &result.answer) {
-            (Some((_, value)), _) => Ok(value),
-            (None, Ok(value)) => match &result.firm {
-                Next::Done if result.backed => Ok(value.clone()),
-                // It may still turn out to be the answer to the right question.
-                firm => Err(match firm.why() {
-                    Some(why) if result.backed => why,
-                    _ => unproven(value),
-                }),
-            },
-            (None, answer) => answer.clone(),
+        let end = match held {
+            Some((_, value)) => Ok(value),
+            None => result.strict_answer(),
         };
         let strict = Possible { branches, end };
         let same_value = result.result.is_ok() && strict.single() == result.result;
-        let same = strict == result.possible || same_value;
-        result.strict = (!same).then_some(strict);
-        for id in &result.reads.nodes {
-            let node = &self.nodes[*id];
-            result.firm = result.firm.and(&node.firm.or(&node.to_be_sure()));
-        }
+        result.strict = (strict != result.possible && !same_value).then_some(strict);
     }
 
     /// The branches that may hold, down to the first one that does.
@@ -607,6 +584,7 @@ impl Scene<'_> {
     ) {
         let model = ledger.model();
         let inputs = self.project(query, model, &mut result.reads);
+        result.sure = inputs.sure;
         result.answer = Err(match (model, inputs.open) {
             (Some(_), Some(why)) => why,
             // Still tell a question without a basis from one without a model.
@@ -617,7 +595,6 @@ impl Scene<'_> {
                 let question = Question::new(query, inputs.shown, model);
                 let (state, retry) = ledger.state(&question.key, self.clock);
                 result.backed = ledger.is_proven(&question.key);
-                result.firm = inputs.firm;
                 result.via = ledger.via(&question.key, None);
                 result.retry = retry;
                 result.answer = state.result(id.into_iter().collect());
@@ -654,7 +631,7 @@ impl Scene<'_> {
             shown: Vec::new(),
             any: false,
             withheld: false,
-            firm: Next::Done,
+            sure: Next::Done,
             open: None,
         };
         let (mut waiting, mut wants) = (None, Vec::new());
@@ -667,7 +644,7 @@ impl Scene<'_> {
                 }
                 InputSource::Value(what) => {
                     if let Ref::Node(id) = what {
-                        inputs.firm = inputs.firm.and(&self.nodes[*id].to_be_sure());
+                        inputs.sure = inputs.sure.and(&self.nodes[*id].to_be_sure());
                     }
                     let is_decision = matches!(what, Ref::Node(_) | Ref::Let(_));
                     Content::Fact(match self.read(what, reads) {
@@ -686,7 +663,7 @@ impl Scene<'_> {
                         Err(Why::Missing(reason)) if !is_decision => Fact::Missing(reason),
                         // Why a decision has no value can depend on what else has been
                         // asked. The question must not.
-                        Err(Why::Missing(_) | Why::Failed(_)) => Fact::Missing(Reason::Undecided),
+                        Err(_) => Fact::Missing(Reason::Undecided),
                     })
                 }
                 InputSource::Events(events) => {
@@ -720,7 +697,7 @@ impl Scene<'_> {
         self.nodes.iter().any(|node| node.strict.is_some())
     }
 
-    fn event_lines(&self, query: &EventQuery, titles: bool) -> Vec<EventLine> {
+    pub(super) fn event_lines(&self, query: &EventQuery, titles: bool) -> Vec<EventLine> {
         let mut names: HashMap<WindowKey, String> = HashMap::new();
         if let Some((key, _)) = self.previous {
             names.insert(key, "previous".to_string());
@@ -767,10 +744,6 @@ impl Scene<'_> {
     }
 }
 
-fn unproven(value: &Value) -> Why {
-    Why::Missing(Reason::Unproven(value.to_string()))
-}
-
 fn lookup(facts: &Facts, field: FieldId) -> Result<Value, Reason> {
     // What the user has not said is not there. Anything else may be.
     let by_hand = field.scope() == Scope::Context || field == FieldId::BindingProject;
@@ -782,8 +755,28 @@ fn lookup(facts: &Facts, field: FieldId) -> Result<Value, Reason> {
     }
 }
 
+/// What a comparison with something fixed gives. `None` when a recording left out what would be
+/// needed to tell.
+pub(super) fn holds(check: &Check, left: &Value) -> Option<bool> {
+    match (check, left) {
+        (Check::IsTrue, Value::Bool(value)) => Some(*value),
+        (Check::Value { op, value }, left) => compare(left, *op, value),
+        (Check::Text { .. } | Check::Has(_), Value::Redacted(redaction)) => {
+            let found = redaction.tests.get(&check.key().unwrap())?;
+            Some(*found != matches!(check, Check::Text { negated: true, .. }))
+        }
+        (Check::Text { negated, pattern }, left) => {
+            let found = left.as_str().is_some_and(|text| pattern.matches(text));
+            Some(found != *negated)
+        }
+        (Check::Has(item), Value::Set(items)) => Some(items.contains(item)),
+        // The checker lets no other combination through.
+        _ => None,
+    }
+}
+
 /// `None` when a recording left out what would be needed to tell.
-fn compare(left: &Value, op: CmpOp, right: &Value) -> Option<bool> {
+pub(super) fn compare(left: &Value, op: CmpOp, right: &Value) -> Option<bool> {
     let number = |value: &Value| match value {
         Value::Int(value) => Some(*value as f64),
         Value::Num(value) => Some(*value),

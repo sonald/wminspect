@@ -11,7 +11,7 @@ use std::sync::Arc;
 use super::blocks::{Collection, EventCondition, Run};
 use super::history::{History, PastEvent, Reach};
 use super::ledger::{Asker, Key, Ledger, Question, Subscriber};
-use super::logic::{Next, Truth, Why};
+use super::logic::{Truth, Why};
 use super::scene::{Mapped, Reading, Reads, Scene, Standing, Times, text_of};
 use super::*;
 use crate::core::facts::{FieldId, FieldSet, MILLISECOND, Observation, Stacking, merge_facts};
@@ -44,7 +44,7 @@ pub(super) struct Window {
     redo: bool,
     wake: Option<Micros>,
     /// Of no interest to anyone, so nothing about it is kept up to date.
-    asleep: bool,
+    pub(super) asleep: bool,
 }
 
 impl Window {
@@ -107,8 +107,8 @@ pub(super) struct Ruling {
     pub pinned_by: Option<usize>,
     pub highlighted_by: Option<usize>,
     /// Rules that gather evidence: whether they hold, `None` while that is open.
-    evidence: Vec<(usize, Option<bool>)>,
-    wants: Vec<NodeId>,
+    pub evidence: Vec<(usize, Option<bool>)>,
+    pub wants: Vec<NodeId>,
     reads: Reads,
 }
 
@@ -812,7 +812,7 @@ impl Engine {
                 place,
             }));
         }
-        new.possible != old.possible || new.strict != old.strict || new.firm != old.firm
+        new.possible != old.possible || new.strict != old.strict
     }
 
     /// Put the question of a decision, or find out that this is no longer possible.
@@ -869,10 +869,8 @@ impl Engine {
             match &rule.action {
                 CompiledAction::Capture { .. } | CompiledAction::SaveTrace => {
                     let truth = scene.eval(&rule.condition, &mut reads);
-                    if let Truth::Unknown(unknown) = &truth
-                        && let Next::Ask(wants) = &unknown.to_hold
-                    {
-                        ruling.wants.extend(wants);
+                    if let Truth::Unknown(unknown) = &truth {
+                        ruling.wants.extend(unknown.to_hold.wants());
                     }
                     let holds = match truth {
                         Truth::True => Some(true),
@@ -917,17 +915,13 @@ impl Engine {
             // Filters work together like all(), rules with the same effect like any().
             match Truth::all(filters) {
                 Truth::Unknown(unknown) if unknown.can_change() => {
-                    if let Next::Ask(wants) = unknown.to_tell() {
-                        ruling.wants.extend(wants);
-                    }
+                    ruling.wants.extend(unknown.to_tell().wants());
                 }
                 Truth::False => {}
                 _ => {
                     for rules in [pins, highlights] {
-                        if let Truth::Unknown(unknown) = Truth::any(rules)
-                            && let Next::Ask(wants) = unknown.to_hold
-                        {
-                            ruling.wants.extend(wants);
+                        if let Truth::Unknown(unknown) = Truth::any(rules) {
+                            ruling.wants.extend(unknown.to_hold.wants());
                         }
                     }
                 }
@@ -984,7 +978,7 @@ impl Engine {
                 // Waiting for itself, not for something it builds on.
                 Err(Why::Pending(_)) => matches!(standing.unanswered(), Some(Why::Pending(_))),
                 Err(Why::Missing(_)) => standing.question.is_some(),
-                Err(Why::Idle(_)) => false,
+                Err(Why::Idle(_) | Why::Doubt(_)) => false,
             })
             .map(|(node, standing)| (node.name.clone(), standing.state()))
             .collect()
@@ -1453,8 +1447,7 @@ mod tests {
             nodes
                 .map(|node| {
                     let possible = (node.possible.clone(), node.strict.clone());
-                    let how = (node.firm.clone(), node.via.clone());
-                    (possible, how, node.skipped.clone())
+                    (possible, node.via.clone(), node.skipped.clone())
                 })
                 .collect()
         };

@@ -54,12 +54,11 @@ impl Possible {
 
     /// The value if there is only one, and otherwise why not.
     pub fn single(&self) -> Result<Value, Why> {
-        let next = self.to_one();
-        if next == Next::Done {
-            return self.end.clone();
-        }
-        if let Some(why) = next.why() {
-            return Err(why);
+        match self.to_one() {
+            Next::Done => return self.end.clone(),
+            Next::Open(step) => return Err(step.into()),
+            Next::Doubt(step) => return Err(Why::Doubt(step)),
+            Next::Stuck => {}
         }
         // What a recording leaves out was known at the time, so there is no telling.
         let lost = self.branches.iter().find_map(|branch| branch.when.lost());
@@ -196,7 +195,7 @@ mod tests {
         };
         assert_eq!(
             (other.to_hold, other.to_fail),
-            (Next::Stuck, Next::Ask(vec![2]))
+            (Next::Stuck, Next::of(&idle(2)))
         );
     }
 

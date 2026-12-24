@@ -326,32 +326,36 @@ fn what_is_not_asked_would_change_nothing() {
             desk.step(at, inputs);
             now = at;
         }
-        // Where nothing is left to ask, a decision has no value, with all answers or with those
-        // that count when it comes to hiding a window.
-        let gave_up = |desk: &Desk| -> Vec<[bool; 2]> {
+        // What a decision comes to for good, with all answers and with those that count when it
+        // comes to hiding a window: a value, or nothing.
+        let settled = |desk: &Desk| -> Vec<[Option<Option<Value>>; 2]> {
             let nodes = desk.engine.windows.values().flat_map(|it| &it.nodes);
-            let given_up = |possible: &Possible| {
-                matches!(possible.single(), Err(Why::Missing(_) | Why::Failed(_)))
+            let settled = |possible: &Possible| match possible.single() {
+                Ok(value) => Some(Some(value)),
+                Err(Why::Missing(_) | Why::Failed(_) | Why::Doubt(_)) => Some(None),
+                Err(Why::Pending(_) | Why::Idle(_)) => None,
             };
             nodes
                 .map(|node| {
                     let strict = node.strict.as_ref().unwrap_or(&node.possible);
-                    [given_up(&node.possible), given_up(strict)]
+                    [settled(&node.possible), settled(strict)]
                 })
                 .collect()
         };
-        let (looks, given_up, asked) = (desk.looks(), gave_up(&desk), desk.asked.len());
+        let (looks, before, asked) = (desk.looks(), settled(&desk), desk.asked.len());
         desk.ask_everything(now);
         let all = desk.asked.len();
         seen.note("a question that was not put", all > asked);
         seen.note("a question that was", asked > 0);
         assert_eq!(desk.looks(), looks, "seed {seed}: {asked} of {all}\n{text}");
-        for (number, (before, after)) in given_up.iter().zip(gave_up(&desk)).enumerate() {
-            seen.note("a decision that was given up", before[1]);
-            assert!(
-                before[0] <= after[0] && before[1] <= after[1],
-                "seed {seed}: decision {number} {before:?} {after:?}\n{text}"
-            );
+        for (number, (before, after)) in before.iter().zip(settled(&desk)).enumerate() {
+            for (before, after) in before.iter().zip(&after) {
+                seen.note("a decision that was given up", *before == Some(None));
+                assert!(
+                    before.is_none() || before == after,
+                    "seed {seed}: decision {number} {before:?} {after:?}\n{text}"
+                );
+            }
         }
     }
     seen.at_least(20);
@@ -664,7 +668,7 @@ fn answers_that_nothing_backs_hide_no_window() {
                 for (number, (node, other)) in nodes(&desk).iter().zip(&nodes(&wary)).enumerate() {
                     let shown = |it: &Standing| match &it.result {
                         Ok(value) => Some(Some(value.clone())),
-                        Err(Why::Missing(_) | Why::Failed(_)) => Some(None),
+                        Err(Why::Missing(_) | Why::Failed(_) | Why::Doubt(_)) => Some(None),
                         Err(Why::Pending(_) | Why::Idle(_)) => None,
                     };
                     let (Some(shown), Some(other)) = (shown(node), shown(other)) else {

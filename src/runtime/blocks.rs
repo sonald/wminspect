@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::engine::Engine;
 use super::history::Reach;
 use super::ledger::{Asker, Subscriber};
-use super::logic::{Next, Truth, Why};
+use super::logic::{Next, Step, Truth, Why};
 use super::scene::{Reading, Reads, Scene, Standing, Times};
 use super::*;
 use crate::core::facts::{FieldId, Observation, SECOND};
@@ -230,8 +230,8 @@ impl Engine {
                             break false;
                         }
                         Truth::Unknown(unknown) => match unknown.to_hold {
-                            Next::Ask(wants) if self.ask_nodes(run, block, &wants) => {}
-                            Next::Wait(_) => break true,
+                            Next::Open(Step::Ask(wants)) if self.ask_nodes(run, block, &wants) => {}
+                            Next::Open(Step::Wait(_)) => break true,
                             _ => break false,
                         },
                     }

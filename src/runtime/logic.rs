@@ -24,7 +24,7 @@ pub struct Unknown {
     /// That it does not hold: it fails, or it is about something the window does not have.
     pub to_not_hold: Next,
     /// That it does not fail.
-    to_not_fail: Next,
+    pub to_not_fail: Next,
     /// In the order they were met.
     pub causes: Vec<Cause>,
 }
@@ -43,6 +43,8 @@ pub enum Why {
     Pending(RequestId),
     /// Not asked so far. These decisions would have to be asked to find out.
     Idle(Vec<NodeId>),
+    /// There may be one, but not without the answers that nothing backs. See `Next::Doubt`.
+    Doubt(Option<Step>),
 }
 
 impl Display for Why {
@@ -52,6 +54,7 @@ impl Display for Why {
             Why::Failed(error) => write!(f, "failed: {error}"),
             Why::Pending(request) => write!(f, "pending (request {request})"),
             Why::Idle(_) => f.write_str("not asked"),
+            Why::Doubt(_) => write!(f, "{}", Reason::Undecided),
         }
     }
 }
@@ -64,6 +67,7 @@ impl State {
             Err(Why::Failed(error)) => State::Failed(error.clone()),
             Err(Why::Pending(request)) => State::Pending(*request),
             Err(Why::Idle(_)) => State::Idle,
+            Err(Why::Doubt(_)) => State::Unknown(Reason::Undecided),
         }
     }
 
@@ -79,14 +83,35 @@ impl State {
     }
 }
 
+/// What there is to do about something that is open.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    Wait(RequestId),
+    /// Ask these decisions.
+    Ask(Vec<NodeId>),
+}
+
+impl From<Step> for Why {
+    fn from(step: Step) -> Self {
+        match step {
+            Step::Wait(request) => Why::Pending(request),
+            Step::Ask(wants) => Why::Idle(wants),
+        }
+    }
+}
+
+/// How to find something out.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Next {
     /// It is known.
     Done,
-    Wait(RequestId),
-    /// Ask these decisions.
-    Ask(Vec<NodeId>),
-    /// No answer will tell.
+    /// This comes first, and may tell.
+    Open(Step),
+    /// It depends on answers that nothing backs, so nothing will tell as long as those do not
+    /// count. This step, if there is one, may show that it is out of the question with any
+    /// other answers, too.
+    Doubt(Option<Step>),
+    /// It is out of the question.
     Stuck,
 }
 
@@ -94,39 +119,47 @@ impl Next {
     pub fn of(why: &Why) -> Next {
         match why {
             Why::Missing(_) | Why::Failed(_) => Next::Stuck,
-            Why::Pending(request) => Next::Wait(*request),
-            Why::Idle(wants) => Next::Ask(wants.clone()),
+            Why::Pending(request) => Next::Open(Step::Wait(*request)),
+            Why::Idle(wants) => Next::Open(Step::Ask(wants.clone())),
+            Why::Doubt(step) => Next::Doubt(step.clone()),
         }
     }
 
-    /// The other way round: why something is open that takes this step.
-    pub fn why(&self) -> Option<Why> {
+    /// Whether answers can still tell.
+    pub fn is_open(&self) -> bool {
+        matches!(self, Next::Open(_))
+    }
+
+    /// The decisions to ask, if that is what comes first.
+    pub fn wants(&self) -> &[NodeId] {
         match self {
-            Next::Wait(request) => Some(Why::Pending(*request)),
-            Next::Ask(wants) => Some(Why::Idle(wants.clone())),
-            Next::Done | Next::Stuck => None,
+            Next::Open(Step::Ask(wants)) => wants,
+            _ => &[],
         }
     }
 
-    pub fn is_possible(&self) -> bool {
-        *self != Next::Stuck
-    }
-
-    /// Both have to be found out, this one first.
+    /// Both have to be found out, this one first. It is out of the question if one of them is.
     pub fn and(&self, other: &Next) -> Next {
+        use Next::*;
         match (self, other) {
-            (Next::Stuck, _) | (_, Next::Stuck) => Next::Stuck,
-            (Next::Done, other) => other.clone(),
-            (step, _) => step.clone(),
+            (Stuck, _) | (_, Stuck) => Stuck,
+            (Done, other) | (other, Done) => other.clone(),
+            (Open(step), Open(_)) => Open(step.clone()),
+            (Open(step) | Doubt(Some(step)), _) => Doubt(Some(step.clone())),
+            (Doubt(None), Open(step)) => Doubt(Some(step.clone())),
+            (Doubt(None), Doubt(step)) => Doubt(step.clone()),
         }
     }
 
-    /// One of them is enough, this one if possible.
+    /// One of them is enough, this one if possible. It is out of the question if both are.
     pub fn or(&self, other: &Next) -> Next {
+        use Next::*;
         match (self, other) {
-            (_, Next::Done) => Next::Done,
-            (Next::Stuck, other) => other.clone(),
-            (step, _) => step.clone(),
+            (Done, _) | (_, Done) => Done,
+            (Stuck, other) | (other, Stuck) => other.clone(),
+            (Open(step), _) | (Doubt(_), Open(step)) => Open(step.clone()),
+            (Doubt(step), Doubt(Some(_))) => Doubt(step.clone()),
+            (Doubt(_), Doubt(None)) => Doubt(None),
         }
     }
 }
@@ -150,7 +183,7 @@ impl Unknown {
 
     /// Whether answers can still settle it.
     pub fn can_change(&self) -> bool {
-        self.to_tell().is_possible()
+        self.to_tell().is_open()
     }
 
     /// How to find out whether it holds or fails.
@@ -289,7 +322,7 @@ impl Truth {
     /// Where an unknown counts as a "no", asking is only worth it if it can still hold.
     pub fn or_false(self) -> Truth {
         match self {
-            Truth::Unknown(unknown) if unknown.to_hold.is_possible() => Truth::Unknown(Unknown {
+            Truth::Unknown(unknown) if unknown.to_hold.is_open() => Truth::Unknown(Unknown {
                 to_fail: unknown.to_hold.clone(),
                 to_not_hold: unknown.to_hold.clone(),
                 ..unknown
@@ -319,7 +352,7 @@ impl Truth {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Next::{Ask, Done, Stuck, Wait};
+    use Next::{Done, Doubt, Open, Stuck};
     use Truth::{False, True};
 
     /// The window has no such thing.
@@ -349,7 +382,7 @@ mod tests {
     }
 
     fn ask(node: NodeId) -> Next {
-        Ask(vec![node])
+        Open(Step::Ask(vec![node]))
     }
 
     /// The table in section 8 of the design.
@@ -372,7 +405,7 @@ mod tests {
     fn questions_are_asked_from_left_to_right() {
         let next = |truth| unknown(truth).to_tell();
         assert_eq!(next(Truth::all([idle(1), idle(2)])), ask(1));
-        assert_eq!(next(Truth::all([pending(), idle(2)])), Wait(9));
+        assert_eq!(next(Truth::all([pending(), idle(2)])), Open(Step::Wait(9)));
         // What stays missing does not block the rest.
         assert_eq!(next(Truth::any([absent(), idle(2)])), ask(2));
         assert_eq!(next(Truth::all([unreadable(), idle(2)])), ask(2));
@@ -436,5 +469,31 @@ mod tests {
         assert_eq!((&open.to_hold, &open.to_fail), (&ask(1), &ask(1)));
         assert_eq!(True.or_false(), True);
         assert_eq!(Done.and(&Stuck), Stuck);
+    }
+
+    /// Nothing lifts a doubt, but it may turn out to be about something that is out of the
+    /// question anyway.
+    #[test]
+    fn doubts_remain_until_they_do_not_matter() {
+        let doubt = |node| Doubt(Some(Step::Ask(vec![node])));
+        let never = Doubt(None);
+        for (one, other, both, either) in [
+            (&never, &Done, never.clone(), Done),
+            (&never, &Stuck, Stuck, never.clone()),
+            (&never, &never, never.clone(), never.clone()),
+            // If the answer shows that one of them is out of the question, so are both.
+            (&never, &ask(1), doubt(1), ask(1)),
+            (&never, &doubt(1), doubt(1), never.clone()),
+            (&doubt(1), &Done, doubt(1), Done),
+            (&doubt(1), &Stuck, Stuck, doubt(1)),
+        ] {
+            assert_eq!((one.and(other), other.and(one)), (both.clone(), both));
+            assert_eq!((one.or(other), other.or(one)), (either.clone(), either));
+        }
+        assert_eq!(doubt(1).and(&doubt(2)), doubt(1));
+        assert_eq!(doubt(1).or(&doubt(2)), doubt(1));
+        assert_eq!(ask(1).and(&doubt(2)), doubt(1));
+        assert_eq!(doubt(1).or(&ask(2)), ask(2));
+        assert!(ask(1).is_open() && !doubt(1).is_open());
     }
 }
