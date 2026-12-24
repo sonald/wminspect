@@ -18,7 +18,7 @@
 
 #### Checking Rules
 
-*   `wminspect sheet --check` looks for mistakes that rules have whatever there is on the screen: conditions that never hold, branches that never decide, filters that no window can pass together, and questions whose answers make no difference. With `--allow-remote` it also finds questions that tell a service more than it may see
+*   `wminspect sheet --check` looks for mistakes that rules have whatever there is on the screen: conditions that never hold, branches that never decide, filters that never hold together, and questions whose answers make no difference. With `--allow-remote` it also finds questions that tell a service more than it may see
 
 #### Explanations
 

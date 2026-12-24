@@ -1,5 +1,5 @@
 //! Mistakes that show in the rules alone, whatever there is on the screen: conditions that never
-//! hold, branches that never decide, filters that no window can pass together, and questions
+//! hold, branches that never decide, filters that never hold together, and questions
 //! whose answers make no difference.
 //!
 //! All of these say that something is so in no world; see `worlds.rs`. What the engine takes
@@ -35,7 +35,7 @@ pub enum Problem {
         path: Vec<usize>,
         others: Vec<String>,
     },
-    /// No window can pass all of these filters.
+    /// These filters never hold together.
     Filters(Vec<usize>),
     /// Whatever the question of this decision is answered, all rules come to the same.
     Question(NodeId),
@@ -136,7 +136,13 @@ impl Problem {
             Problem::Filters(rules) => {
                 let names = rules.iter().map(|it| quoted(&program.rules[*it].name));
                 let names = in_words(&names.collect::<Vec<_>>(), "and");
-                format!("{names} never hold together, so no window passes")
+                // One of them fails, or it neither holds nor fails.
+                let marks = |it: &usize| program.rules[*it].on_unknown == OnUnknown::Show;
+                let or_marked = match rules.iter().any(marks) {
+                    true => " or marked as undecided",
+                    false => "",
+                };
+                format!("{names} never hold together, so every window is dropped{or_marked}")
             }
             Problem::Question(node) => {
                 let name = &program.nodes[*node].name;
@@ -163,7 +169,7 @@ impl Problem {
             Problem::When { block, path, .. } => {
                 format!("{} ever holds here", quoted(when(program, *block, path).0))
             }
-            Problem::Filters(_) => "a window can pass all filters".to_string(),
+            Problem::Filters(_) => "all filters can hold together".to_string(),
             Problem::Question(node) => {
                 let name = &program.nodes[*node].name;
                 format!("the answer for `{name}` can make a difference")
@@ -564,15 +570,18 @@ mod tests {
             lines,
             [
                 "line 4:14: `geom.width>100` and `narrow` never hold together, \
-                 so no window passes",
+                 so every window is dropped or marked as undecided",
                 "line 7:14: `wm.modal`, `not(clients)` and `any(clients, wm.modal=false)` \
-                 never hold together, so no window passes",
+                 never hold together, so every window is dropped or marked as undecided",
                 "line 9:14: `all(wm.pid=1, wm.pid=2)` never holds",
             ]
         );
-        // Whoever hides what is unknown hides it for certain.
-        let lines = check("rule a { match wm.modal; on_unknown hide; }\nnot(wm.modal): filter;");
-        let text = "line 3:1: `a` and `not(wm.modal)` never hold together, so no window passes";
+        // Without marks there is nothing left at all.
+        let lines = check(
+            "rule a { match wm.modal; on_unknown hide; }
+             rule b { match not(wm.modal); on_unknown hide; }",
+        );
+        let text = "line 3:14: `a` and `b` never hold together, so every window is dropped";
         assert_eq!(lines, [text]);
     }
 
@@ -684,7 +693,7 @@ mod tests {
         );
         let clash = checked(&clash);
         assert_eq!(clash.len(), 1);
-        assert!(clash[0].ends_with("`a` and `b` never hold together, so no window passes"));
+        assert!(clash[0].contains("`a` and `b` never hold together"));
     }
 
     #[test]

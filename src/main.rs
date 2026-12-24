@@ -939,8 +939,8 @@ pub fn main() {
                         .long_help("Compile a human-readable .rule file into a binary (.bin) or JSON (.json) format\nfor faster loading and processing.")
                         .conflicts_with("load").num_args(2),
                     Arg::new("check").long("check").value_name("SHEET_PATH")
-                        .help("Look for conditions that never hold, branches that never decide,\nfilters that no window can pass together, and useless questions")
-                        .long_help("Look for mistakes in rule sheets without running them: conditions that never hold,\nbranches that never decide, filters that no window can pass together, and questions\nwhose answers make no difference. Several sheets are looked at together, the way\nthey work together with --rules.")
+                        .help("Look for conditions that never hold, branches that never decide,\nfilters that never hold together, and useless questions")
+                        .long_help("Look for mistakes in rule sheets without running them: conditions that never hold,\nbranches that never decide, filters that never hold together, and questions whose\nanswers make no difference. Several sheets are looked at together, the way they\nwork together with --rules.")
                         .conflicts_with_all(["load", "compile"]).num_args(1..),
                     Arg::new("allow-remote").long("allow-remote").value_name("GROUPS")
                         .help("With --check, count it as a problem if being asked tells a service more than\nit may see, which is this: basic,title,project")

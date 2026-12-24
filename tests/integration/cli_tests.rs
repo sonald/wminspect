@@ -393,8 +393,8 @@ mod cli_integration_tests {
         let text = "line 2:3: `not(clients=clients)` never holds\n";
         assert_eq!(check(&[&never]), (Some(1), text.to_string()));
         // Together they are used together. Which line it is says little without the file.
-        let text =
-            "`geom.width<100` and `geom.width>100` never hold together, so no window passes\n";
+        let text = "`geom.width<100` and `geom.width>100` never hold together, \
+                    so every window is dropped or marked as undecided\n";
         assert_eq!(check(&[&small, &large]), (Some(1), text.to_string()));
 
         let (code, text) = check(&[&file("bad.rule", "version 2;\nwidth>1: pin;\n")]);

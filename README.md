@@ -250,7 +250,7 @@ wminspect --rules ./sheets/clean-monitor.rule
 - `--json` emits a machine-readable detailed report to stdout.
 - Exit code is `0` only when every discovered supported sheet is valid. Missing paths, unsupported direct file targets, empty directories with no supported sheets, or any invalid sheet return `1`.
 
-`wminspect sheet --check <path>...` looks for mistakes in sheets that are valid: conditions that never hold, branches that never decide, filters that no window can pass together, and questions whose answers make no difference. See [Looking for Mistakes](docs/dsl.md#looking-for-mistakes).
+`wminspect sheet --check <path>...` looks for mistakes in sheets that are valid: conditions that never hold, branches that never decide, filters that never hold together, and questions whose answers make no difference. See [Looking for Mistakes](docs/dsl.md#looking-for-mistakes).
 
 ## Architecture Overview
 

@@ -676,7 +676,7 @@ wminspect sheet --check my.rule --allow-remote basic,title
 |---|---|
 | A condition that never holds, by itself or inside the `when` around it | `all(wm.type=DOCK, wm.type=NORMAL)` |
 | A branch that never decides, because it never holds or others before it do whenever it could | `when geom.width<50 => ...;` after `when geom.width<100 => ...;` |
-| Filters that no window can pass together | `geom.width<100: filter;` and `geom.width>200: filter;` |
+| Filters that never hold together | `geom.width<100: filter;` and `geom.width>200: filter;` |
 | A question that nothing uses, or whose answer makes no difference | `any(kind=work, kind=chat): pin;` if these are all the answers there are |
 | With `--allow-remote`: a question that tells a service [more than it may see](#asking-a-model) | `all(window.title="*salary*", wanted): pin;` for one that may only see `basic` |
 
@@ -697,7 +697,7 @@ it prints
 
 ```
 line 4:5: this branch of `small` never decides: whenever `geom.width<50` holds, branch 1 does
-line 8:1: `small` and `all(clients, geom.width>300)` never hold together, so no window passes
+line 8:1: `small` and `all(clients, geom.width>300)` never hold together, so every window is dropped or marked as undecided
 ```
 
 The exit status is `0` if there is nothing to say about the rules, `1` if there is, and `2` if they cannot be used. Sheets that are used together have to be checked together, because each of them can be fine by itself; then there are no line numbers. Rules of version 1 are only compared with each other.

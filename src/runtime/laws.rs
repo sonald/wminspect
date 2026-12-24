@@ -351,12 +351,18 @@ fn what_the_checkup_says_never_happens_does_not() {
             clear.ask_everything(at);
             vague.step(at, inputs);
             for desk in [&vague, &clear] {
+                let looks = desk.looks();
                 for (key, window) in &desk.engine.windows {
                     let holds = |rule: &usize| desk.truths(*key)[*rule] == Some(true);
+                    let is_listed_for_certain =
+                        matches!(looks[key], Look::Listed { certain: true, .. });
                     for problem in &problems {
                         let happens = match problem {
                             Problem::Rule(number) => holds(number),
-                            Problem::Filters(rules) => rules.iter().all(holds),
+                            // Every window is dropped or marked.
+                            Problem::Filters(rules) => {
+                                rules.iter().all(holds) || is_listed_for_certain
+                            }
                             Problem::Branch { node, number, .. } => {
                                 let node = &window.nodes[*node];
                                 let is_certain = node.possible.branches.is_empty();

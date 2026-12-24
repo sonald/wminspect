@@ -84,7 +84,8 @@ pub fn as_program(rules: &Filter) -> Compiled {
         name: written(&rule.rule),
         text: written(&rule.rule),
         condition: condition(&rule.rule),
-        on_unknown: OnUnknown::Show,
+        // There is nothing unknown to these rules that they could mark.
+        on_unknown: OnUnknown::Hide,
         action: match rule.action {
             filter::Action::FilterOut => CompiledAction::Filter,
             filter::Action::Pin => CompiledAction::Pin(Moment::Window),
@@ -480,7 +481,7 @@ mod tests {
                      geom.width>200: pin; not(clients); geom.x=1";
         assert_eq!(
             check(clash),
-            ["`clients` and `not(clients)` never hold together, so no window passes"]
+            ["`clients` and `not(clients)` never hold together, so every window is dropped"]
         );
     }
 }
