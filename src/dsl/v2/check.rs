@@ -674,12 +674,18 @@ impl Checker {
                 last: 0,
             };
             let named = self.events(everything, false, rest, path)?;
-            if let Named::Events(query) | Named::Value(Ref::Measure(_, query), _) = &named
-                && scope.is_none()
-                && query.of.is_none()
-            {
-                let message = "outside an event block, write events.of(window)";
-                return Err(Diagnostic::new(path.at, message));
+            if let Named::Events(query) | Named::Value(Ref::Measure(_, query), _) = &named {
+                let switch = EventKind::ActiveWindowChanged;
+                let error = |message| Err(Diagnostic::new(path.at, message));
+                match query.of {
+                    None if scope.is_none() => {
+                        return error("outside an event block, write events.of(window)");
+                    }
+                    Some(Moment::Previous) if scope.is_none_or(|scope| scope.event != switch) => {
+                        return error("`previous` only exists in `on active_window_changed`");
+                    }
+                    _ => {}
+                }
             }
             return Ok(named);
         }
@@ -1579,6 +1585,18 @@ mod tests {
             (
                 "on destroy { when previous.title=\"x\" { pin; } }",
                 "only exists in `on active",
+            ),
+            (
+                "events.of(previous).kind(configure).last(2s).count()>2;",
+                "only exists in `on active_window_changed`",
+            ),
+            (
+                "on unmap { when events.of(previous).last(1s).count()>0 { pin; } }",
+                "only exists in `on active_window_changed`",
+            ),
+            (
+                "on create { let h = events.of(previous).last(1s); }",
+                "only exists in `on active_window_changed`",
             ),
             (
                 "on create { let a = events.last(1s); let a = events.last(2s); }",
