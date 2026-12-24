@@ -1303,6 +1303,13 @@ fn a_stolen_focus_leaves_evidence() {
     let active = |id: u32| (FieldId::ActiveId, Value::Id(id));
     sim.happens(0, EventKind::Create, editor, &ordinary("Editor"));
     sim.happens(MS, EventKind::ActiveWindowChanged, editor, &[active(1)]);
+    // Nobody has seen which window was active before.
+    let before = &sim.requests()[0].inputs[0];
+    let unseen = Content::Fact(Fact::Missing(Reason::NotObserved));
+    assert_eq!(
+        (&*before.name, &before.content),
+        ("previous.title", &unseen)
+    );
     sim.choose(2 * MS, 1, "user_switch");
     let start = 10 * SECOND;
     sim.happens(start, EventKind::Create, updater, &ordinary("Updater"));
@@ -1630,6 +1637,14 @@ fn rules_gather_evidence_once_until_they_cease_to_hold() {
         panic!()
     };
     assert!(evidence.truncated);
+
+    // Where there is no telling whether it holds, there is nothing to gather.
+    let mut sim = Sim::new(rules, Config::default());
+    let mut event = sim.event(0, EventKind::Create, key, &ordinary("failed"));
+    event.facts.remove(&FieldId::WindowTitle);
+    sim.step(0, vec![Input::Event(event)]);
+    sim.step(SECOND, vec![Input::End]);
+    assert_eq!(sim.actions(), []);
 }
 
 #[test]
