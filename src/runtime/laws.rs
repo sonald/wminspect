@@ -560,6 +560,203 @@ fn the_order_of_answers_makes_no_difference() {
     seen.at_least(20);
 }
 
+/// One thing that can happen to a window that questions are asked about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Turn {
+    /// It gets the number that the one before it had: the server hands them out again.
+    Appear,
+    Rename(&'static str),
+    Vanish,
+    AnswerOldest,
+    AnswerLatest,
+    TimeOut,
+    /// Nothing happens until the engine wants to look again.
+    Wait,
+}
+
+const TURNS: [Turn; 8] = [
+    Turn::Appear,
+    Turn::Rename("alpha"),
+    Turn::Rename("gamma"),
+    Turn::Vanish,
+    Turn::AnswerOldest,
+    Turn::AnswerLatest,
+    Turn::TimeOut,
+    Turn::Wait,
+];
+
+const WORK_AND_LOUD: &str = r#"version 2;
+decision work: Bool = decide("work?", inputs=[window.title]);
+decision loud: Bool = decide("loud?", inputs=[window.title, work]);
+work=true: filter;
+loud=true: highlight;"#;
+
+/// The right answer to both questions.
+fn is_so(question: &str, title: &str) -> bool {
+    title == if question == "work" { "alpha" } else { "gamma" }
+}
+
+/// Whether all this can happen, one after the other. If so, what is on the screen in the end has
+/// to be right for the window that is there and the title that it has by then.
+fn play(program: &Arc<Compiled>, config: &Config, turns: &[Turn]) -> bool {
+    let mut engine = Engine::new(program.clone(), config.clone());
+    let mut open: Vec<Request> = Vec::new();
+    let (mut now, mut generation, mut title) = (SECOND, 0, None);
+    engine.step(now, vec![Input::Observing]);
+    for (number, turn) in turns.iter().enumerate() {
+        now += 10 * MILLISECOND;
+        let event = |kind, generation, title: Option<&str>| {
+            let fact = |title| Observation::known(Value::str(title), "test", now);
+            let facts = title.map(|title| (FieldId::WindowTitle, fact(title)));
+            Input::Event(WindowEvent {
+                id: number as u64 + 1,
+                at: now,
+                server_time: None,
+                kind,
+                window: Some(WindowKey {
+                    session: 1,
+                    xid: 7,
+                    generation,
+                }),
+                facts: facts.into_iter().collect(),
+                stacking: None,
+            })
+        };
+        let input = match *turn {
+            Turn::Appear if title.is_none() => {
+                (generation, title) = (generation + 1, Some("alpha"));
+                event(EventKind::Create, generation, title)
+            }
+            Turn::Rename(new) if title.is_some_and(|old| old != new) => {
+                title = Some(new);
+                event(EventKind::TitleChanged, generation, title)
+            }
+            Turn::Vanish if title.is_some() => {
+                title = None;
+                event(EventKind::Destroy, generation, title)
+            }
+            Turn::AnswerOldest if !open.is_empty() => answer_rightly(open.remove(0)),
+            Turn::AnswerLatest if open.len() > 1 => answer_rightly(open.pop().unwrap()),
+            Turn::TimeOut if !open.is_empty() => {
+                let outcome = Outcome::Failed(ProviderError::Timeout);
+                receipt(&open.remove(0), outcome)
+            }
+            Turn::Wait if engine.next_wake().is_some_and(|at| at > now) => {
+                now = engine.next_wake().unwrap();
+                Input::Tick
+            }
+            _ => return false,
+        };
+        open.extend(requests(&engine.step(now, vec![input])).cloned());
+    }
+
+    let looks: Vec<Look> = looks(&engine).into_values().collect();
+    let Some(title) = title else {
+        assert_eq!(looks, [], "{turns:?}");
+        return true;
+    };
+    let (work, loud) = (is_so("work", title), is_so("loud", title));
+    let counts = config.model.as_ref().unwrap().profile.is_none();
+    let is_right = |look: &Look| match look {
+        Look::Hidden => !work && counts,
+        Look::Listed {
+            certain,
+            highlighted,
+            ..
+        } => (work || !certain) && (loud || !highlighted),
+    };
+    assert!(looks.iter().all(is_right), "{turns:?}: {looks:?}");
+    // A question is given up on after four attempts. Some may end while nothing else happens.
+    let ends = |turn: &&Turn| matches!(turn, Turn::TimeOut | Turn::Wait);
+    let may_give_up = turns.iter().filter(ends).count() > 3;
+    if open.is_empty() && engine.next_wake().is_none() && !may_give_up {
+        let settled = match counts && !work {
+            true => Look::Hidden,
+            false => Look::Listed {
+                certain: work,
+                pinned: false,
+                highlighted: loud,
+            },
+        };
+        assert_eq!(looks, [settled], "{turns:?}");
+    }
+    true
+}
+
+fn answer_rightly(request: Request) -> Input {
+    let title = request
+        .inputs
+        .iter()
+        .find_map(|input| match &input.content {
+            Content::Fact(Fact::Known(Value::Str(title))) => Some(title),
+            _ => None,
+        });
+    let answer = Answer {
+        verdict: Verdict::Bool(is_so(&request.name, title.unwrap())),
+        confidence: Some(0.9),
+        model: Some("m".to_string()),
+    };
+    receipt(&request, Outcome::Answer(answer))
+}
+
+/// Everything that can happen from here on, up to so many turns altogether. Returns in how many
+/// ways that goes.
+fn play_on(program: &Arc<Compiled>, config: &Config, turns: &mut Vec<Turn>, most: usize) -> u64 {
+    if !play(program, config, turns) {
+        return 0;
+    }
+    let mut ways = 1;
+    if turns.len() < most {
+        for turn in TURNS {
+            turns.push(turn);
+            ways += play_on(program, config, turns, most);
+            turns.pop();
+        }
+    }
+    ways
+}
+
+/// An answer may be about a title that the window does not have any more, or about a window that
+/// is gone and whose number another one has got. Nothing of that ever shows, in whatever order
+/// things happen, and once there is nothing to wait for, everything is settled.
+/// `WMINSPECT_TURNS` says how many things happen.
+#[test]
+fn every_order_of_events_and_answers_comes_out_right() {
+    let most = std::env::var("WMINSPECT_TURNS").map_or(7, |number| {
+        number.parse().expect("WMINSPECT_TURNS is a number")
+    });
+    let program = compile(WORK_AND_LOUD);
+    for profile in [None, Some(Profile::default())] {
+        let config = Config {
+            model: Some(ModelPolicy {
+                provider: "mock".to_string(),
+                model: "m".to_string(),
+                allowed: [Sensitivity::Title].into(),
+                min_confidence: 0.0,
+                profile,
+            }),
+            settle: 0,
+            request_timeout: 1000 * SECOND,
+            ..Config::default()
+        };
+        let ways: u64 = std::thread::scope(|scope| {
+            let (program, config) = (&program, &config);
+            let begin = |turns: [Turn; 3]| {
+                scope.spawn(move || play_on(program, config, &mut turns.into(), most))
+            };
+            let pairs = TURNS
+                .iter()
+                .flat_map(|one| TURNS.map(|other| (*one, other)));
+            let tasks: Vec<_> = pairs
+                .map(|(one, other)| begin([Turn::Appear, one, other]))
+                .collect();
+            tasks.into_iter().map(|task| task.join().unwrap()).sum()
+        });
+        assert!(ways > 1000, "only {ways}");
+        println!("{ways} ways in up to {most} steps");
+    }
+}
+
 /// A condition about recent events holds for a whole burst of them. The first event for which
 /// it does acts, and the next one that acts has none of the earlier events in common with it.
 #[test]

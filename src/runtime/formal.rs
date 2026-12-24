@@ -501,8 +501,7 @@ impl Out {
     }
 }
 
-/// The same steps as in `random_programs_are_kept_up_to_date`: some answers come late, some
-/// never, and some fail.
+/// Any program at all, and now and then a model that has little to say.
 fn random_case(out: &mut Out, seed: u64) {
     let mut random = Random(seed);
     let shape = Shape {
@@ -512,7 +511,77 @@ fn random_case(out: &mut Out, seed: u64) {
     };
     let (_, program) = random::program(&mut random, shape);
     let config = random::config(&mut random, &program);
-    let mut sheet = Sheet::new(&program, &config);
+    let is_silent = random.chance(30);
+    run(out, &seed.to_string(), seed, &program, config, is_silent);
+}
+
+/// Decisions that build on each other, with answers that often do not come and that often
+/// nothing backs.
+fn chain_case(out: &mut Out, seed: u64) {
+    let mut random = Random(seed);
+    let condition = |random: &mut Random, number: u64| {
+        let mut test = || {
+            let name = format!("d{}", random.below(number));
+            random.one(&[name.clone(), format!("not({name})")])
+        };
+        let (one, other) = (test(), test());
+        random.one(&[
+            one.clone(),
+            format!("all({one}, {other})"),
+            format!("any({one}, {other})"),
+            format!("any(all({one}, not({other})), all(not({one}), {other}))"),
+        ])
+    };
+    let mut text = "version 2;".to_string();
+    let count = 3 + random.below(3);
+    for number in 0..count {
+        write!(text, " decision d{number}: Bool {{").unwrap();
+        for _ in 0..random.below(number.min(2) + 1) {
+            let condition = condition(&mut random, number);
+            let value = random.one(&["true", "false"]);
+            write!(text, " when {condition} => {value};").unwrap();
+        }
+        let inputs = match number.checked_sub(1 + random.below(3)) {
+            Some(earlier) => format!("d{earlier}"),
+            None => "window.title".to_string(),
+        };
+        write!(
+            text,
+            " otherwise decide(\"q{number}\", inputs=[{inputs}]); }}"
+        )
+        .unwrap();
+    }
+    for action in ["filter", "filter", "pin"] {
+        write!(text, " {}: {action};", condition(&mut random, count)).unwrap();
+    }
+    let program = compile(&text);
+    let model = ModelPolicy {
+        provider: "mock".into(),
+        model: "m".into(),
+        allowed: [Sensitivity::Title].into(),
+        min_confidence: 0.0,
+        profile: Some(random::records(&mut random, &program, 50)),
+    };
+    let config = Config {
+        model: Some(model),
+        settle: 0,
+        ..Config::default()
+    };
+    run(out, &format!("chain:{seed}"), seed, &program, config, true);
+}
+
+/// The same steps as in `random_programs_are_kept_up_to_date`: some answers come late, some
+/// never, and some fail. `is_silent` is for a model that has little to say.
+fn run(
+    out: &mut Out,
+    name: &str,
+    seed: u64,
+    program: &Arc<Compiled>,
+    config: Config,
+    is_silent: bool,
+) {
+    let mut random = Random(!seed);
+    let mut sheet = Sheet::new(program, &config);
     let mut engine = Engine::new(program.clone(), config);
     let mut world = World::default();
     let mut now = 0;
@@ -530,6 +599,10 @@ fn random_case(out: &mut Out, seed: u64) {
                 0 => Outcome::Failed(ProviderError::Overloaded),
                 1 => Outcome::Failed(ProviderError::Refused("no".into())),
                 2 => Outcome::Cancelled,
+                // Without the first one there is not much to ask.
+                3..8 if is_silent && request.name != "d0" => {
+                    Outcome::Failed(ProviderError::Refused("no".into()))
+                }
                 _ => random::answer(&request, seed),
             };
             inputs.push(Input::Receipt(Completion {
@@ -545,7 +618,7 @@ fn random_case(out: &mut Out, seed: u64) {
             sheet.look(&engine, window);
         }
     }
-    out.write(&seed.to_string(), sheet);
+    out.write(name, sheet);
 }
 
 fn event_of(input: &Input) -> Option<&WindowEvent> {
@@ -771,6 +844,7 @@ fn cases_for_the_model() {
     }
     for seed in 0..random::runs(if folder.is_some() { 3000 } else { 30 }) {
         random_case(&mut out, seed);
+        chain_case(&mut out, seed);
         block_case(&mut out, seed);
         question_case(&mut out, seed);
     }

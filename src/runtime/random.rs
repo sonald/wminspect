@@ -220,6 +220,11 @@ impl Writer<'_> {
         if depth == 0 || self.random.chance(40) {
             return self.test();
         }
+        if self.shape.repeats && self.random.chance(15) {
+            // Exactly one of two: finding out about one of them never settles it.
+            let (one, other) = (self.test(), self.test());
+            return format!("any(all({one}, not({other})), all(not({one}), {other}))");
+        }
         let (join, count) = match self.random.below(5) {
             0 => ("not", 1),
             1 | 2 => ("all", 2 + self.random.below(2)),
