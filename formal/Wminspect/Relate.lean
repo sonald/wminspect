@@ -172,10 +172,10 @@ theorem outcome_same (change : Change) (it : Option Bool) : change.outcome it it
 /-- The same condition, except that there may be more to tell about a comparison. -/
 inductive Alike (change : Change) : Cond → Cond → Prop
   | top : Alike change .top .top
-  | one (left : Ref) {a b : Value → Option Bool} (same : ∀ value, change.outcome (a value) (b value)) :
+  | one (left : Ref) {a b : Check} (same : ∀ value, change.outcome (a.holds value) (b.holds value)) :
     Alike change (.test (.one left a)) (.test (.one left b))
-  | two (left right : Ref) {a b : Value → Value → Option Bool}
-    (same : ∀ one other, change.outcome (a one other) (b one other)) :
+  | two (left right : Ref) {a b : Compare}
+    (same : ∀ one other, change.outcome (a.holds one other) (b.holds one other)) :
     Alike change (.test (.two left right a)) (.test (.two left right b))
   | not {a b : Cond} (it : Alike change a b) : Alike change (.not a) (.not b)
   | all {a a' b b' : Cond} (first : Alike change a a') (second : Alike change b b') :

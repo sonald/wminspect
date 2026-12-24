@@ -1,4 +1,4 @@
-import Wminspect.Judge
+import Wminspect.Repeats
 
 /-!
 # What is claimed
@@ -7,6 +7,10 @@ What the rules do with a window is right in every world that agrees with what th
 with the facts it has seen, and with the answers it has got. Hiding a window asks for more: only
 answers count that a record backs. And once there is nothing left to ask and nothing to wait for,
 what becomes of the window stays as it is, whatever is answered later.
+
+Time alone changes something, too: clocks go on, and events do not count any more. The engine has
+noted when, so nothing changes while it sleeps. Of a burst of events, one acts, and a question is
+only put so many times.
 -/
 
 namespace Wminspect
@@ -458,6 +462,54 @@ theorem settled_stays (same : a.Same b program) (agree : a.ledger.Later b.ledger
           (decidedB.1 none rule there false is)).elim
       · exact (open' left how (decidedA.1 none rule there false is)).elim
 
+/-! ### Nor does it change by itself -/
+
+/-- **Nothing changes while the engine sleeps.** Times go by, and events do not count any more, but
+as long as nothing happens and none of the times has come that the engine has noted, the rules say
+the same about a window. -/
+theorem asleep {lull : Lull} {now later : Nat} (usual : lull.Usual program now) (after : now ≤ later)
+    {listed : Bool} (sleeps : ∀ wake ∈ lull.alarms program listed now, later < wake) :
+    (lull.situation later).ruling program listed = (lull.situation now).ruling program listed := by
+  have weigh {rule : Rule} := Lull.weigh_later usual after sleeps (rule := rule)
+  show judge (((lull.situation later).after program).weighed program.rules) listed =
+    judge (((lull.situation now).after program).weighed program.rules) listed
+  unfold Scene.weighed
+  cases listed with
+  | true => rw [List.map_congr_left fun rule isIn => congrArg (rule.action, ·) (weigh isIn (.inl rfl))]
+  | false =>
+    rw [judge_unlisted, judge_unlisted, chosen_congr fun rule isIn is => weigh isIn (.inr is)]
+
+/-- **These times are still to come**, so there is nothing to look at again for now. -/
+theorem ahead {lull : Lull} {now : Nat} (ordered : Ordered lull.events) {listed : Bool} :
+    ∀ wake ∈ lull.alarms program listed now, now < wake := fun _ => Lull.alarms_ahead ordered
+
+/-- **What has been forgotten is not missed**: events and times that are so far back that nothing
+which is still to be judged looks at them. -/
+theorem forgotten {keep now : Nat} {events : List Event} (ordered : Ordered events) (query : EventQuery)
+    (upto : Nat) (held : List Nat) (far : keep + query.last ≤ now) :
+    select (events.dropWhile (·.time < keep)) query now upto = select events query now upto ∧
+      isFirst query.last (held.filter (keep ≤ ·)) now = isFirst query.last held now :=
+  ⟨select_forget ordered far, isFirst_forget far⟩
+
+/-! ### It is not repeated -/
+
+/-- **A rule about recent events never acts twice in a burst.** `times` are those at which its
+condition holds, in the order in which that is found out. -/
+theorem burst_once (last : Nat) (times : List Nat) :
+    (acting last [] times).Pairwise fun a b => last ≤ apart a b := acting_apart
+
+/-- **It acts for every burst**: from each of these times one gets to one that acts, in steps of
+less than `last`. -/
+theorem burst_acts (last : Nat) (times : List Nat) :
+    ∀ time ∈ times, ∃ first ∈ acting last [] times, Linked last times time first := by
+  simpa using acting_linked (last := last) (held := []) (times := times) (acted := [])
+    fun _ isIn => nomatch isIn
+
+/-- **A question that somebody goes on to want is put four times at most**, however it fails, and
+never again once there is an answer. -/
+theorem put_four_times {turns : List (Nat × Turn)} (wanted : ∀ turn ∈ turns, turn.2.isWanted = true) :
+    puts none turns ≤ 4 := puts_most wanted rfl
+
 /-! ### Nothing is left out
 
 The proofs rest on the usual axioms alone. A step that is skipped would show up here. -/
@@ -485,6 +537,24 @@ The proofs rest on the usual axioms alone. A step that is skipped would show up 
 
 /-- info: 'Wminspect.settled_stays' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms settled_stays
+
+/-- info: 'Wminspect.asleep' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms asleep
+
+/-- info: 'Wminspect.ahead' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms ahead
+
+/-- info: 'Wminspect.forgotten' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms forgotten
+
+/-- info: 'Wminspect.burst_once' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms burst_once
+
+/-- info: 'Wminspect.burst_acts' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms burst_acts
+
+/-- info: 'Wminspect.put_four_times' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms put_four_times
 
 /-- info: 'Wminspect.Backed.certain' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Backed.certain

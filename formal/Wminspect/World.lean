@@ -31,10 +31,10 @@ not, and neither does its opposite. -/
 def holds (w : World) (values : Nat → Value) : Cond → Option Bool
   | .top => some true
   | .test (.one left check) =>
-    (w.get values left).map fun a => (check a).getD (w.guess (.one left check) a a)
+    (w.get values left).map fun a => (check.holds a).getD (w.guess (.one left check) a a)
   | .test (.two left right check) =>
     (w.get values left).bind fun a => (w.get values right).map fun b =>
-      (check a b).getD (w.guess (.two left right check) a b)
+      (check.holds a b).getD (w.guess (.two left right check) a b)
   | .not it => (w.holds values it).map (!·)
   | .all a b =>
     match w.holds values a, w.holds values b with
@@ -57,11 +57,11 @@ def value (w : World) (values : Nat → Value) (id : Nat) (decision : Decision) 
 
 /-- The values of all decisions. -/
 def values (w : World) (decisions : List Decision) : Array Value :=
-  fold (fun values decision => w.value (values.getD · 0) values.size decision) decisions
+  fold (fun values decision => w.value (values.getD · default) values.size decision) decisions
 
 /-- Whether a condition holds, given a program. -/
 def meets (w : World) (program : Program) (condition : Cond) : Option Bool :=
-  w.holds ((w.values program.decisions).getD · 0) condition
+  w.holds ((w.values program.decisions).getD · default) condition
 
 /-- It agrees with what is known: with every fact, and with the answers that count. -/
 structure Fits (w : World) (it : Situation) (program : Program) (counts : Posed → Bool) : Prop where
@@ -83,8 +83,8 @@ theorem exists_fits (it : Situation) (program : Program) :
     says := fun id => match program.decisions[id]? with
       | some decision => match ((it.before program id).question it.ledger id decision).answer with
         | .ok value => value
-        | .err _ => 0
-      | none => 0
+        | .err _ => default
+      | none => default
     guess := fun _ _ _ => false }, fun number => ?_, fun id decision known value answer _ => ?_⟩
   · cases known : it.facts number <;> simp [known]
   · simp only [known, answer]
@@ -118,9 +118,10 @@ def env (values : Nat → Value) : Env := fun node => .only (.ok (values node))
 def fill (w : World) : Cond → Cond
   | .top => .top
   | .test (.one left check) =>
-    .test (.one left fun a => some ((check a).getD (w.guess (.one left check) a a)))
+    .test (.one left (.other fun a => some ((check.holds a).getD (w.guess (.one left check) a a))))
   | .test (.two left right check) =>
-    .test (.two left right fun a b => some ((check a b).getD (w.guess (.two left right check) a b)))
+    .test (.two left right (.others fun a b =>
+      some ((check.holds a b).getD (w.guess (.two left right check) a b))))
   | .not it => .not (w.fill it)
   | .all a b => .all (w.fill a) (w.fill b)
   | .any a b => .any (w.fill a) (w.fill b)
@@ -238,9 +239,9 @@ theorem put {s : Scene} (fine : s.Fine) (bare : s.assumed = [])
 backs. -/
 theorem between {it : Situation} {program : Program} :
     (w.Fits it program (fun _ => true) → Change.known.Between it.facts w.known
-      (it.after program).view (env ((w.values program.decisions).getD · 0))) ∧
+      (it.after program).view (env ((w.values program.decisions).getD · default))) ∧
     (w.Fits it program (·.backed) → Change.known.Between it.facts w.known
-      (it.after program).strictly.view (env ((w.values program.decisions).getD · 0))) := by
+      (it.after program).strictly.view (env ((w.values program.decisions).getD · default))) := by
   have ⟨before, after⟩ := it.sound_nodes program
   have facts {counts : Posed → Bool} (fits : w.Fits it program counts) (number : Nat) :
       Change.known.fact (it.facts number) (w.known number) := by
@@ -260,17 +261,17 @@ theorem between {it : Situation} {program : Program} :
   have all {reading : Standing → Possible} (nothing : reading .nothing = Standing.nothing.possible)
       (put : ∀ node decision, program.decisions[node]? = some decision →
         (∀ other, Change.known.possible (reading ((it.before program node).nodes other))
-          (env ((w.values (program.decisions.take node)).getD · 0) other)) →
+          (env ((w.values (program.decisions.take node)).getD · default) other)) →
         Change.known.possible
           (reading ((it.before program node).decide it.ledger node decision))
-          (.only (.ok (w.value ((w.values (program.decisions.take node)).getD · 0) node decision)))) :
+          (.only (.ok (w.value ((w.values (program.decisions.take node)).getD · default) node decision)))) :
       ∀ node, Change.known.possible (reading ((it.after program).nodes node))
-        (env ((w.values program.decisions).getD · 0) node) := by
-    have := fold_both (items := program.decisions) (none := Standing.nothing) (none' := (0 : Value))
+        (env ((w.values program.decisions).getD · default) node) := by
+    have := fold_both (items := program.decisions) (none := Standing.nothing) (none' := (default : Value))
       (holds := fun _ standing value => Change.known.possible (reading standing) (.only (.ok value)))
       (next := fun nodes decision => (it.scene nodes).decide it.ledger nodes.size decision)
-      (next' := fun values decision => w.value (values.getD · 0) values.size decision)
-      (fun _ => nothing ▸ unknown 0)
+      (next' := fun values decision => w.value (values.getD · default) values.size decision)
+      (fun _ => nothing ▸ unknown default)
       (fun node decision known before => by
         have ⟨isIn, _⟩ := List.getElem?_eq_some_iff.1 known
         have size {γ : Type} (next : Array γ → Decision → γ) :

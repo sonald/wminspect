@@ -1,4 +1,5 @@
 import Wminspect.Model
+import Wminspect.Time
 import Wminspect.Levels
 import Wminspect.Cases
 import Wminspect.Eval
@@ -9,4 +10,6 @@ import Wminspect.World
 import Wminspect.Question
 import Wminspect.Answers
 import Wminspect.Judge
+import Wminspect.Sleep
+import Wminspect.Repeats
 import Wminspect.Claims

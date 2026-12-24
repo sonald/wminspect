@@ -3,44 +3,42 @@
 //! model; that the engine does what the model says is what this comparison is for.
 //!
 //! Every line of `cases` has words with a blank between them. A field, or whatever else a
-//! condition reads, is `f` and a number, and a decision is `d` and a number. Values have
-//! numbers as well, for all the model needs to know is how comparisons with them turn out.
+//! condition reads, is `f` and a number, and a decision is `d` and a number. Numbers and
+//! durations are `#` and the number. Other values have a name, for all the model needs to know
+//! is how comparisons with them turn out.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
 use super::engine::{Engine, Window, weigh};
+use super::ledger::{Ledger, Question};
 use super::logic::{Next, Step, Truth, Unknown, Why};
 use super::possible::Possible;
 use super::random::{self, Random, Shape, World};
-use super::scene::{Reads, Scene, compare, holds};
+use super::scene::{Mapped, Reads, Scene, compare, holds};
 use super::*;
-use crate::core::facts::{FieldId, MILLISECOND, Observation, Scope};
+use crate::core::facts::{FieldId, FieldType, MILLISECOND, Observation, SECOND, Scope};
 use crate::dsl::v2::ast::OnUnknown;
 use crate::dsl::v2::check::{
-    Check, Compiled, CompiledAction, Cond, EventQuery, InputSource, Need, Ref, Test,
+    Check, Compiled, CompiledAction, CompiledQuery, CompiledStmt, Cond, InputSource, Measure,
+    Moment, Need, Ref, Test,
 };
-
-/// Something that is looked up.
-enum Source {
-    Read(Ref),
-    /// Whether there are any such events, as an input of a question.
-    Events(EventQuery),
-}
 
 /// One program with all that it has been seen to look at.
 struct Sheet<'a> {
     program: &'a Compiled,
     model: Option<ModelPolicy>,
-    facts: Vec<Source>,
+    /// Whatever is looked up, apart from decisions.
+    facts: Vec<Ref>,
     values: Vec<Value>,
     /// Which values each fact and each decision has had.
     had: [Vec<BTreeSet<usize>>; 2],
     tests: Vec<&'a Test>,
     /// Its decisions and rules, as the model gets them.
     text: String,
-    looks: String,
+    /// What happens, and how things stand whenever somebody looks.
+    course: String,
     results: String,
     seen: HashSet<String>,
 }
@@ -49,17 +47,17 @@ struct Sheet<'a> {
 type Side = (usize, usize);
 
 impl<'a> Sheet<'a> {
-    fn new(program: &'a Compiled, model: Option<ModelPolicy>) -> Self {
+    fn new(program: &'a Compiled, config: &Config) -> Self {
         let decisions = vec![BTreeSet::new(); program.nodes.len()];
         let mut sheet = Self {
             program,
-            model,
+            model: config.model.clone(),
             facts: Vec::new(),
             values: Vec::new(),
             had: [Vec::new(), decisions],
             tests: Vec::new(),
             text: String::new(),
-            looks: String::new(),
+            course: String::new(),
             results: String::new(),
             seen: HashSet::new(),
         };
@@ -72,23 +70,33 @@ impl<'a> Sheet<'a> {
     }
 
     fn fact(&mut self, what: &Ref) -> usize {
-        let known = |it: &Source| matches!(it, Source::Read(it) if it == what);
-        let number = self.facts.iter().position(known);
-        number.unwrap_or_else(|| self.new_fact(Source::Read(what.clone())))
+        let number = self.facts.iter().position(|it| it == what);
+        number.unwrap_or_else(|| {
+            self.facts.push(what.clone());
+            self.had[0].push(BTreeSet::new());
+            self.facts.len() - 1
+        })
     }
 
-    fn new_fact(&mut self, what: Source) -> usize {
-        self.facts.push(what);
-        self.had[0].push(BTreeSet::new());
-        self.facts.len() - 1
-    }
-
-    fn value(&mut self, value: &Value) -> usize {
+    fn number(&mut self, value: &Value) -> usize {
         let number = self.values.iter().position(|it| it == value);
         number.unwrap_or_else(|| {
             self.values.push(value.clone());
             self.values.len() - 1
         })
+    }
+
+    fn word(&self, number: usize) -> String {
+        match &self.values[number] {
+            Value::Int(it) if *it >= 0 => format!("#{it}"),
+            Value::Duration(it) => format!("#{it}"),
+            _ => format!("v{number}"),
+        }
+    }
+
+    fn value(&mut self, value: &Value) -> String {
+        let number = self.number(value);
+        self.word(number)
     }
 
     fn side(&mut self, what: &Ref) -> Side {
@@ -147,8 +155,9 @@ impl<'a> Sheet<'a> {
             }
             self.write(format_args!(" {}", node.branches.len()));
             for branch in &node.branches {
-                let value = self.value(&branch.value);
+                let value = self.number(&branch.value);
                 self.had[1][id].insert(value);
+                let value = self.word(value);
                 self.write(format_args!(" {value}"));
                 self.condition(&branch.when);
             }
@@ -160,13 +169,10 @@ impl<'a> Sheet<'a> {
                     let inputs: Vec<_> = inputs.map(|it| it.source.clone()).collect();
                     self.write(format_args!(" ask {}", inputs.len()));
                     for input in inputs {
-                        match input {
-                            InputSource::Value(what) => self.reference(&what),
-                            InputSource::Events(query) => {
-                                let number = self.new_fact(Source::Events(query));
-                                self.write(format_args!(" f{number}"));
-                            }
-                        }
+                        let InputSource::Value(what) = input else {
+                            unreachable!("only blocks pass on events");
+                        };
+                        self.reference(&what);
                     }
                 }
                 _ => self.write(format_args!(" -")),
@@ -185,32 +191,61 @@ impl<'a> Sheet<'a> {
             self.condition(&rule.condition);
             self.write(format_args!("\n"));
         }
+        for block in &self.program.blocks {
+            let [CompiledStmt::When { condition, .. }] = &block.body[..] else {
+                unreachable!("blocks have a single condition here");
+            };
+            self.write(format_args!("block {}", block.event.name()));
+            self.condition(condition);
+            self.write(format_args!("\n"));
+        }
+    }
+
+    /// What there is to know about recent events is for the model to find out.
+    fn event(&mut self, event: &WindowEvent, previous: Option<WindowKey>) {
+        let mut size = |field: FieldId| match event.facts.get(&field).map(|it| &it.fact) {
+            None => "=".to_string(),
+            Some(Fact::Known(value)) => self.value(value),
+            Some(Fact::Missing(reason)) => missing(reason).to_string(),
+        };
+        let (width, height) = (size(FieldId::GeomWidth), size(FieldId::GeomHeight));
+        let (id, at, kind) = (event.id, event.at, event.kind.name());
+        let (window, previous) = (number_of(event.window), number_of(previous));
+        let line = format!("event {id} {at} {kind} {window} {width} {height} {previous}");
+        writeln!(self.course, "{line}").unwrap();
     }
 
     /// One window at one moment, unless it has looked just the same before.
     fn look(&mut self, engine: &Engine, window: &Window) {
         let scene = engine.scene(window, &window.nodes);
         let listed = engine.left_out(window).is_none();
-        let mut look = format!("look {}", u8::from(listed));
+        let (now, key) = (engine.now, number_of(Some(window.key)));
+        let mut look = format!("look {} {now} {key}", u8::from(listed));
+        // What the engine makes of the time.
+        let mut times = String::new();
         for number in 0..self.facts.len() {
-            let found = match &self.facts[number] {
-                Source::Read(what) => scene.read(what, &mut Reads::default()),
-                Source::Events(query) => {
-                    let there = query.of.is_none_or(|it| scene.about(it).is_ok());
-                    match there && !scene.event_lines(query, false).is_empty() {
-                        true => Ok(Value::Bool(true)),
-                        false => Err(Why::Missing(Reason::NoEvidence)),
-                    }
-                }
-            };
-            match found {
+            let found = scene.read(&self.facts[number], &mut Reads::default());
+            let word = match &found {
                 Ok(value) => {
-                    let value = self.value(&value);
+                    let value = self.number(value);
                     self.had[0][number].insert(value);
-                    write!(look, " {value}").unwrap();
+                    self.word(value)
                 }
-                Err(Why::Missing(reason)) if reason.is_absence() => look.push_str(" absent"),
-                Err(_) => look.push_str(" lost"),
+                Err(Why::Missing(reason)) => missing(reason).to_string(),
+                Err(_) => unreachable!("a fact waits for nobody"),
+            };
+            let start = match (&self.facts[number], window.times.mapped) {
+                (Ref::Field(FieldId::ObservedFor), _) => Some(window.times.first_seen),
+                (Ref::Field(FieldId::MappedFor), Mapped::Since(at)) => Some(at),
+                _ => None,
+            };
+            if let Some(start) = start {
+                write!(look, " since{start}").unwrap();
+                write!(times, " {word}").unwrap();
+            } else if matches!(self.facts[number], Ref::Measure(..)) {
+                write!(times, " {word}").unwrap();
+            } else {
+                write!(look, " {word}").unwrap();
             }
         }
         for (id, node) in window.nodes.iter().enumerate() {
@@ -218,24 +253,29 @@ impl<'a> Sheet<'a> {
                 look.push_str(" -");
                 continue;
             };
-            match engine.ledger.state(&question.key, engine.now).0 {
-                State::Ready(value) => {
-                    let value = self.value(&value);
+            let word = match engine.ledger.state(&question.key, now) {
+                (State::Ready(value), _) => {
+                    let value = self.number(&value);
                     self.had[1][id].insert(value);
                     let backed = engine.ledger.is_proven(&question.key);
-                    let sign = if backed { "=" } else { "~" };
-                    write!(look, " {sign}{value}").unwrap();
+                    format!("{}{}", if backed { "=" } else { "~" }, self.word(value))
                 }
-                State::Unknown(_) | State::Failed(_) => look.push_str(" none"),
-                State::Pending(request) => write!(look, " wait{request}").unwrap(),
-                State::Idle => look.push_str(" idle"),
-            }
+                (State::Unknown(_) | State::Failed(_), None) => "none".to_string(),
+                (State::Unknown(_) | State::Failed(_), Some(at)) => format!("none@{at}"),
+                (State::Pending(request), _) => format!("wait{request}"),
+                // A new question waits for a moment before it is put.
+                (State::Idle, _) if window.times.created.is_some() || node.revision > 1 => {
+                    format!("idle@{}", node.since + engine.config.settle)
+                }
+                (State::Idle, _) => "idle".to_string(),
+            };
+            write!(look, " {word}").unwrap();
         }
         if !self.seen.insert(look.clone()) {
             return;
         }
-        writeln!(self.looks, "{look}").unwrap();
-        writeln!(self.results, "look {}", self.seen.len()).unwrap();
+        writeln!(self.course, "{look}").unwrap();
+        writeln!(self.results, "look {}{times}", self.seen.len()).unwrap();
         self.result(engine, window, &scene, listed);
     }
 
@@ -266,11 +306,13 @@ impl<'a> Sheet<'a> {
                     }
                 }
             }
-            writeln!(self.results, "{line}").unwrap();
+            let (wake, retry) = (time(node.reads.wake), time(node.retry));
+            writeln!(self.results, "{line} until {wake} {retry}").unwrap();
         }
         for rule in &self.program.rules {
-            let truth = weigh(scene, rule, &mut Reads::default());
-            writeln!(self.results, "r {}", truth_as_text(&truth)).unwrap();
+            let mut reads = Reads::default();
+            let truth = truth_as_text(&weigh(scene, rule, &mut reads));
+            writeln!(self.results, "r {truth} until {}", time(reads.wake)).unwrap();
         }
         let ruling = engine.judge(window, listed);
         let number = |rule: Option<usize>| rule.map_or("-".to_string(), |it| it.to_string());
@@ -289,7 +331,8 @@ impl<'a> Sheet<'a> {
             let holds = holds.map_or("open", |it| if it { "yes" } else { "no" });
             write!(line, " {rule}:{holds}").unwrap();
         }
-        writeln!(self.results, "{line} wants{}", numbers(&ruling.wants, " ")).unwrap();
+        let (wants, wake) = (numbers(&ruling.wants, " "), time(window.wake));
+        writeln!(self.results, "{line} wants{wants} until {wake}").unwrap();
     }
 
     fn outcome(&mut self, result: &Result<Value, Why>) -> String {
@@ -308,10 +351,49 @@ impl<'a> Sheet<'a> {
         text + &self.outcome(&possible.end) + "]"
     }
 
-    /// How every comparison turns out, for the values that both sides have had.
+    /// Where everything that is looked up comes from.
+    fn sources(&self) -> String {
+        let source = |what: &Ref| match what {
+            Ref::Measure(measure, query) => {
+                let measure = match measure {
+                    Measure::Count => "count",
+                    Measure::DistinctSizes => "distinct",
+                    Measure::SizeReversals => "reversals",
+                };
+                let whose = match query.of {
+                    None => "any",
+                    Some(Moment::Window) => "own",
+                    Some(Moment::Previous) => "previous",
+                };
+                let kind = query.kind.map_or("*", EventKind::name);
+                format!("recent {measure} {whose} {kind} {}", query.last)
+            }
+            _ => "given".to_string(),
+        };
+        let facts = self.facts.iter();
+        facts.map(|it| format!("fact {}\n", source(it))).collect()
+    }
+
+    /// How every comparison turns out, for the values that both sides have had. The model
+    /// compares numbers of events and durations itself.
     fn checks(&mut self) -> String {
         let mut text = String::new();
         for test in std::mem::take(&mut self.tests) {
+            let is_count = matches!(test.read, Ref::Measure(..));
+            let field = test.read.field();
+            let is_time = field.is_some_and(|it| it.field_type() == FieldType::Duration);
+            match &test.check {
+                Check::Value { op, value } if is_count || is_time => {
+                    let limit = self.value(value);
+                    writeln!(text, "check number {} {limit}", op.sign()).unwrap();
+                    continue;
+                }
+                Check::Other { op, .. } if is_count || is_time => {
+                    writeln!(text, "check numbers {}", op.sign()).unwrap();
+                    continue;
+                }
+                _ => {}
+            }
             let mut had = |what: &Ref| {
                 let (group, number) = self.side(what);
                 self.had[group][number].iter().copied().collect::<Vec<_>>()
@@ -321,10 +403,14 @@ impl<'a> Sheet<'a> {
                 Check::Other { right, .. } => Some(had(right)),
                 _ => None,
             };
+            let words = |values: &[usize]| -> String {
+                let words = values.iter().map(|it| format!(" {}", self.word(*it)));
+                format!("{}{}", values.len(), words.collect::<String>())
+            };
             let sides = if right.is_some() { "two" } else { "one" };
-            write!(text, "check {sides} {}{}", left.len(), numbers(&left, " ")).unwrap();
+            write!(text, "check {sides} {}", words(&left)).unwrap();
             if let Some(right) = &right {
-                write!(text, " {}{}", right.len(), numbers(right, " ")).unwrap();
+                write!(text, " {}", words(right)).unwrap();
             }
             text.push(' ');
             let mut note = |outcome: Option<bool>| {
@@ -343,6 +429,21 @@ impl<'a> Sheet<'a> {
         }
         text
     }
+}
+
+fn missing(reason: &Reason) -> &'static str {
+    match reason.is_absence() {
+        true => "absent",
+        false => "lost",
+    }
+}
+
+fn number_of(window: Option<WindowKey>) -> String {
+    window.map_or("-".to_string(), |key| key.generation.to_string())
+}
+
+fn time(at: Option<Micros>) -> String {
+    at.map_or("-".to_string(), |at| at.to_string())
 }
 
 fn numbers<T: ToString>(numbers: &[T], before: &str) -> String {
@@ -388,10 +489,15 @@ struct Out {
 }
 
 impl Out {
-    fn write(&mut self, seed: &str, mut sheet: Sheet) {
-        let (checks, text, looks) = (sheet.checks(), &sheet.text, &sheet.looks);
-        write!(self.cases, "program {seed}\n{checks}{text}{looks}").unwrap();
-        write!(self.results, "program {seed}\n{}", sheet.results).unwrap();
+    fn write(&mut self, name: &str, mut sheet: Sheet) {
+        let (checks, sources) = (sheet.checks(), sheet.sources());
+        let text = sources + &checks + &sheet.text + &sheet.course;
+        self.add(name, &text, &sheet.results);
+    }
+
+    fn add(&mut self, name: &str, case: &str, result: &str) {
+        write!(self.cases, "program {name}\n{case}").unwrap();
+        write!(self.results, "program {name}\n{result}").unwrap();
     }
 }
 
@@ -406,7 +512,7 @@ fn random_case(out: &mut Out, seed: u64) {
     };
     let (_, program) = random::program(&mut random, shape);
     let config = random::config(&mut random, &program);
-    let mut sheet = Sheet::new(&program, config.model.clone());
+    let mut sheet = Sheet::new(&program, &config);
     let mut engine = Engine::new(program.clone(), config);
     let mut world = World::default();
     let mut now = 0;
@@ -431,13 +537,177 @@ fn random_case(out: &mut Out, seed: u64) {
                 outcome,
             }));
         }
+        let events: Vec<_> = inputs.iter().filter_map(event_of).cloned().collect();
         let effects = engine.step(now, inputs);
+        events.iter().for_each(|event| sheet.event(event, None));
         world.note(&effects);
         for window in engine.windows.values().filter(|window| !window.asleep) {
             sheet.look(&engine, window);
         }
     }
     out.write(&seed.to_string(), sheet);
+}
+
+fn event_of(input: &Input) -> Option<&WindowEvent> {
+    match input {
+        Input::Event(event) => Some(event),
+        _ => None,
+    }
+}
+
+/// A block with a condition about recent events, and for which of the events it acts.
+fn block_case(out: &mut Out, seed: u64) {
+    let mut random = Random(seed);
+    let on = random.one(&["configure", "title_changed", "active_window_changed"]);
+    let mut test = || {
+        let of = match on {
+            "active_window_changed" => random.one(&["", ".of(window)", ".of(previous)"]),
+            _ => random.one(&["", ".of(window)"]),
+        };
+        let kind = random.one(&["", ".kind(configure)", ".kind(title_changed)"]);
+        let last = random.one(&["150ms", "400ms", "1s"]);
+        let measure = random.one(&["count", "count", "distinct_sizes", "size_reversals"]);
+        let op = random.one(&[">=", ">", "="]);
+        let number = random.below(3);
+        format!("events{of}{kind}.last({last}).{measure}(){op}{number}")
+    };
+    let (one, other) = (test(), test());
+    let condition = random.one(&[
+        one.clone(),
+        format!("all({one}, {other})"),
+        format!("any({one}, {other})"),
+        format!("not({one})"),
+    ]);
+    let program = compile(&format!(
+        "version 2; on {on} {{ when {condition} {{ highlight(window); }} }}"
+    ));
+    let mut sheet = Sheet::new(&program, &Config::default());
+    let mut engine = Engine::new(program.clone(), Config::default());
+    // Sees one event at a time, to tell which window was active before.
+    let mut witness = Engine::new(program.clone(), Config::default());
+    let mut world = World::default();
+    let mut now = 0;
+    engine.step(now, vec![Input::Observing]);
+    for _ in 0..30 {
+        let mut inputs = Vec::new();
+        for _ in 0..1 + random.below(3) {
+            now += random.below(120) * MILLISECOND;
+            inputs.push(world.next(&mut random, now));
+        }
+        now += random.below(120) * MILLISECOND;
+        let effects = engine.step(now, inputs.clone());
+        let acts = |id: EventId| {
+            let is_this = |effect: &Effect| matches!(effect, Effect::Act(it) if it.event == id);
+            effects.iter().any(is_this)
+        };
+        for input in inputs {
+            witness.step(now, vec![input.clone()]);
+            let Some(event) = event_of(&input) else {
+                continue;
+            };
+            sheet.event(event, witness.previous().map(|(key, _)| *key));
+            if event.kind.name() == on {
+                let word = if acts(event.id) { "acts" } else { "rests" };
+                writeln!(sheet.results, "event {} {word}", event.id).unwrap();
+            }
+        }
+    }
+    out.write(&format!("block:{seed}"), sheet);
+}
+
+/// A question that often fails. Many replies come late, some after it has been put again.
+fn question_case(out: &mut Out, seed: u64) {
+    let mut random = Random(seed);
+    let policy = ModelPolicy {
+        provider: "mock".into(),
+        model: "m".into(),
+        allowed: BTreeSet::new(),
+        min_confidence: 0.0,
+        profile: None,
+    };
+    let query = Arc::new(CompiledQuery {
+        ask: Ask::Decide,
+        prompt: "?".into(),
+        inputs: Vec::new(),
+        options: Vec::new(),
+        fingerprint: "?".into(),
+    });
+    let question = Question::new(&query, Vec::new(), &policy);
+    let timeout = 5 * SECOND;
+    let mut ledger = Ledger::new(&Config {
+        model: Some(policy),
+        budget: u32::MAX,
+        request_timeout: timeout,
+        ..Config::default()
+    });
+    let (mut turns, mut results) = (String::new(), String::new());
+    // Requests that may still get a reply, with the time at which they are given up on.
+    let mut open: Vec<(RequestId, Option<Micros>)> = Vec::new();
+    let mut now = 0;
+    for _ in 0..80 {
+        now += random.below(5) * SECOND / 2;
+        let late = |(_, until): &(RequestId, Option<Micros>)| until.is_some_and(|at| at <= now);
+        let turn = if let Some(at) = open.iter().position(late) {
+            ledger.expire(now);
+            open[at].1 = None;
+            format!("fail {} 1", open[at].0)
+        } else if ledger.state(&question.key, now).0 == State::Idle && random.chance(80) {
+            let request = ledger.ask(now, "?", &question).unwrap().id;
+            open.push((request, Some(now + timeout)));
+            format!("ask {request}")
+        } else if random.chance(30)
+            && let Some((request, _)) = random.take(&mut open)
+        {
+            let answer = |verdict| {
+                Outcome::Answer(Answer {
+                    verdict,
+                    confidence: None,
+                    model: None,
+                })
+            };
+            let (outcome, turn) = match random.below(20) {
+                0 => (answer(Verdict::Abstain), "answer none".to_string()),
+                1 => (answer(Verdict::Bool(true)), "answer =v1".to_string()),
+                2 | 3 => (Outcome::Cancelled, format!("cancel {request}")),
+                _ => {
+                    let error = random.one(&[
+                        ProviderError::Overloaded,
+                        ProviderError::Overloaded,
+                        ProviderError::Timeout,
+                        ProviderError::Disconnected("reset".into()),
+                        ProviderError::Refused("no".into()),
+                    ]);
+                    let passes = u8::from(error.is_temporary());
+                    (Outcome::Failed(error), format!("fail {request} {passes}"))
+                }
+            };
+            ledger.receive(now, Completion { request, outcome });
+            turn
+        } else {
+            continue;
+        };
+        let later = now + random.below(20) * SECOND / 2;
+        writeln!(turns, "turn {now} {later} {turn}").unwrap();
+        results.push_str("turn");
+        for at in [now, later] {
+            let (state, retry) = ledger.state(&question.key, at);
+            let state = match state {
+                State::Ready(_) => "=v1".to_string(),
+                State::Unknown(_) | State::Failed(_) => "none".to_string(),
+                State::Pending(request) => format!("wait{request}"),
+                State::Idle => "idle".to_string(),
+            };
+            write!(results, " {state} {}", time(retry)).unwrap();
+        }
+        results.push('\n');
+    }
+    out.add(&format!("question:{seed}"), &turns, &results);
+}
+
+fn compile(text: &str) -> Arc<Compiled> {
+    let mut rules = crate::dsl::RuleSet::default();
+    rules.add_text(text).unwrap();
+    Arc::new(session::compile(&rules).unwrap())
 }
 
 /// Decisions with this many possible values each, in one condition that names all of them
@@ -455,10 +725,8 @@ fn wide_case(out: &mut Out, widths: [usize; 3]) {
         " all(any(a<0.03, a>=0.03), any(b<0.03, b>=0.03), any(c<0.03, c>=0.03)): filter;
           any(all(a<0.03, b<0.03), all(b>=0.03, c<0.03), all(a>=0.03, c>=0.03)): pin;",
     );
-    let mut rules = crate::dsl::RuleSet::default();
-    rules.add_text(&text).unwrap();
-    let program = Arc::new(session::compile(&rules).unwrap());
-    let mut sheet = Sheet::new(&program, None);
+    let program = compile(&text);
+    let mut sheet = Sheet::new(&program, &Config::default());
     let mut engine = Engine::new(program.clone(), Config::default());
     let key = WindowKey {
         session: 1,
@@ -475,6 +743,7 @@ fn wide_case(out: &mut Out, widths: [usize; 3]) {
         facts: Facts::from([(FieldId::WmPid, Observation::missing(unreadable, "test", 0))]),
         stacking: None,
     };
+    sheet.event(&event, None);
     engine.step(0, vec![Input::Event(event)]);
     sheet.look(&engine, &engine.windows[&key]);
     out.write(&format!("{widths:?}").replace(' ', ""), sheet);
@@ -502,5 +771,7 @@ fn cases_for_the_model() {
     }
     for seed in 0..random::runs(if folder.is_some() { 3000 } else { 30 }) {
         random_case(&mut out, seed);
+        block_case(&mut out, seed);
+        question_case(&mut out, seed);
     }
 }

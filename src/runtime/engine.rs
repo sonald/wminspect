@@ -42,7 +42,7 @@ pub(super) struct Window {
     stale: BTreeSet<NodeId>,
     new_events: bool,
     redo: bool,
-    wake: Option<Micros>,
+    pub(super) wake: Option<Micros>,
     /// Of no interest to anyone, so nothing about it is kept up to date.
     pub(super) asleep: bool,
 }

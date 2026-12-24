@@ -34,28 +34,42 @@ def times {α : Type} (count : Nat) (one : Reader α) : Reader (List α) := do
 
 def list {α : Type} (one : Reader α) : Reader (List α) := do times (← number) one
 
+/-- What follows this beginning, if the word has it. -/
+def after (text beginning : String) : Option String :=
+  if text.startsWith beginning then some (text.drop beginning.length).toString else none
+
 def ref : Reader Ref := do
   let text ← word
-  let number ← toNumber (text.drop 1).toString
-  if text.startsWith "f" then return .fact number
-  if text.startsWith "d" then return .node number
+  if let some rest := after text "f" then return .fact (← toNumber rest)
+  if let some rest := after text "d" then return .node (← toNumber rest)
   fail "a fact or a decision"
 
-/-- How a comparison turns out, by the numbers of values. -/
-inductive Check
-  | one (check : Value → Option Bool)
-  | two (check : Value → Value → Option Bool)
+def toValue (text : String) : Reader Value := do
+  if let some rest := after text "#" then return .number (← toNumber rest)
+  if let some rest := after text "v" then return .other (← toNumber rest)
+  fail s!"a value, not {text}"
+
+def value : Reader Value := word >>= toValue
+
+def op : Reader (Ordering → Bool) := do
+  match ← word with
+  | "=" => return Ordering.isEq
+  | "<>" => return Ordering.isNe
+  | "<" => return Ordering.isLT
+  | "<=" => return Ordering.isLE
+  | ">" => return Ordering.isGT
+  | ">=" => return Ordering.isGE
+  | _ => fail "a sign"
+
+/-- What the engine has found out about a comparison. -/
+inductive Known
+  | one (check : Check)
+  | two (check : Compare)
 
 def outcome : Char → Option Bool
   | 'y' => some true
   | 'n' => some false
   | _ => none
-
-/-- Where each value is in a list. -/
-def positions (values : List Nat) : Array (Option Nat) :=
-  let size := values.foldl (fun most it => max most (it + 1)) 0
-  values.zipIdx.foldl (init := .replicate size none) fun found (value, position) =>
-    found.set! value (some position)
 
 /-- The rest of a line, without any if there was nothing to compare. -/
 def outcomes : Reader (Array (Option Bool)) := do
@@ -63,20 +77,27 @@ def outcomes : Reader (Array (Option Bool)) := do
   set ([] : List String)
   return (words.flatMap (·.toList.map outcome)).toArray
 
-def check : Reader Check := do
-  let isOne := (← word) == "one"
-  let rows := positions (← list number)
-  if isOne then
+def check : Reader Known := do
+  match ← word with
+  | "number" =>
+    let op ← op
+    match ← value with
+    | .number limit => return .one (.number op limit)
+    | .other _ => fail "a limit"
+  | "numbers" => return .two (.numbers (← op))
+  | "one" =>
+    let rows ← list value
     let found ← outcomes
-    return .one fun a => do (found[← (rows[a]?).join]?).join
-  else
-    let columns ← list number
-    let places := positions columns
+    return .one (.other fun a => do (← found[← rows.idxOf? a]?))
+  | "two" =>
+    let rows ← list value
+    let columns ← list value
     let found ← outcomes
-    return .two fun a b => do
-      (found[(← (rows[a]?).join) * columns.length + (← (places[b]?).join)]?).join
+    return .two (.others fun a b => do
+      (← found[(← rows.idxOf? a) * columns.length + (← columns.idxOf? b)]?))
+  | _ => fail "a comparison"
 
-partial def condition (checks : Array Check) : Reader Cond := do
+partial def condition (checks : Array Known) : Reader Cond := do
   match ← word with
   | "true" => return .top
   | "not" => return .not (← condition checks)
@@ -89,21 +110,21 @@ partial def condition (checks : Array Check) : Reader Cond := do
     | none => fail "a check"
   | _ => fail "a condition"
 
-def decision (checks : Array Check) : Reader Decision := do
+def decision (checks : Array Known) : Reader Decision := do
   let fact := do
     match ← ref with
     | .fact number => return number
     | .node _ => fail "a fact"
   let needs ← list (list fact)
   let branches ← list do
-    let value ← number
+    let value ← value
     return { value, whenever := ← condition checks }
   let question ← match ← word with
     | "ask" => some <$> list ref
     | _ => pure none
   return { needs, branches, question }
 
-def rule (checks : Array Check) : Reader Rule := do
+def rule (checks : Array Known) : Reader Rule := do
   let action ← match ← word with
     | "filter" => pure (.filter false)
     | "filter-hide" => pure (.filter true)
@@ -113,23 +134,90 @@ def rule (checks : Array Check) : Reader Rule := do
     | _ => fail "an action"
   return { action, condition := ← condition checks }
 
-def fact : Reader Fact := do
-  match ← word with
+def toFact (text : String) : Reader Fact := do
+  match text with
   | "absent" => return .absent
   | "lost" => return .lost
-  | text => return .known (← toNumber text)
+  | text => return .known (← toValue text)
 
-def reply : Reader Reply := do
+/-- Something with a `-` if it is not there. -/
+def orNone {α : Type} (one : String → Reader α) : Reader (Option α) := do
+  match ← word with
+  | "-" => return none
+  | text => some <$> one text
+
+/-- Whose events a number is about. -/
+inductive Whose
+  | anybody
+  | own
+  | previous
+
+/-- Where a fact comes from, before it is known which window it is about. -/
+inductive Origin
+  | given
+  | recent (what : Measure) (whose : Whose) (kind : Option String) (last : Time)
+
+def origin : Reader Origin := do
+  match ← word with
+  | "given" => return .given
+  | "recent" =>
+    let what ← match ← word with
+      | "count" => pure .count
+      | "distinct" => pure .distinctSizes
+      | "reversals" => pure .sizeReversals
+      | _ => fail "a measure"
+    let whose ← match ← word with
+      | "any" => pure .anybody
+      | "own" => pure .own
+      | "previous" => pure .previous
+      | _ => fail "whose events"
+    let kind ← word
+    return .recent what whose (if kind == "*" then none else some kind) (← number)
+  | _ => fail "a source"
+
+def Whose.windows (own previous : Option Nat) : Whose → Option (Option Nat)
+  | .anybody => none
+  | .own => some own
+  | .previous => some previous
+
+/-- What a look says about a fact. A number of events is for the model to count. -/
+def source (own previous : Option Nat) : Origin → Reader Source
+  | .given => do
+    let text ← word
+    if let some start := after text "since" then return .since (← toNumber start)
+    return .given (← toFact text)
+  | .recent what whose kind last =>
+    match whose, whose.windows own previous with
+    -- Nobody knows of an earlier window, or there is no window to speak of.
+    | .previous, some none => return .given .lost
+    | _, some none => return .given .absent
+    | _, whose => return .recent what { whose, kind, last }
+
+/-- Where a question stands, and when it can be put if it waits for that. -/
+def entry : Reader (Option Entry × Option Time) := do
   let text ← word
-  let rest := (text.drop 1).toString
   match text with
-  | "none" => return .nothing
-  | "idle" | "-" => return .unasked
+  | "none" => return (some (.settled .nothing), none)
+  | "idle" | "-" => return (none, none)
   | _ =>
-    if text.startsWith "=" then return .answered (← toNumber rest) true
-    if text.startsWith "~" then return .answered (← toNumber rest) false
-    if text.startsWith "wait" then return .waiting (← toNumber (text.drop 4).toString)
+    if let some at' := after text "none@" then return (some (.failed 0 (some (← toNumber at'))), none)
+    if let some at' := after text "idle@" then return (none, some (← toNumber at'))
+    if let some rest := after text "=" then return (some (.settled (.answered (← toValue rest) true)), none)
+    if let some rest := after text "~" then
+      return (some (.settled (.answered (← toValue rest) false)), none)
+    if let some rest := after text "wait" then return (some (.asked (← toNumber rest) 0), none)
     fail "a reply"
+
+def turn : Reader Turn := do
+  match ← word with
+  | "ask" => return .ask (← number)
+  | "answer" =>
+    match ← entry with
+    | (some (.settled reply), _) => return .answer reply
+    | _ => fail "an answer"
+  | "fail" => return .fail (← number) ((← number) == 1)
+  | "cancel" => return .cancel (← number)
+  | _ => fail "a turn"
 
 /-! ### Writing -/
 
@@ -145,8 +233,12 @@ def showNext : Next → String
   | .doubt step => "~" ++ (step.map showStep).getD ""
   | .stuck => "-"
 
+def showValue : Value → String
+  | .number it => s!"#{it}"
+  | .other name => s!"v{name}"
+
 def showResult : Result → String
-  | .ok value => s!"={value}"
+  | .ok value => s!"={showValue value}"
   | .err why => showNext (.of why)
 
 def showUnknown (it : Unknown) : String :=
@@ -159,7 +251,7 @@ def showTruth : Truth → String
   | .unknown it => showUnknown it
 
 def showPossible (it : Possible) : String :=
-  let branches := it.branches.map fun it => s!"{it.value}{showUnknown it.whenever} "
+  let branches := it.branches.map fun it => s!"{showValue it.value}{showUnknown it.whenever} "
   s!"[{join branches ""}{showResult it.last}]"
 
 def showStanding (it : Standing) (question : Option Shown) (inputs : List Ref) : String :=
@@ -171,7 +263,7 @@ def showStanding (it : Standing) (question : Option Shown) (inputs : List Ref) :
     let inputs := (inputs.zip shown).map fun
       | (_, none) => " -"
       | (.fact _, some _) => " +"
-      | (.node _, some value) => s!" {value}"
+      | (.node _, some value) => s!" {showValue value}"
     known ++ " asks" ++ join inputs ""
 
 def showRuling (it : Ruling) : String :=
@@ -186,37 +278,116 @@ def showRuling (it : Ruling) : String :=
     s!"undecided{join undecided ""} evidence{join evidence ""} " ++
     s!"wants{join (it.wants.map (s!" {·}")) ""}"
 
+def showFact : Fact → String
+  | .known value => showValue value
+  | .absent => "absent"
+  | .lost => "lost"
+
+def showTime (at' : Option Time) : String := (at'.map toString).getD "-"
+
+/-- The first of these times. -/
+def showFirst (times : List Time) : String := showTime times.min?
+
+def showReply : Reply → String
+  | .answered value backed => (if backed then "=" else "~") ++ showValue value
+  | .nothing => "none"
+  | .waiting request => s!"wait{request}"
+  | .unasked => "idle"
+
 /-! ### Running -/
+
+structure Block where
+  kind : String
+  condition : Cond
 
 /-- What has been read of a program so far. -/
 structure State where
-  checks : Array Check := #[]
+  checks : Array Known := #[]
+  origins : Array Origin := #[]
   decisions : Array Decision := #[]
   rules : Array Rule := #[]
+  blocks : Array Block := #[]
+  /-- What has happened, the latest first. -/
+  events : List Event := []
+  /-- How wide and how high each window is. -/
+  sizes : List (Nat × Fact × Fact) := []
+  /-- When conditions of blocks have held, by the windows they are about. -/
+  held : List (List (Option (Option Nat)) × Time) := []
+  /-- What is remembered of a question. -/
+  entry : Option Entry := none
   looks : Nat := 0
 
-def look (state : State) (facts : Array Fact) (replies : Array Reply) (listed : Bool) :
+def State.lull (state : State) (sources : Array Source) (entries : Array (Option Entry)) : Lull where
+  sources number := sources.getD number (.given .lost)
+  events := state.events.reverse
+  upto := (state.events.head?.map (·.id)).getD 0
+  entries id _ := (entries.getD id none)
+  spent := false
+  limit := some 1000
+
+/-- Something happens. Sizes are only told when they change. -/
+def State.happens (state : State) (event : Event) (width height : Option Fact) : State :=
+  let size := do state.sizes.lookup (← event.window)
+  let (size, sizes) := match event.window with
+    | none => (none, state.sizes)
+    | some window =>
+      -- Such an event tells nothing about the window itself.
+      if event.kind == "active_window_changed" then (size, state.sizes)
+      else
+        let (oldWidth, oldHeight) := size.getD (.lost, .lost)
+        let size := (width.getD oldWidth, height.getD oldHeight)
+        (some size, (window, size) :: state.sizes.filter (·.1 != window))
+  { state with events := { event with size } :: state.events, sizes }
+
+/-- `Engine::walk`, for a block with a single condition and an action. -/
+def State.runs (state : State) (block : Block) (event : Event) (previous : Option Nat) :
+    Except String (State × Bool) := do
+  let sources ← state.origins.toList.mapM (source event.window previous) |>.run' []
+  let lull := state.lull sources.toArray #[]
+  match ((lull.situation event.time).scene #[]).eval block.condition with
+  | .yes =>
+    let facts : List Nat := block.condition.tests.flatMap fun
+      | .one (.fact left) _ => [left]
+      | .two (.fact left) (.fact right) _ => [left, right]
+      | _ => []
+    let queries := facts.filterMap fun number =>
+      match state.origins.getD number .given with
+      | .recent _ whose _ last => some (whose.windows event.window previous, last)
+      | _ => none
+    match (queries.map (·.2)).max? with
+    | none => return (state, true)
+    | some last =>
+      let whose := queries.map (·.1)
+      let held := state.held.filterMap fun (other, time) => if other == whose then some time else none
+      return ({ state with held := (whose, event.time) :: state.held }, isFirst last held event.time)
+  | _ => return (state, false)
+
+def look (state : State) (lull : Lull) (now : Time) (ready : Array (Option Time)) (listed : Bool) :
     Array String :=
   let program := { decisions := state.decisions.toList, rules := state.rules.toList }
-  let situation : Situation := {
-    facts := fun number => facts.getD number .lost
-    ledger := fun id _ => replies.getD id .unasked
-    limit := some 1000 }
-  let nodes := situation.standings program.decisions
+  let situation := lull.situation now
   let scene := situation.after program
-  -- The question of a decision, as it was when the decision was worked out.
-  let shown (id : Nat) (it : Decision) : Option Shown :=
-    let before := situation.scene (nodes.take id)
-    if before.meets it.needs && !holds (before.strictly.try? it.branches) then
-      (before.question situation.ledger id it).shown
-    else none
-  let decisions := (program.decisions.zipIdx.map fun (it, id) =>
-    showStanding (nodes.getD id .nothing) (shown id it) (it.question.getD []))
-  let rules := program.rules.map fun it => s!"r {showTruth (scene.weigh it)}"
-  (decisions ++ rules ++ [showRuling (scene.judge program.rules listed)]).toArray
-where
-  /-- Whether a branch holds. -/
-  holds (tried : List Tried) : Bool := tried.any fun it => it.whenever matches .yes
+  -- What a clock says and how many events there are.
+  let times := state.origins.toList.zipIdx.filterMap fun (_, number) =>
+    match lull.sources number with
+    | .given _ => none
+    | _ => some (" " ++ showFact (lull.fact now number))
+  let decisions := program.decisions.zipIdx.map fun (it, id) =>
+    let before := situation.before program id
+    let shown := if before.poses it then (before.question situation.ledger id it).shown else none
+    let line := showStanding (scene.nodes id) shown (it.question.getD [])
+    let wakes := showFirst (lull.decisionWakes now before it)
+    s!"{line} until {wakes} {showTime (lull.retry now before id it)}"
+  let rules := program.rules.map fun it =>
+    s!"r {showTruth (scene.weigh it)} until {showFirst (lull.wakesOf now it.condition)}"
+  let ruling := scene.judge program.rules listed
+  -- New questions wait for a moment.
+  let settles := ruling.wants.filterMap fun id => (ready.getD id none).filter (now < ·)
+  let wakes := showFirst (lull.alarms program listed now ++ settles)
+  -- The proofs about time take this for granted, and the engine never says so.
+  let usual := if lull.Usual program now then "" else " unusual"
+  (#[s!"look {state.looks}{join times ""}"] ++ decisions ++ rules).push
+    s!"{showRuling ruling} until {wakes}{usual}"
 
 def line (state : State) (text : String) : Except String (State × Array String) := do
   let words := (text.splitOn " ").filter (· ≠ "")
@@ -226,6 +397,8 @@ def line (state : State) (text : String) : Except String (State × Array String)
   match words with
   | [] => return (state, #[])
   | "program" :: _ => return ({}, #[text])
+  | "fact" :: words =>
+    return ({ state with origins := state.origins.push (← run origin words) }, #[])
   | "check" :: words =>
     return ({ state with checks := state.checks.push (← run check words) }, #[])
   | "decision" :: words =>
@@ -234,13 +407,48 @@ def line (state : State) (text : String) : Except String (State × Array String)
   | "rule" :: words =>
     let it ← run (rule state.checks) words
     return ({ state with rules := state.rules.push it }, #[])
+  | "block" :: kind :: words =>
+    let condition ← run (condition state.checks) words
+    return ({ state with blocks := state.blocks.push { kind, condition } }, #[])
+  | "event" :: words =>
+    let read := do
+      let id ← number
+      let time ← number
+      let kind ← word
+      let window ← orNone toNumber
+      let size := do
+        match ← word with
+        | "=" => return none
+        | text => some <$> toFact text
+      let width ← size
+      let height ← size
+      return ({ id, time, kind, window, size := none : Event }, width, height, ← orNone toNumber)
+    let (event, width, height, previous) ← run read words
+    let mut state := state.happens event width height
+    let mut results := #[]
+    for block in state.blocks do
+      if block.kind == event.kind then
+        let (next, acts) ← state.runs block event previous
+        state := next
+        results := results.push s!"event {event.id} {if acts then "acts" else "rests"}"
+    return (state, results)
   | "look" :: listed :: words =>
-    let count := words.length - state.decisions.size
-    let (facts, rest) ← (times count fact).run words
-    let replies ← run (times state.decisions.size reply) rest
+    let read := do
+      let now ← number
+      let window ← number
+      let sources ← state.origins.mapM (source (some window) none)
+      return (now, sources, ← times state.decisions.size entry)
+    let (now, sources, entries) ← run read words
     let state := { state with looks := state.looks + 1 }
-    let results := look state facts.toArray replies.toArray (listed == "1")
-    return (state, #[s!"look {state.looks}"] ++ results)
+    let lull := state.lull sources (entries.map (·.1)).toArray
+    return (state, look state lull now (entries.map (·.2)).toArray (listed == "1"))
+  | "turn" :: words =>
+    let (now, later, turn) ← run (do return (← number, ← number, ← turn)) words
+    let entry := Entry.turn now state.entry turn
+    let shown := [now, later].map fun time =>
+      let (reply, again) := Entry.state false time entry
+      s!" {showReply reply} {showTime again}"
+    return ({ state with entry }, #["turn" ++ join shown ""])
   | first :: _ => throw s!"unexpected {first}"
 
 partial def loop (input output : IO.FS.Stream) (state : State) (number : Nat) : IO UInt32 := do

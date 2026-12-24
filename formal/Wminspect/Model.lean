@@ -8,14 +8,19 @@ to say the same, down to the next question to ask.
 
 Left out is what makes no difference to a result: the reasons for something being unknown,
 which are only shown, and the bookkeeping that saves the engine from doing things twice. What
-a field holds and what a comparison of two known values gives is taken as given. Conditions of
-event blocks work like those of rules but never hide a window, so blocks are left out, too.
+a field holds is taken as given, and so is what comes of comparing anything but numbers.
+Event blocks work like rules but never hide a window, so all there is of them is how a condition
+about recent events deals with bursts, in `Time.lean`.
 -/
 
 namespace Wminspect
 
-/-- Values are numbered. It does not matter what they are, only how comparisons turn out. -/
-abbrev Value := Nat
+inductive Value
+  /-- How many there are of something, or how long it has been. -/
+  | number (it : Nat)
+  /-- Anything else has a name. It does not matter what it is, only how comparisons turn out. -/
+  | other (name : Nat)
+  deriving DecidableEq, Repr, Inhabited
 
 /-- What there is to do about something that is open. -/
 inductive Step
@@ -293,10 +298,33 @@ inductive Ref
   | node (number : Nat)
   deriving DecidableEq, Repr, Inhabited
 
-/-- A comparison. `none` where a recording leaves out what would be needed to tell. -/
+/-- A comparison with something fixed. -/
+inductive Check
+  /-- With a number: what to make of less, the same, and more. -/
+  | number (op : Ordering → Bool) (limit : Nat)
+  /-- What comes of any other comparison is taken as given: `none` where a recording leaves out
+  what would be needed to tell. -/
+  | other (holds : Value → Option Bool)
+
+/-- A comparison of two things that are looked up. -/
+inductive Compare
+  | numbers (op : Ordering → Bool)
+  | others (holds : Value → Value → Option Bool)
+
 inductive Test
-  | one (left : Ref) (check : Value → Option Bool)
-  | two (left right : Ref) (check : Value → Value → Option Bool)
+  | one (left : Ref) (check : Check)
+  | two (left right : Ref) (check : Compare)
+
+/-- `compare` -/
+def Compare.holds : Compare → Value → Value → Option Bool
+  | numbers op, .number a, .number b => some (op (compare a b))
+  | numbers _, _, _ => none
+  | others holds, a, b => holds a b
+
+/-- `holds` -/
+def Check.holds : Check → Value → Option Bool
+  | number op limit, it => (Compare.numbers op).holds it (.number limit)
+  | other holds, it => holds it
 
 /-- Lists of conditions are written as nested pairs. -/
 inductive Cond
@@ -432,8 +460,9 @@ def decided (left : Ref) : Option Bool → Truth
 
 /-- `Scene::test` -/
 def test (s : Scene) : Test → Truth
-  | .one left check => s.each left fun a => decided left (check a)
-  | .two left right check => s.each left fun a => s.each right fun b => decided left (check a b)
+  | .one left check => s.each left fun a => decided left (check.holds a)
+  | .two left right check =>
+    s.each left fun a => s.each right fun b => decided left (check.holds a b)
 
 /-- `Scene::combine` -/
 def combine (s : Scene) : Cond → Truth
@@ -646,6 +675,10 @@ def scene (it : Situation) (nodes : Array Standing) : Scene :=
 def standings (it : Situation) (decisions : List Decision) : Array Standing :=
   decisions.foldl (init := #[]) fun nodes decision =>
     nodes.push ((it.scene nodes).decide it.ledger nodes.size decision)
+
+/-- The scene in which a decision is worked out: with the ones before it. -/
+def before (it : Situation) (program : Program) (node : Nat) : Scene :=
+  it.scene (it.standings (program.decisions.take node))
 
 /-- The situation with all decisions of a program. -/
 def after (it : Situation) (program : Program) : Scene :=

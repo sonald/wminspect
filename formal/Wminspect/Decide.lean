@@ -245,10 +245,6 @@ end Scene.Sound
 
 namespace Situation
 
-/-- The scene in which a decision is worked out: with the ones before it. -/
-def before (it : Situation) (program : Program) (node : Nat) : Scene :=
-  it.scene (it.standings (program.decisions.take node))
-
 theorem standings_fold (it : Situation) (decisions : List Decision) : it.standings decisions =
     fold (fun nodes decision => (it.scene nodes).decide it.ledger nodes.size decision) decisions := rfl
 
