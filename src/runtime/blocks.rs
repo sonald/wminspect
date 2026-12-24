@@ -57,7 +57,7 @@ impl Run {
         self.standings().filter_map(|standing| standing.retry).min()
     }
 
-    fn scene<'a>(&'a self, engine: &'a Engine) -> Scene<'a> {
+    pub(super) fn scene<'a>(&'a self, engine: &'a Engine) -> Scene<'a> {
         Scene {
             clock: engine.now,
             window: self.window,
@@ -116,26 +116,31 @@ impl Engine {
             if block.event != event.kind {
                 continue;
             }
-            let window = event.window.and_then(|key| self.windows.get(&key));
             self.last_run += 1;
-            let run = Run {
-                id: self.last_run,
-                block: number,
-                event: event.clone(),
-                at: event.at,
-                window: event.window,
-                facts: window.map(|w| w.facts.clone()).unwrap_or_default(),
-                times: window.map(|w| w.times).unwrap_or_default(),
-                previous: self.previous().cloned(),
-                session: self.session.clone(),
-                context: self.context.clone(),
-                nodes: vec![Standing::default(); program.nodes.len()],
-                lets: vec![Standing::default(); block.lets.len()],
-                done: BTreeSet::new(),
-                bursts: BTreeMap::new(),
-                due: true,
-            };
+            let run = self.run(self.last_run, number, event);
             self.runs.insert(run.id, run);
+        }
+    }
+
+    /// A block that is about to work on the latest event.
+    pub(super) fn run(&self, id: u64, block: usize, event: &Arc<WindowEvent>) -> Run {
+        let window = event.window.and_then(|key| self.windows.get(&key));
+        Run {
+            id,
+            block,
+            event: event.clone(),
+            at: event.at,
+            window: event.window,
+            facts: window.map(|w| w.facts.clone()).unwrap_or_default(),
+            times: window.map(|w| w.times).unwrap_or_default(),
+            previous: self.previous().cloned(),
+            session: self.session.clone(),
+            context: self.context.clone(),
+            nodes: vec![Standing::default(); self.program.nodes.len()],
+            lets: vec![Standing::default(); self.program.blocks[block].lets.len()],
+            done: BTreeSet::new(),
+            bursts: BTreeMap::new(),
+            due: true,
         }
     }
 

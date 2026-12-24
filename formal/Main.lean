@@ -341,10 +341,11 @@ def State.happens (state : State) (event : Event) (width height : Option Fact) :
 
 /-- `Engine::walk`, for a block with a single condition and an action. -/
 def State.runs (state : State) (block : Block) (event : Event) (previous : Option Nat) :
-    Except String (State × Bool) := do
+    Except String (State × Truth × Bool) := do
   let sources ← state.origins.toList.mapM (source event.window previous) |>.run' []
   let lull := state.lull sources.toArray #[]
-  match ((lull.situation event.time).scene #[]).eval block.condition with
+  let truth := ((lull.situation event.time).scene #[]).eval block.condition
+  match truth with
   | .yes =>
     let facts : List Nat := block.condition.tests.flatMap fun
       | .one (.fact left) _ => [left]
@@ -355,12 +356,13 @@ def State.runs (state : State) (block : Block) (event : Event) (previous : Optio
       | .recent _ whose _ last => some (whose.windows event.window previous, last)
       | _ => none
     match (queries.map (·.2)).max? with
-    | none => return (state, true)
+    | none => return (state, truth, true)
     | some last =>
       let whose := queries.map (·.1)
       let held := state.held.filterMap fun (other, time) => if other == whose then some time else none
-      return ({ state with held := (whose, event.time) :: state.held }, isFirst last held event.time)
-  | _ => return (state, false)
+      let state := { state with held := (whose, event.time) :: state.held }
+      return (state, truth, isFirst last held event.time)
+  | _ => return (state, truth, false)
 
 def look (state : State) (lull : Lull) (now : Time) (ready : Array (Option Time)) (listed : Bool) :
     Array String :=
@@ -428,9 +430,10 @@ def line (state : State) (text : String) : Except String (State × Array String)
     let mut results := #[]
     for block in state.blocks do
       if block.kind == event.kind then
-        let (next, acts) ← state.runs block event previous
+        let (next, truth, acts) ← state.runs block event previous
         state := next
-        results := results.push s!"event {event.id} {if acts then "acts" else "rests"}"
+        let word := if acts then "acts" else "rests"
+        results := results.push s!"event {event.id} {showTruth truth} {word}"
     return (state, results)
   | "look" :: listed :: words =>
     let read := do

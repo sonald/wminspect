@@ -628,7 +628,8 @@ fn event_of(input: &Input) -> Option<&WindowEvent> {
     }
 }
 
-/// A block with a condition about recent events, and for which of the events it acts.
+/// A block with a condition about recent events, what becomes of it whenever its event happens,
+/// and for which of the events it acts.
 fn block_case(out: &mut Out, seed: u64) {
     let mut random = Random(seed);
     let on = random.one(&["configure", "title_changed", "active_window_changed"]);
@@ -654,9 +655,12 @@ fn block_case(out: &mut Out, seed: u64) {
     let program = compile(&format!(
         "version 2; on {on} {{ when {condition} {{ highlight(window); }} }}"
     ));
+    let [CompiledStmt::When { condition, .. }] = &program.blocks[0].body[..] else {
+        unreachable!("the block has a single condition");
+    };
     let mut sheet = Sheet::new(&program, &Config::default());
     let mut engine = Engine::new(program.clone(), Config::default());
-    // Sees one event at a time, to tell which window was active before.
+    // Sees one event at a time, to tell how things stood when it happened.
     let mut witness = Engine::new(program.clone(), Config::default());
     let mut world = World::default();
     let mut now = 0;
@@ -667,21 +671,26 @@ fn block_case(out: &mut Out, seed: u64) {
             now += random.below(120) * MILLISECOND;
             inputs.push(world.next(&mut random, now));
         }
-        now += random.below(120) * MILLISECOND;
-        let effects = engine.step(now, inputs.clone());
+        // Reading what a window looks like takes a while. What happens meanwhile is handed
+        // over later, but has its own time.
+        let then = now + random.below(120) * MILLISECOND;
+        let effects = engine.step(then, inputs.clone());
         let acts = |id: EventId| {
             let is_this = |effect: &Effect| matches!(effect, Effect::Act(it) if it.event == id);
             effects.iter().any(is_this)
         };
         for input in inputs {
-            witness.step(now, vec![input.clone()]);
+            witness.step(then, vec![input.clone()]);
             let Some(event) = event_of(&input) else {
                 continue;
             };
             sheet.event(event, witness.previous().map(|(key, _)| *key));
             if event.kind.name() == on {
-                let word = if acts(event.id) { "acts" } else { "rests" };
-                writeln!(sheet.results, "event {} {word}", event.id).unwrap();
+                let run = witness.run(0, 0, &Arc::new(event.clone()));
+                let truth = run.scene(&witness).eval(condition, &mut Reads::default());
+                let (id, truth) = (event.id, truth_as_text(&truth));
+                let word = if acts(id) { "acts" } else { "rests" };
+                writeln!(sheet.results, "event {id} {truth} {word}").unwrap();
             }
         }
     }

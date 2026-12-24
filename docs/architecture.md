@@ -86,9 +86,10 @@ Whatever the rules are, the following holds. The tests in `runtime/laws` try it 
 What the rules mean is also written down in Lean 4, in `formal/`, function by function as the engine works it out. This much is proven about that model, for all rules, windows and answers:
 
 - A window that a filter hides does not meet it, whatever the missing facts are and whatever the answers should have been that nothing backs. Only a filter with `on_unknown hide` goes further, as it says. A window that is shown without a mark meets every filter, and one is only pinned, highlighted or taken as evidence if the condition for that holds.
-- What is certain is never taken back by later answers. Once there is nothing to ask and nothing to wait for, they change nothing at all.
+- As long as the facts stay the same, what is certain is never taken back by later answers. Once there is nothing to ask and nothing to wait for, they change nothing at all.
 - As long as nothing happens, nothing changes before the moment at which the engine has said it will look again, although clocks go on and events do not count any more.
-- A condition about recent events acts once per burst: never for two events that are closer together than the time it looks back, and for at least one of those that follow each other within that time. A question is put four times at most.
+- A condition about recent events acts once per burst: never for two events that are closer together than the time it looks back, and for at least one of those that follow each other within that time.
+- A question is put four times at most, unless it is cancelled because nobody wants to know any more, and somebody does later.
 
 `formal/compare.sh` ties the engine to the model. Both work out the same random cases and have to agree word for word, down to the next question to ask and the next moment to look again. CI checks the proofs and runs this comparison and the laws with thousands of programs.
 
@@ -96,7 +97,9 @@ The proofs do not cover everything:
 
 - That the engine does what the model says is tested, not proven.
 - What a field holds is taken as given, and so is what comes of comparing anything but numbers.
-- That later answers change nothing is only proven for conditions with up to 1000 combinations of values, as long as the facts stay the same, and not for a question that has failed and is put again: what has been settled without its answer may come out differently with it.
+- What is said about later answers is only proven for conditions with up to 1000 combinations of values. That they change nothing in the end is not proven for a question that has failed and is put again: what has been settled without its answer may come out differently with it.
+- That nothing changes before the engine looks again is proven for rules that compare what can be compared and pass neither clocks nor numbers of events on to a question. The checker lets no others through. That is not proven either, but looked at in each of the random cases.
+- The model remembers every event, the engine 50,000 at most. What becomes of numbers and questions about events that had to be dropped is only covered by tests.
 - Of event blocks there is only how a condition about recent events deals with bursts.
 - The laws 3 and 8 are only tested.
 
