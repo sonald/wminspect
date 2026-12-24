@@ -33,19 +33,21 @@ impl Possible {
         }
     }
 
-    /// What a comparison comes to that comes to `check` for each single value.
-    pub fn test(&self, check: impl FnMut(&Value) -> Truth) -> Truth {
-        self.test_from(0, check)
+    /// What something comes to that comes to `check` in each single case: with one of the
+    /// values, or with any value for the reason given.
+    pub fn cases(&self, check: impl FnMut(Result<&Value, &Why>) -> Truth) -> Truth {
+        self.cases_from(0, check)
     }
 
-    fn test_from(&self, first: usize, mut check: impl FnMut(&Value) -> Truth) -> Truth {
-        let end = match &self.end {
-            Ok(value) => check(value),
-            Err(why) => Truth::open(Next::of(why)),
-        };
+    fn cases_from(
+        &self,
+        first: usize,
+        mut check: impl FnMut(Result<&Value, &Why>) -> Truth,
+    ) -> Truth {
+        let end = check(self.end.as_ref());
         let branches = self.branches[first..].iter().rev();
         branches.fold(end, |rest, branch| {
-            Truth::choose(&branch.when, check(&branch.value), rest)
+            Truth::choose(&branch.when, check(Ok(&branch.value)), rest)
         })
     }
 
@@ -61,7 +63,9 @@ impl Possible {
         let lost = self.branches.iter().find_map(|branch| branch.when.lost());
         Err(match (lost, &self.end) {
             (Some(reason), _) => Why::Missing(reason.clone()),
-            (None, Err(why @ (Why::Missing(_) | Why::Failed(_)))) => why.clone(),
+            (None, Err(why)) if self.branches.is_empty() => why.clone(),
+            // Whether its question has been put makes no difference here, and must not make
+            // one to the questions that pass this on.
             (None, _) => Why::Missing(Reason::Ambiguous(self.list())),
         })
     }
@@ -75,8 +79,11 @@ impl Possible {
         let branches = self.branches.iter().enumerate().rev();
         branches.fold(end, |rest, (position, branch)| {
             // As long as this value is possible, the rest has to come to the same.
-            let is_same = |value: &Value| Truth::known(*value == branch.value);
-            let same = match self.test_from(position + 1, is_same) {
+            let is_same = |case: Result<&Value, &Why>| match case {
+                Ok(value) => Truth::known(*value == branch.value),
+                Err(why) => Truth::open(Next::of(why)),
+            };
+            let same = match self.cases_from(position + 1, is_same) {
                 Truth::True => Next::Done,
                 Truth::False => Next::Stuck,
                 Truth::Unknown(unknown) => unknown.to_hold,
@@ -143,7 +150,10 @@ mod tests {
     }
 
     fn is(possible: &Possible, name: &str) -> Truth {
-        possible.test(|value| Truth::known(*value == sym(name)))
+        possible.cases(|case| match case {
+            Ok(value) => Truth::known(*value == sym(name)),
+            Err(why) => Truth::open(Next::of(why)),
+        })
     }
 
     #[test]
@@ -197,8 +207,13 @@ mod tests {
     #[test]
     fn the_reason_is_the_one_that_matters_most() {
         let failed = Why::Missing(Reason::Abstained);
-        let none = possible(&[("dialog", unreadable())], Err(failed.clone()));
-        assert_eq!(none.single(), Err(failed));
+        assert_eq!(
+            Possible::only(Err(failed.clone())).single(),
+            Err(failed.clone())
+        );
+        let two = possible(&[("dialog", unreadable())], Err(failed));
+        let ambiguous = Reason::Ambiguous("dialog or something else".into());
+        assert_eq!(two.single(), Err(Why::Missing(ambiguous)));
         let lost = Why::Missing(Reason::Redacted);
         let gap = possible(&[("dialog", lost.clone())], Ok(sym("work")));
         assert_eq!(gap.single(), Err(lost));

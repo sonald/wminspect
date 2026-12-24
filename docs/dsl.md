@@ -525,7 +525,9 @@ decision kind: Kind {
 rule only_work { match kind=work; action filter; }
 ```
 
-A comparison with a decision holds if it holds for every possible value, fails if it fails for every one, and is unknown otherwise. Until the question here has an answer, `kind` is `work` or `other`, so an ordinary window stays and is marked. `--explain` tells which branches may still hold and why:
+A comparison with a decision holds if it holds for every possible value, fails if it fails for every one, and is unknown otherwise. So does a condition that names a decision more than once: `any(kind=work, kind=other)` holds for an ordinary window here whatever `at_work` is.
+
+Until the question has an answer, `kind` is `work` or `other`, so an ordinary window stays and is marked. `--explain` tells which branches may still hold and why, and in a line `otherwise ...` what keeps a question after them from having an answer:
 
 ```
 at_work                failed: timeout  request 1, mock/test, asking again in 2s
@@ -563,7 +565,7 @@ on destroy {
 - The events are `create`, `map`, `unmap`, `configure`, `title_changed`, `property_changed`, `active_window_changed` and `destroy`.
 - `window` is the window the event is about. `last_snapshot` is the same in `on destroy`; `current` and `previous` are the two windows in `on active_window_changed`. As inputs they stand for the title, class, type, state, size and application; `current.title` names a single field.
 - `lifetime` is known when the creation was observed.
-- `events.last(2s)` are the events of the last two seconds, of all windows. `.of(window)` and `.kind(configure)` select, and `.count()`, `.distinct_sizes()` and `.size_reversals()` give numbers to compare. Rules outside of blocks can use `events.of(window)` too.
+- `events.last(2s)` are the events of the last two seconds, of all windows. `.of(window)` and `.kind(configure)` select, and `.count()`, `.distinct_sizes()` and `.size_reversals()` give numbers to compare. The last two are unknown if the size after one of the events could not be read. Rules outside of blocks can use `events.of(window)` too.
 - A `when` on such numbers acts once per burst, not once per event.
 
 ### Built-in Sheets
@@ -600,7 +602,9 @@ Definitions that several sheets share word for word count once, so presets can b
 | `--trust-answers` | Take answers and scores as they are, whatever is known about the model |
 | `--deadline TIME` | How long a single query waits, 10 seconds by default |
 
-Any model can be wrong and sure of it. A wrong mark does little harm, but nobody misses a window that is not there. So an answer can always pin and highlight, but a filter only drops a window because of facts, or because of a model with a record of enough right answers to this very question. Without one the window stays and is marked, for example `[undecided ordinary: role unproven(overlay)]`; a rule with `on_unknown hide` drops it. The answers of a script count as your own.
+Any model can be wrong and sure of it. A wrong mark does little harm, but nobody misses a window that is not there. So an answer can always pin and highlight, but a filter only drops a window because of facts, or because of a model with a record of enough right answers to this very question. Without one the window stays and is marked, for example `[undecided ordinary: role unproven(overlay)]`; a rule with `on_unknown hide` drops it. An answer to a question that passes on such an answer is no better, however good the model is at it. The answers of a script count as your own.
+
+The rules alone say what is asked. A record only says what an answer is good for, so a question without one is put all the same.
 
 The numbers of two models do not mean the same, and those of one model change when it is trained again. A record therefore says what they turned out to mean. A score stands for the score people gave, so `distraction>0.5` is the same rule whoever answers; without a record it stays unknown. A confidence is the model's own word for how likely it is right, and `--min-confidence` corrects it only as far as the cases contradict it: a few answers change nothing, many can show that a model is right more or less often than it says. `--explain` shows both numbers, as in `score 0.51 taken for 0.67`. Scores never hide a window. Where a question can be put in words, as in `purpose=entertainment`, prefer that to a score.
 

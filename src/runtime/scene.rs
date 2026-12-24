@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::history::{History, Reach};
 use super::ledger::{Key, Ledger, Question};
-use super::logic::{Cause, Truth, Why};
+use super::logic::{Cause, Next, Truth, Why};
 use super::possible::{Candidate, Possible};
 use super::*;
 use crate::core::facts::{FieldId, FieldSet, FieldType, Observation, Redaction, Scope};
@@ -20,6 +20,8 @@ use crate::dsl::v2::check::{
 const MAX_TEXT: usize = 400;
 /// Most events a question passes on, the latest ones.
 const MAX_EVENT_LINES: usize = 40;
+/// Combinations of values that one condition is looked at for, at most.
+const MAX_CASES: usize = 1000;
 
 /// When a window began, appeared and ended, as far as that was seen.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -79,12 +81,18 @@ pub struct Standing {
     /// Its value, or why there is not a single one.
     pub result: Result<Value, Why>,
     pub reads: Reads,
-    /// When a failed question may be put again.
-    pub retry: Option<Micros>,
     /// Where the end comes from: the branch that holds, or the answer.
     pub via: Via,
-    /// Its question, unless a branch holds. Its inputs have to be settled first.
+    /// Its question, unless a branch holds beyond doubt. Its inputs have to be settled first.
     pub question: Option<Question>,
+    /// The answer to that, or why there is none.
+    pub answer: Result<Value, Why>,
+    /// Whether that counts when it comes to hiding windows.
+    pub backed: bool,
+    /// Whether it would be the same question without the answers that nothing backs.
+    pub firm: bool,
+    /// When a failed question may be put again.
+    pub retry: Option<Micros>,
     /// Branches that are about something the window does not have, counted from 1.
     pub skipped: Vec<(usize, Vec<Cause>)>,
     /// Counts the different questions it has had.
@@ -104,9 +112,12 @@ impl Default for Standing {
             strict: None,
             result: Err(nothing),
             reads: Reads::default(),
-            retry: None,
             via: Via::Rule,
             question: None,
+            answer: Err(Why::Missing(Reason::NoBranch)),
+            backed: true,
+            firm: true,
+            retry: None,
             skipped: Vec::new(),
             revision: 0,
             since: 0,
@@ -124,10 +135,14 @@ impl Standing {
         self.question.as_ref().map(|question| &question.key)
     }
 
+    pub fn is_by_branch(&self) -> bool {
+        matches!(self.via, Via::Branch(_))
+    }
+
     /// Why its own question has no answer, if it has one to put.
     pub fn unanswered(&self) -> Option<&Why> {
         self.question.as_ref()?;
-        self.possible.end.as_ref().err()
+        self.answer.as_ref().err()
     }
 
     /// Its question, if that can be put but has not been.
@@ -140,6 +155,19 @@ impl Standing {
         self.possible = Possible { branches, end };
         self.result = self.possible.single();
     }
+
+    /// Whether a question that passes this on would be another one without the answers that
+    /// nothing backs. As long as it is open there is no telling.
+    fn is_doubtful(&self) -> bool {
+        use Reason::Ambiguous;
+        use Why::{Idle, Missing, Pending};
+        let strict = self.strict.as_ref().map(Possible::single);
+        match (&self.result, strict) {
+            (_, None) | (Err(Idle(_) | Pending(_)), _) => false,
+            (Err(Missing(Ambiguous(_))), Some(Err(Missing(Ambiguous(_))))) => false,
+            (result, Some(strict)) => *result != strict,
+        }
+    }
 }
 
 /// The inputs of a question as the provider may see them.
@@ -149,8 +177,10 @@ struct Inputs {
     any: bool,
     /// Whether something was kept back.
     withheld: bool,
-    /// Whether they stand on more than answers that nothing backs.
-    backed: bool,
+    /// Whether they would be the same without the answers that nothing backs.
+    firm: bool,
+    /// What has to be settled before the question can be put.
+    open: Option<Why>,
 }
 
 #[derive(Clone, Copy)]
@@ -168,8 +198,22 @@ pub struct Scene<'a> {
     pub lets: &'a [Standing],
     pub history: &'a History,
     pub reach: Reach,
+    pub reading: Reading<'a>,
+}
+
+/// How to take what is not certain.
+#[derive(Clone, Copy, Default)]
+pub struct Reading<'a> {
     /// Leave out answers that nothing backs.
-    pub strict: bool,
+    strict: bool,
+    assumed: Option<&'a Assumed<'a>>,
+}
+
+/// A decision taken to have one of its values, or any for some reason.
+struct Assumed<'a> {
+    node: NodeId,
+    case: Result<&'a Value, &'a Why>,
+    also: Option<&'a Assumed<'a>>,
 }
 
 impl Scene<'_> {
@@ -220,7 +264,7 @@ impl Scene<'_> {
                 let window = self.window_of(query);
                 let (number, expires) = self.history.measure(*measure, query, window, self.reach);
                 reads.wake_at(expires);
-                Ok(Value::Int(number))
+                number.map(Value::Int).map_err(Why::Missing)
             }
         }
     }
@@ -260,14 +304,31 @@ impl Scene<'_> {
                 Err(why) => Truth::unknown(what.clone(), why),
             };
         };
-        let strict = standing.strict.as_ref().filter(|_| self.strict);
+        let mut check = |case: Result<&Value, &Why>| match case {
+            Ok(value) => check(value, reads),
+            Err(why) => Truth::open(Next::of(why)),
+        };
+        let mut assumed = std::iter::successors(self.reading.assumed, |it| it.also);
+        match assumed.find(|it| *what == Ref::Node(it.node)) {
+            Some(assumed) => check(assumed.case),
+            None => self.cases(what, standing, check),
+        }
+    }
+
+    /// What something comes to that comes to `check` in each case this can still turn out.
+    fn cases(
+        &self,
+        what: &Ref,
+        standing: &Standing,
+        mut check: impl FnMut(Result<&Value, &Why>) -> Truth,
+    ) -> Truth {
+        let strict = standing.strict.as_ref().filter(|_| self.reading.strict);
         let why = match (&standing.result, strict) {
-            (Ok(value), None) => return check(value, reads),
+            (Ok(value), None) => return check(Ok(value)),
             (Ok(value), Some(_)) => unproven(value),
             (Err(why), _) => why.clone(),
         };
-        let possible = strict.unwrap_or(&standing.possible);
-        match possible.test(|value| check(value, reads)) {
+        match strict.unwrap_or(&standing.possible).cases(check) {
             Truth::Unknown(mut unknown) => {
                 let what = what.clone();
                 unknown.causes.insert(0, Cause { what, why });
@@ -286,18 +347,77 @@ impl Scene<'_> {
 
     /// Evaluate a condition without asking anything.
     pub fn eval(&self, cond: &Cond, reads: &mut Reads) -> Truth {
+        match self.combine(cond, reads) {
+            Truth::Unknown(unknown) => {
+                let nodes = self.named_twice(cond, &unknown.causes);
+                match nodes.is_empty() {
+                    true => Truth::Unknown(unknown),
+                    false => self.case_by_case(cond, &nodes, reads),
+                }
+            }
+            known => known,
+        }
+    }
+
+    /// Decisions with several possible values that a condition names more than once. Each
+    /// comparison by itself may go either way while all of them together cannot: if `k` is
+    /// one of `a` and `b`, then `any(k=a, k=b)` holds.
+    fn named_twice(&self, cond: &Cond, causes: &[Cause]) -> Vec<NodeId> {
+        let several = |what: &Ref| match what {
+            Ref::Node(id) => {
+                let strict = self.nodes[*id].strict.as_ref();
+                let strict = strict.filter(|_| self.reading.strict);
+                let possible = strict.unwrap_or(&self.nodes[*id].possible);
+                Some((*id, possible.branches.len() + 1)).filter(|(_, cases)| *cases > 1)
+            }
+            _ => None,
+        };
+        let (mut nodes, mut total) = (Vec::new(), 1usize);
+        if causes.iter().any(|cause| several(&cause.what).is_some()) {
+            let mut seen = BTreeSet::new();
+            let sides = cond.tests().into_iter().flat_map(Test::sides);
+            for (node, cases) in sides.filter_map(several) {
+                if !seen.insert(node) && !nodes.contains(&node) {
+                    nodes.push(node);
+                    total = total.saturating_mul(cases);
+                }
+            }
+        }
+        if total > MAX_CASES {
+            nodes.clear();
+        }
+        nodes
+    }
+
+    /// The same condition for every combination of what these decisions can be.
+    fn case_by_case(&self, cond: &Cond, nodes: &[NodeId], reads: &mut Reads) -> Truth {
+        let Some((&node, rest)) = nodes.split_first() else {
+            return self.combine(cond, reads);
+        };
+        self.cases(&Ref::Node(node), &self.nodes[node], |case| {
+            let assumed = Assumed {
+                node,
+                case,
+                also: self.reading.assumed,
+            };
+            let reading = Reading {
+                assumed: Some(&assumed),
+                ..self.reading
+            };
+            Scene { reading, ..*self }.case_by_case(cond, rest, reads)
+        })
+    }
+
+    fn combine(&self, cond: &Cond, reads: &mut Reads) -> Truth {
         // Everything is read, even behind a false part: a later change there may matter
         // for the explanation, and the cost is a few comparisons.
+        let mut all = |items: &[Cond]| -> Vec<Truth> {
+            items.iter().map(|item| self.combine(item, reads)).collect()
+        };
         match cond {
-            Cond::All(items) => {
-                let items: Vec<_> = items.iter().map(|item| self.eval(item, reads)).collect();
-                Truth::all(items)
-            }
-            Cond::Any(items) => {
-                let items: Vec<_> = items.iter().map(|item| self.eval(item, reads)).collect();
-                Truth::any(items)
-            }
-            Cond::Not(item) => self.eval(item, reads).negate(),
+            Cond::All(items) => Truth::all(all(items)),
+            Cond::Any(items) => Truth::any(all(items)),
+            Cond::Not(item) => self.combine(item, reads).negate(),
             Cond::Test(test) => self.test(test, reads),
         }
     }
@@ -364,10 +484,11 @@ impl Scene<'_> {
     }
 
     fn strictly(&self) -> Self {
-        Scene {
+        let reading = Reading {
             strict: true,
-            ..*self
-        }
+            ..self.reading
+        };
+        Scene { reading, ..*self }
     }
 
     /// Work out one decision. The ones it uses must be up to date.
@@ -381,36 +502,52 @@ impl Scene<'_> {
             }
         }
         let (branches, held) = self.branches(node, &mut result.reads, &mut result.skipped);
-        let by_branch = held.is_some();
-        let (end, backed) = match (held, &node.otherwise) {
+        let end = match (held, &node.otherwise) {
             (Some((number, value)), _) => {
                 result.via = Via::Branch(number);
-                (Ok(value), true)
+                Ok(value)
             }
-            (None, Some(query)) => self.pose(query, Some(id), ledger, &mut result),
-            (None, None) => (Err(Why::Missing(Reason::NoBranch)), true),
+            (None, query) => {
+                if let Some(query) = query {
+                    self.pose(query, Some(id), ledger, &mut result);
+                }
+                result.answer.clone()
+            }
         };
         result.settle(branches, end);
+        result
+    }
+
+    /// Work out what a decision can come to without the answers that nothing backs. That is
+    /// the same once more, only that less is known.
+    pub fn doubt(&self, node: &Node, id: NodeId, ledger: &Ledger, result: &mut Standing) {
         let mut nodes = result.reads.nodes.iter();
-        if backed && nodes.all(|id| self.nodes[*id].strict.is_none()) {
-            return result;
+        if result.backed && nodes.all(|id| self.nodes[*id].strict.is_none()) {
+            return;
         }
-        let mut reads = Reads::default();
-        let strictly = self.strictly();
-        let (branches, held) = strictly.branches(node, &mut reads, &mut Vec::new());
-        let end = match (held, &result.possible.end) {
-            (Some((_, value)), _) => Ok(value),
-            // Nobody has put the question that comes after the branch.
-            (None, Ok(value)) if by_branch || !backed => Err(unproven(value)),
-            (None, end) => end.clone(),
-        };
         // None of this becomes part of a question.
-        reads.groups.clear();
-        result.reads.include(&reads);
+        let groups = result.reads.groups.clone();
+        let strictly = self.strictly();
+        let (branches, held) = strictly.branches(node, &mut result.reads, &mut Vec::new());
+        if let (None, Some(query), Via::Branch(_)) = (&held, &node.otherwise, &result.via) {
+            // Such an answer led to the branch, so what comes after it may matter as well.
+            let via = result.via.clone();
+            self.pose(query, Some(id), ledger, result);
+            result.via = via;
+        }
+        result.reads.groups = groups;
+        let end = match (held, &result.answer) {
+            (Some((_, value)), _) => Ok(value),
+            (None, Ok(value)) if !result.backed => Err(unproven(value)),
+            // To another question there might have been an answer.
+            (None, Err(Why::Missing(_) | Why::Failed(_))) if !result.firm => {
+                Err(Why::Missing(Reason::Upstream("unproven".into())))
+            }
+            (None, answer) => answer.clone(),
+        };
         let strict = Possible { branches, end };
         let same = strict == result.possible || strict.single().is_ok();
         result.strict = (!same).then_some(strict);
-        result
     }
 
     /// The branches that may hold, down to the first one that does.
@@ -440,46 +577,39 @@ impl Scene<'_> {
     /// A question that no branch comes before.
     pub fn ask(&self, query: &Arc<CompiledQuery>, ledger: &Ledger) -> Standing {
         let mut result = Standing::default();
-        let (answer, _) = self.pose(query, None, ledger, &mut result);
-        result.settle(Vec::new(), answer);
+        self.pose(query, None, ledger, &mut result);
+        result.settle(Vec::new(), result.answer.clone());
         result
     }
 
-    /// Put a question together and look up where it stands. Tells the answer, or why there
-    /// is none, and whether the answer is backed.
+    /// Put a question together and look up where it stands.
     fn pose(
         &self,
         query: &Arc<CompiledQuery>,
         id: Option<NodeId>,
         ledger: &Ledger,
         result: &mut Standing,
-    ) -> (Result<Value, Why>, bool) {
-        let unknown = |reason| (Err(Why::Missing(reason)), true);
+    ) {
         let model = ledger.model();
-        let inputs = match self.project(query, model, &mut result.reads) {
-            Ok(inputs) => inputs,
-            // Without a model there is nothing to wait for.
-            Err(_) if model.is_none() => return unknown(Reason::ModelDisabled),
-            Err(why) => return (Err(why), true),
-        };
-        // Still tell a question without a basis from one without a model.
-        if !inputs.any {
-            return unknown(if inputs.withheld {
-                Reason::NotAuthorized
-            } else {
-                Reason::NoEvidence
-            });
-        }
-        let Some(model) = model else {
-            return unknown(Reason::ModelDisabled);
-        };
-        let question = Question::new(query, inputs.shown, model);
-        let (state, retry) = ledger.state(&question.key, self.clock);
-        let backed = inputs.backed && ledger.is_proven(&question.key);
-        result.via = ledger.via(&question.key, None);
-        result.retry = retry;
-        result.question = Some(question);
-        (state.result(id.into_iter().collect()), backed)
+        let inputs = self.project(query, model, &mut result.reads);
+        result.answer = Err(match (model, inputs.open) {
+            (Some(_), Some(why)) => why,
+            // Still tell a question without a basis from one without a model.
+            (_, None) if !inputs.any && inputs.withheld => Why::Missing(Reason::NotAuthorized),
+            (_, None) if !inputs.any => Why::Missing(Reason::NoEvidence),
+            (None, _) => Why::Missing(Reason::ModelDisabled),
+            (Some(model), None) => {
+                let question = Question::new(query, inputs.shown, model);
+                let (state, retry) = ledger.state(&question.key, self.clock);
+                result.backed = inputs.firm && ledger.is_proven(&question.key);
+                result.firm = inputs.firm;
+                result.via = ledger.via(&question.key, None);
+                result.retry = retry;
+                result.answer = state.result(id.into_iter().collect());
+                result.question = Some(question);
+                return;
+            }
+        });
     }
 
     fn satisfied(&self, need: &Need, reads: &mut Reads) -> bool {
@@ -495,13 +625,13 @@ impl Scene<'_> {
         }
     }
 
-    /// The inputs of a question, or why it cannot be put together yet.
+    /// The inputs of a question, as far as they are settled.
     fn project(
         &self,
         query: &CompiledQuery,
         model: Option<&ModelPolicy>,
         reads: &mut Reads,
-    ) -> Result<Inputs, Why> {
+    ) -> Inputs {
         let allowed = |groups: &BTreeSet<Sensitivity>| {
             model.is_none_or(|model| groups.is_subset(&model.allowed))
         };
@@ -509,7 +639,8 @@ impl Scene<'_> {
             shown: Vec::new(),
             any: false,
             withheld: false,
-            backed: true,
+            firm: true,
+            open: None,
         };
         let (mut waiting, mut wants) = (None, Vec::new());
         for input in &query.inputs {
@@ -518,7 +649,10 @@ impl Scene<'_> {
                     let mut own = Reads::default();
                     let result = self.read(what, &mut own);
                     let permitted = allowed(&own.groups);
-                    if !permitted {
+                    if permitted {
+                        let mut nodes = own.nodes.iter();
+                        inputs.firm &= !nodes.any(|id| self.nodes[*id].is_doubtful());
+                    } else {
                         // The answer cannot give away what the question did not contain.
                         own.groups.clear();
                     }
@@ -539,7 +673,6 @@ impl Scene<'_> {
                         }
                         Ok(value) => {
                             inputs.any = true;
-                            inputs.backed &= !self.is_doubtful(what);
                             Fact::Known(shorten(value))
                         }
                         // The question stays the same whatever it can still be.
@@ -575,15 +708,16 @@ impl Scene<'_> {
             });
         }
         // All inputs are needed, so everything that is missing is asked at once.
-        if !wants.is_empty() {
-            return Err(Why::Idle(wants));
-        }
-        waiting.map_or(Ok(inputs), |request| Err(Why::Pending(request)))
+        inputs.open = match wants.is_empty() {
+            false => Some(Why::Idle(wants)),
+            true => waiting.map(Why::Pending),
+        };
+        inputs
     }
 
-    /// Whether a decision has its value only by an answer that nothing backs.
-    fn is_doubtful(&self, what: &Ref) -> bool {
-        matches!(what, Ref::Node(id) if self.nodes[*id].strict.is_some())
+    /// Whether any decision would be another one without the answers that nothing backs.
+    pub fn is_doubtful(&self) -> bool {
+        self.nodes.iter().any(|node| node.strict.is_some())
     }
 
     fn event_lines(&self, query: &EventQuery, titles: bool) -> Vec<EventLine> {
@@ -621,9 +755,10 @@ impl Scene<'_> {
                 },
                 title: past.title.clone().filter(|_| titles).map(shorten),
                 app: past.app.clone(),
-                size: past
-                    .size
-                    .filter(|_| past.event.kind == EventKind::Configure),
+                size: match (&past.size, past.event.kind) {
+                    (Ok(size), EventKind::Configure) => *size,
+                    _ => None,
+                },
             })
             .collect();
         let extra = lines.len().saturating_sub(MAX_EVENT_LINES);

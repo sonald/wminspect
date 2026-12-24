@@ -1,0 +1,726 @@
+//! What has to hold of every program, tried with random ones and with every state of a
+//! built-in sheet. The engine is only ever compared with itself: with what it says once more
+//! is known, once everything has been asked, or once somebody else has answered.
+
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use super::engine::{Engine, weigh};
+use super::ledger::{Ledger, Question};
+use super::logic::Truth;
+use super::random::{self, Random, Shape, World};
+use super::scene::Reads;
+use super::*;
+use crate::core::facts::*;
+use crate::dsl::v2::check::{Compiled, CompiledAction, CompiledQuery, CompiledRule};
+
+/// What there is to see of a window.
+#[derive(Debug, Clone, PartialEq)]
+enum Look {
+    Hidden,
+    Listed {
+        /// Not marked as undecided.
+        certain: bool,
+        pinned: bool,
+        highlighted: bool,
+    },
+}
+
+const UNDECIDED: Look = Look::Listed {
+    certain: false,
+    pinned: false,
+    highlighted: false,
+};
+
+/// An engine, and somebody who answers its questions at once.
+struct Desk<'a> {
+    engine: Engine,
+    answer: Box<dyn Fn(&Request) -> Outcome + 'a>,
+    asked: Vec<Request>,
+}
+
+impl<'a> Desk<'a> {
+    fn new(
+        program: &Arc<Compiled>,
+        config: &Config,
+        answer: impl Fn(&Request) -> Outcome + 'a,
+    ) -> Self {
+        Self {
+            engine: Engine::new(program.clone(), config.clone()),
+            answer: Box::new(answer),
+            asked: Vec::new(),
+        }
+    }
+
+    fn step(&mut self, at: Micros, mut inputs: Vec<Input>) {
+        loop {
+            let effects = self.engine.step(at, inputs);
+            inputs = Vec::new();
+            for effect in effects {
+                if let Effect::Ask(request) = effect {
+                    inputs.push(receipt(&request, (self.answer)(&request)));
+                    self.asked.push(request);
+                }
+            }
+            if inputs.is_empty() {
+                break;
+            }
+        }
+    }
+
+    /// Put every question that can be put, whether anything depends on it or not.
+    fn ask_everything(&mut self, at: Micros) {
+        loop {
+            let nodes = self.engine.windows.values().flat_map(|it| &it.nodes);
+            let questions: Vec<Question> = nodes.filter_map(|it| it.unasked().cloned()).collect();
+            if questions.is_empty() {
+                break;
+            }
+            for question in questions {
+                self.engine.put("forced", &question);
+            }
+            self.step(at, Vec::new());
+        }
+    }
+
+    fn looks(&self) -> BTreeMap<WindowKey, Look> {
+        looks(&self.engine)
+    }
+
+    /// Rules that gather evidence and hold, with the window they hold for.
+    fn evidence(&self) -> Vec<(WindowKey, usize)> {
+        let rules = &self.engine.program().rules;
+        let gathers = |rule: &CompiledRule| {
+            matches!(
+                rule.action,
+                CompiledAction::Capture { .. } | CompiledAction::SaveTrace
+            )
+        };
+        let keys = self.engine.keys().into_iter();
+        let truths = keys.flat_map(|key| {
+            self.truths(key)
+                .into_iter()
+                .enumerate()
+                .map(move |it| (key, it))
+        });
+        truths
+            .filter(|(_, (number, truth))| *truth == Some(true) && gathers(&rules[*number]))
+            .map(|(key, (number, _))| (key, number))
+            .collect()
+    }
+
+    /// Whether a filter fails if every answer counts.
+    fn would_fail(&self, key: WindowKey) -> bool {
+        let window = &self.engine.windows[&key];
+        let scene = self.engine.scene(window, &window.nodes);
+        let mut filters = self.engine.program().rules.iter();
+        filters.any(|rule| {
+            rule.action == CompiledAction::Filter
+                && scene.eval(&rule.condition, &mut Reads::default()) == Truth::False
+        })
+    }
+
+    /// Whether a filter fails for certain.
+    fn fails(&self, key: WindowKey) -> bool {
+        let rules = self.engine.program().rules.iter().zip(self.truths(key));
+        rules
+            .filter(|(rule, _)| rule.action == CompiledAction::Filter)
+            .any(|(_, truth)| truth == Some(false))
+    }
+
+    /// What the rules make of a window, one by one.
+    fn truths(&self, key: WindowKey) -> Vec<Option<bool>> {
+        let window = &self.engine.windows[&key];
+        let scene = self.engine.scene(window, &window.nodes);
+        let rules = self.engine.program().rules.iter();
+        rules
+            .map(|rule| match weigh(&scene, rule, &mut Reads::default()) {
+                Truth::True => Some(true),
+                Truth::False => Some(false),
+                Truth::Unknown(_) => None,
+            })
+            .collect()
+    }
+}
+
+fn looks(engine: &Engine) -> BTreeMap<WindowKey, Look> {
+    let look = |row: &Option<Row>| match row {
+        None => Look::Hidden,
+        Some(row) => Look::Listed {
+            certain: row.undecided.is_empty(),
+            pinned: row.pinned_by.is_some(),
+            highlighted: row.highlighted_by.is_some(),
+        },
+    };
+    let windows = engine.windows.iter();
+    windows.map(|(key, it)| (*key, look(&it.row))).collect()
+}
+
+fn receipt(request: &Request, outcome: Outcome) -> Input {
+    Input::Receipt(Completion {
+        request: request.id,
+        outcome,
+    })
+}
+
+/// Nothing is asked late, turned away or given up on.
+fn patient(config: Config) -> Config {
+    Config {
+        budget: u32::MAX,
+        request_timeout: Micros::MAX / 2,
+        settle: 0,
+        view: ViewOptions::default(),
+        ..config
+    }
+}
+
+/// A program for a world in which something is not known. An answer that nothing backs is
+/// not something that is known: a question that passes it on is another one, whose answer is
+/// not backed either. So either questions do not build on each other, or every answer counts.
+fn vague_program(random: &mut Random) -> (String, Arc<Compiled>, Config) {
+    let shape = Shape {
+        repeats: random.chance(50),
+        ..NO_BLOCKS
+    };
+    let (text, program) = random::program(random, shape);
+    let mut config = patient(random::config(random, &program));
+    if let Some(model) = config.model.as_mut().filter(|_| shape.repeats) {
+        model.profile = None;
+    }
+    (text, program, config)
+}
+
+/// A coin that falls the same way for the same question.
+fn is_declined(request: &Request, seed: u64) -> bool {
+    let text = format!("{:?} {} {seed}", request.ask, request.prompt);
+    Random(crate::desktop::index::fnv1a(text.as_bytes())).chance(40)
+}
+
+const NO_BLOCKS: Shape = Shape {
+    blocks: false,
+    ..Shape::EVERYTHING
+};
+
+/// How often the interesting cases came up, so that a law cannot hold for want of them.
+#[derive(Default)]
+struct Seen(BTreeMap<&'static str, u64>);
+
+impl Seen {
+    fn note(&mut self, what: &'static str, seen: bool) {
+        *self.0.entry(what).or_default() += u64::from(seen);
+    }
+
+    fn at_least(&self, times: u64) {
+        assert!(
+            self.0.values().all(|&count| count >= times),
+            "{:#?}",
+            self.0
+        );
+    }
+}
+
+/// Properties that could not be read and questions without an answer may turn out to be
+/// anything. Whatever is certain without them stays so.
+#[test]
+fn nothing_certain_is_taken_back_when_more_is_known() {
+    let mut seen = Seen::default();
+    for seed in 0..random::runs(400) {
+        let mut random = Random(seed);
+        let (text, program, config) = vague_program(&mut random);
+        let script = World::default().script(&mut random, 25);
+        let mut vague = Desk::new(&program, &config, |request| {
+            match is_declined(request, seed) {
+                true => Outcome::Failed(ProviderError::Refused("no".into())),
+                false => random::opinion(request, seed),
+            }
+        });
+        let mut clear = Desk::new(&program, &config, |request| random::opinion(request, seed));
+        for (step, (at, inputs)) in script.into_iter().enumerate() {
+            clear.step(at, random::clear_up(&mut random, &inputs));
+            vague.step(at, inputs);
+            let (before, after) = (vague.looks(), clear.looks());
+            for (key, before) in &before {
+                let after = &after[key];
+                let place =
+                    || format!("seed {seed} step {step} {key}\n{before:?} {after:?}\n{text}");
+                let (old, new) = (vague.truths(*key), clear.truths(*key));
+                let turned = |(old, new): (&Option<bool>, &Option<bool>)| {
+                    old.is_some() && new.is_some() && old != new
+                };
+                assert!(
+                    !old.iter().zip(&new).any(turned),
+                    "{old:?} {new:?} {}",
+                    place()
+                );
+                let out = vague.fails(*key);
+                seen.note("hidden for certain", out);
+                assert!(
+                    !out || *before == Look::Hidden && *after == Look::Hidden,
+                    "{}",
+                    place()
+                );
+                let Look::Listed {
+                    certain,
+                    pinned,
+                    highlighted,
+                } = before
+                else {
+                    continue;
+                };
+                seen.note(
+                    "not certain, and hidden later",
+                    !certain && *after == Look::Hidden,
+                );
+                match after {
+                    Look::Hidden => assert!(!certain, "{}", place()),
+                    Look::Listed {
+                        certain: later,
+                        pinned: pins,
+                        highlighted: lights,
+                    } => {
+                        seen.note("became certain", !certain && *later);
+                        seen.note("pinned", *pinned);
+                        seen.note("highlighted", *highlighted);
+                        assert!(
+                            certain <= later && pinned <= pins && highlighted <= lights,
+                            "{}",
+                            place()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    seen.at_least(20);
+}
+
+/// The engine asks for as little as it can. Asking for the rest makes no difference.
+///
+/// There is one exception. A decision is only passed on to a model if nothing went into it
+/// that the model may not see, and which branch holds can become clear by asking more, though
+/// all of them give the same value. So where something is withheld, answers are the same
+/// whatever a question contains.
+#[test]
+fn what_is_not_asked_would_change_nothing() {
+    let mut seen = Seen::default();
+    for seed in 0..random::runs(800) {
+        let mut random = Random(seed);
+        let (text, program) = random::program(&mut random, NO_BLOCKS);
+        let config = patient(random::config(&mut random, &program));
+        let script = World::default().script(&mut random, 25);
+        let model = config.model.as_ref();
+        let withheld = model.is_some_and(|model| model.allowed.len() < 3);
+        let answer = if withheld {
+            random::opinion
+        } else {
+            random::answer
+        };
+        let mut desk = Desk::new(&program, &config, |request| answer(request, seed));
+        let mut now = 0;
+        for (at, inputs) in script {
+            desk.step(at, inputs);
+            now = at;
+        }
+        let (looks, asked) = (desk.looks(), desk.asked.len());
+        desk.ask_everything(now);
+        let all = desk.asked.len();
+        seen.note("a question that was not put", all > asked);
+        seen.note("a question that was", asked > 0);
+        assert_eq!(desk.looks(), looks, "seed {seed}: {asked} of {all}\n{text}");
+    }
+    seen.at_least(20);
+}
+
+/// Whatever is asked can matter: the rest may turn out so that only this answer decides what
+/// becomes of the window. The rules tell what to ask, whether or not anybody has measured the
+/// model, so this one has a record for every question.
+#[test]
+fn every_question_can_make_a_difference() {
+    let mut seen = Seen::default();
+    for seed in 0..random::runs(3000) {
+        let mut random = Random(seed);
+        // One moment of one window, and nothing that is unknown in two places.
+        let shape = Shape {
+            repeats: false,
+            ..NO_BLOCKS
+        };
+        let (text, program) = random::program(&mut random, shape);
+        let queries: Vec<_> = program.queries().cloned().collect();
+        if queries.len() < 2 {
+            continue;
+        }
+        let mut config = patient(random::config(&mut random, &program));
+        if let Some(profile) = config.model.as_mut().and_then(|it| it.profile.as_mut()) {
+            *profile = random::records(&mut random, &program, 100);
+            for record in profile.models.values_mut().flatten() {
+                record.scale = vec![(0.0, 0.0), (1.0, 1.0)];
+            }
+        }
+        let inputs = World::default().alone(&mut random);
+        let outcome = |answers: &BTreeMap<&str, Answer>| {
+            let answer = |request: &Request| answers[request.prompt.as_str()].clone();
+            let mut desk = Desk::new(&program, &config, |it| Outcome::Answer(answer(it)));
+            desk.step(0, inputs.clone());
+            (desk.looks(), desk.evidence())
+        };
+        let mut known: BTreeMap<&str, Answer> = BTreeMap::new();
+        let mut engine = Engine::new(program.clone(), config.clone());
+        let mut effects = engine.step(0, inputs.clone());
+        loop {
+            let (ask, rest): (Vec<_>, Vec<_>) = queries
+                .iter()
+                .filter(|query| !known.contains_key(query.prompt.as_str()))
+                .partition(|query| requests(&effects).any(|it| it.prompt == query.prompt));
+            for query in &ask {
+                let others = ask
+                    .iter()
+                    .chain(&rest)
+                    .filter(|it| it.prompt != query.prompt);
+                let others: Vec<_> = others.map(|it| (it.prompt.as_str(), answers(it))).collect();
+                let total: usize = others.iter().map(|(_, answers)| answers.len()).product();
+                // All combinations, those next to each other as different as can be.
+                let mut tries = (0..total).map(|number| number * 7919 % total);
+                let matters = tries.any(|mut number| {
+                    let mut all = known.clone();
+                    for (prompt, answers) in &others {
+                        all.insert(prompt, answers[number % answers.len()].clone());
+                        number /= answers.len();
+                    }
+                    let mut outcomes = answers(query).into_iter().map(|answer| {
+                        all.insert(&query.prompt, answer);
+                        outcome(&all)
+                    });
+                    let first = outcomes.next();
+                    outcomes.any(|other| Some(other) != first)
+                });
+                let prompt = &query.prompt;
+                assert!(
+                    matters,
+                    "seed {seed}: {prompt} after {known:?}\n{text}\n{inputs:#?}"
+                );
+                seen.note("asked first", known.is_empty());
+                seen.note("asked later", !known.is_empty());
+            }
+            let mut receipts = Vec::new();
+            for request in requests(&effects) {
+                let query = ask
+                    .iter()
+                    .find(|query| query.prompt == request.prompt)
+                    .unwrap();
+                let answer = random.one(&answers(query));
+                receipts.push(receipt(request, Outcome::Answer(answer.clone())));
+                known.insert(&query.prompt, answer);
+            }
+            if receipts.is_empty() {
+                break;
+            }
+            effects = engine.step(0, receipts);
+        }
+    }
+    seen.at_least(20);
+}
+
+fn requests(effects: &[Effect]) -> impl Iterator<Item = &Request> {
+    effects.iter().filter_map(|effect| match effect {
+        Effect::Ask(request) => Some(request),
+        _ => None,
+    })
+}
+
+/// Every answer a question can get, as far as random programs can tell them apart.
+fn answers(query: &Arc<CompiledQuery>) -> Vec<Answer> {
+    let verdicts: Vec<Verdict> = match query.ask {
+        Ask::Decide => [true, false].map(Verdict::Bool).into(),
+        Ask::Score => [0.0, 0.00001, 0.1, 0.2, 0.3, 0.5, 0.6, 0.7, 0.8, 0.9]
+            .map(Verdict::Score)
+            .into(),
+        Ask::Choose => query.options.iter().cloned().map(Verdict::Choice).collect(),
+    };
+    let answer = |(verdict, confidence)| Answer {
+        verdict,
+        confidence: Some(confidence),
+        model: Some("m".to_string()),
+    };
+    let answers = verdicts.iter().flat_map(|verdict| {
+        // Turned down as too vague by some, taken for what it is, and good enough to hide.
+        [0.4, 0.6, 0.9].map(|sure| answer((verdict.clone(), sure)))
+    });
+    answers.chain([answer((Verdict::Abstain, 0.9))]).collect()
+}
+
+/// Answers may take their time and overtake each other. In the end it is all the same.
+#[test]
+fn the_order_of_answers_makes_no_difference() {
+    let mut seen = Seen::default();
+    for seed in 0..random::runs(300) {
+        let mut random = Random(seed);
+        // Which event of a burst acts depends on which one gets its answer first.
+        let blocks = random.chance(50);
+        let shape = Shape {
+            blocks,
+            measures: !blocks,
+            ..Shape::EVERYTHING
+        };
+        let (text, program) = random::program(&mut random, shape);
+        let config = patient(random::config(&mut random, &program));
+        let script = World::default().script(&mut random, 25);
+        let mut run = |haste: u64| {
+            let mut engine = Engine::new(program.clone(), config.clone());
+            let (mut open, mut acts, mut overtaken) = (Vec::new(), BTreeSet::new(), 0);
+            let mut steps = script.clone().into_iter();
+            let mut now = 0;
+            loop {
+                let next = steps.next();
+                let is_over = next.is_none();
+                let mut inputs = Vec::new();
+                if let Some((at, more)) = next {
+                    (now, inputs) = (at, more);
+                }
+                while (is_over || random.chance(haste)) && !open.is_empty() {
+                    let latest = open.iter().map(|it: &Request| it.id).max();
+                    let request = random.take(&mut open).unwrap();
+                    overtaken += u64::from(latest == Some(request.id) && !open.is_empty());
+                    inputs.push(receipt(&request, random::answer(&request, seed)));
+                }
+                if is_over && inputs.is_empty() {
+                    break;
+                }
+                let effects = engine.step(now, inputs);
+                open.extend(requests(&effects).cloned());
+                acts.extend(effects.iter().filter_map(|effect| match effect {
+                    Effect::Act(act) if act.id.starts_with("on") => Some(act.id.clone()),
+                    _ => None,
+                }));
+            }
+            (looks(&engine), acts, overtaken)
+        };
+        let (looks, acts, _) = run(100);
+        for haste in [0, 20, 60] {
+            let (other, others, overtaken) = run(haste);
+            seen.note("one answer overtook another", overtaken > 0);
+            seen.note("a block acted", !others.is_empty());
+            assert_eq!(
+                (&other, &others),
+                (&looks, &acts),
+                "seed {seed} {haste}\n{text}"
+            );
+        }
+    }
+    seen.at_least(20);
+}
+
+/// A window that is hidden for certain would be hidden as well if the answers that nothing
+/// backs had never come.
+#[test]
+fn answers_that_nothing_backs_hide_no_window() {
+    let mut seen = Seen::default();
+    for seed in 0..random::runs(400) {
+        let mut random = Random(seed);
+        let (text, program) = random::program(&mut random, NO_BLOCKS);
+        let config = patient(random::config(&mut random, &program));
+        let script = World::default().script(&mut random, 25);
+        let mut desk = Desk::new(&program, &config, |request| random::answer(request, seed));
+        let mut wary = Desk::new(&program, &config, |request| {
+            let answer = random::answer(request, seed);
+            match counts_without_a_record(&program, &config, request, &answer) {
+                true => Outcome::Failed(ProviderError::Refused("not backed".into())),
+                false => answer,
+            }
+        });
+        for (step, (at, inputs)) in script.into_iter().enumerate() {
+            desk.step(at, inputs.clone());
+            wary.step(at, inputs);
+            let looks = wary.looks();
+            for key in desk.engine.keys() {
+                let (hidden, also) = (desk.fails(key), looks[&key] == Look::Hidden);
+                seen.note("hidden", hidden);
+                seen.note(
+                    "not hidden for want of a record",
+                    !hidden && desk.would_fail(key),
+                );
+                assert!(!hidden || also, "seed {seed} step {step} {key}\n{text}");
+            }
+        }
+    }
+    seen.at_least(20);
+}
+
+/// Whether an answer gives a value, but not one that may hide windows.
+fn counts_without_a_record(
+    program: &Compiled,
+    config: &Config,
+    request: &Request,
+    answer: &Outcome,
+) -> bool {
+    let names = |query: &CompiledQuery| {
+        let names = query.inputs.iter().map(|input| &input.name);
+        names.eq(request.inputs.iter().map(|input| &input.name))
+    };
+    let mut queries = program.queries();
+    let same = |query: &&Arc<CompiledQuery>| {
+        (query.ask, &query.prompt) == (request.ask, &request.prompt) && names(query)
+    };
+    let query = queries.find(same).unwrap();
+    let mut ledger = Ledger::new(config);
+    let model = config.model.as_ref().unwrap();
+    let question = Question::new(query, request.inputs.clone(), model);
+    let again = ledger.ask(0, "", &question).unwrap();
+    let Input::Receipt(completion) = receipt(&again, answer.clone()) else {
+        unreachable!()
+    };
+    ledger.receive(0, completion);
+    let (state, _) = ledger.state(&question.key, 0);
+    matches!(state, State::Ready(_)) && !ledger.is_proven(&question.key)
+}
+
+/// Right for something unknown is what is right whatever it turns out to be.
+fn common<'a>(mut looks: impl Iterator<Item = &'a Look>) -> Look {
+    let first = looks.next().unwrap();
+    match looks.all(|look| look == first) {
+        true => first.clone(),
+        false => UNDECIDED,
+    }
+}
+
+/// Every state a window can be in as far as the sheet `semantic-clean` cares: each property
+/// has one of its values, is not there or could not be read, and the model gives one of its
+/// answers or none.
+#[test]
+fn every_state_of_semantic_clean_is_judged_right() {
+    use FieldId::*;
+    let mut rules = crate::dsl::RuleSet::default();
+    let sheet = crate::dsl::builtin_sheet_preset("semantic-clean").unwrap();
+    rules.add_text(sheet.rule_text).unwrap();
+    let program = Arc::new(session::compile(&rules).unwrap());
+    let roles = program.queries().next().unwrap().options.clone();
+
+    let names = |names: &[&str]| names.iter().map(|&name| Value::sym(name)).collect();
+    let (flags, sizes) = ([true, false].map(Value::Bool), [1, 500].map(Value::Int));
+    let properties: [(FieldId, Vec<Value>); 7] = [
+        (WmType, names(WINDOW_TYPES)),
+        (WmTypeSource, names(TYPE_SOURCES)),
+        (OverrideRedirect, flags.to_vec()),
+        (InputOnly, flags.to_vec()),
+        (GeomWidth, sizes.to_vec()),
+        (GeomHeight, sizes.to_vec()),
+        (MapState, names(MAP_STATES)),
+    ];
+    // Behind its values, each property has two more states.
+    let sizes = properties.each_ref().map(|(_, values)| values.len() + 2);
+    let digit = |state: usize, position: usize| {
+        let below: usize = sizes[..position].iter().product();
+        (state / below % sizes[position], below)
+    };
+    let facts = |state: usize| {
+        let facts = properties
+            .iter()
+            .enumerate()
+            .map(|(position, (field, values))| {
+                let (digit, _) = digit(state, position);
+                let fact = match values.get(digit) {
+                    Some(value) => Fact::Known(value.clone()),
+                    None if digit == values.len() => Fact::Missing(Reason::NotSet),
+                    None => Fact::Missing(Reason::SnapshotUnavailable),
+                };
+                (*field, fact)
+            });
+        facts.collect::<Vec<_>>()
+    };
+
+    let config = patient(Config {
+        model: Some(ModelPolicy {
+            provider: "mock".into(),
+            model: "m".into(),
+            allowed: [Sensitivity::Basic, Sensitivity::Title].into(),
+            min_confidence: 0.5,
+            profile: None,
+        }),
+        ..Config::default()
+    });
+    // One window for every answer, told apart by the title.
+    let answer = |title: &str| {
+        let answer = |verdict| {
+            Outcome::Answer(Answer {
+                verdict,
+                confidence: Some(0.9),
+                model: None,
+            })
+        };
+        match title {
+            "abstain" => Some(answer(Verdict::Abstain)),
+            "late" => Some(Outcome::Failed(ProviderError::Timeout)),
+            "waiting" => None,
+            role => Some(answer(Verdict::Choice(role.to_string()))),
+        }
+    };
+    let no_answers = ["abstain", "late", "waiting"].map(str::to_string);
+    let titles = [&roles[..], &no_answers].concat();
+    let judge = |state: usize| -> Vec<Look> {
+        let windows = titles.iter().zip(1..).map(|(title, number)| {
+            let title = (WindowTitle, Fact::Known(Value::str(title.as_str())));
+            let facts = facts(state).into_iter().chain([title]);
+            let observed = |(field, fact)| {
+                let (source, at) = ("test".into(), 0);
+                (field, Observation { fact, source, at })
+            };
+            Input::Event(WindowEvent {
+                id: number,
+                at: 0,
+                server_time: None,
+                kind: EventKind::Create,
+                window: Some(WindowKey {
+                    session: 1,
+                    xid: number as u32,
+                    generation: 1,
+                }),
+                facts: facts.map(observed).collect(),
+                stacking: None,
+            })
+        });
+        let mut engine = Engine::new(program.clone(), config.clone());
+        let effects = engine.step(0, windows.collect());
+        let receipts = requests(&effects).filter_map(|request| {
+            let Content::Fact(Fact::Known(title)) = &request.inputs[0].content else {
+                unreachable!()
+            };
+            Some(receipt(request, answer(title.as_str()?)?))
+        });
+        engine.step(0, receipts.collect());
+        looks(&engine).into_values().collect()
+    };
+
+    let total: usize = sizes.iter().product();
+    let judged: Vec<OnceCell<Vec<Look>>> = vec![OnceCell::new(); total];
+    let judged = |state: usize| judged[state].get_or_init(|| judge(state));
+    let mut seen = Seen::default();
+    let part = if cfg!(debug_assertions) { 61 } else { 1 };
+    for state in (0..total).step_by(part) {
+        let looks = judged(state);
+        // Without an answer any role is possible.
+        let (answered, unanswered) = looks.split_at(roles.len());
+        let right = common(answered.iter());
+        assert_eq!(
+            unanswered,
+            [&right, &right, &right].map(Clone::clone),
+            "{:?}",
+            facts(state)
+        );
+        for look in looks {
+            seen.note("hidden", *look == Look::Hidden);
+            seen.note("undecided", *look == UNDECIDED);
+            seen.note("shown", !matches!(look, Look::Hidden) && *look != UNDECIDED);
+        }
+        let mut positions = 0..properties.len();
+        let Some(lost) = positions.find(|&it| digit(state, it).0 == sizes[it] - 1) else {
+            continue;
+        };
+        let (last, below) = digit(state, lost);
+        for (number, look) in looks.iter().enumerate() {
+            let cases = (1..=last).map(|less| &judged(state - less * below)[number]);
+            let right = common(cases);
+            assert_eq!(*look, right, "{} {:?}", titles[number], facts(state));
+        }
+    }
+    seen.at_least(20);
+}

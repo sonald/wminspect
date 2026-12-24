@@ -360,7 +360,7 @@ pub enum Reason {
     NotAuthorized,
     /// The request budget of this session is used up.
     BudgetExhausted,
-    /// Another decision it builds on has failed.
+    /// Another decision it builds on has no value; this is how that came about.
     Upstream(String),
     /// The recording leaves out the value this needs.
     Redacted,

@@ -256,6 +256,27 @@ impl Truth {
         }
     }
 
+    /// What a condition comes to that holds as it is, but only fails if it fails without the
+    /// answers that nothing backs. `strict` is the same condition without them.
+    pub fn failing_only_if(self, strict: Truth) -> Truth {
+        let Truth::Unknown(strict) = strict else {
+            return self;
+        };
+        if self == Truth::True {
+            return self;
+        }
+        let as_it_is = self.outlook();
+        Truth::Unknown(Unknown {
+            to_fail: strict.to_fail,
+            to_not_hold: strict.to_not_hold,
+            causes: match as_it_is.causes.is_empty() {
+                true => strict.causes,
+                false => as_it_is.causes,
+            },
+            ..as_it_is
+        })
+    }
+
     /// Where an unknown counts as a "no", asking is only worth it if it can still hold.
     pub fn or_false(self) -> Truth {
         match self {

@@ -8,7 +8,7 @@ use super::engine::Engine;
 use super::history::Reach;
 use super::ledger::{Asker, Subscriber};
 use super::logic::{Next, Truth, Why};
-use super::scene::{Reads, Scene, Standing, Times};
+use super::scene::{Reading, Reads, Scene, Standing, Times};
 use super::*;
 use crate::core::facts::{FieldId, Observation, SECOND};
 use crate::dsl::v2::check::{
@@ -71,7 +71,7 @@ impl Run {
                 now: self.at,
                 upto: self.event.id,
             },
-            strict: false,
+            reading: Reading::default(),
         }
     }
 

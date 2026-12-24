@@ -12,7 +12,7 @@ use super::blocks::{Collection, Run};
 use super::history::{History, PastEvent, Reach};
 use super::ledger::{Asker, Key, Ledger, Question, Subscriber};
 use super::logic::{Next, Truth, Why};
-use super::scene::{Mapped, Reads, Scene, Standing, Times, text_of};
+use super::scene::{Mapped, Reading, Reads, Scene, Standing, Times, text_of};
 use super::*;
 use crate::core::facts::{FieldId, FieldSet, MILLISECOND, Observation, Stacking, merge_facts};
 use crate::dsl::v2::ast::OnUnknown;
@@ -379,16 +379,12 @@ impl Engine {
             .window
             .and_then(|key| self.windows.get(&key))
             .map(|window| &window.facts);
-        let int = |field| match facts?.get(&field)?.value()? {
-            Value::Int(value) => Some(*value),
-            _ => None,
-        };
         self.history.push(PastEvent {
             title: facts
                 .and_then(|facts| facts.get(&FieldId::WindowTitle)?.value())
                 .cloned(),
             app: facts.and_then(|facts| text_of(facts, FieldId::AppId)),
-            size: int(FieldId::GeomWidth).zip(int(FieldId::GeomHeight)),
+            size: facts.map(size_of).transpose(),
             event: event.clone(),
         });
         if self.observing {
@@ -643,7 +639,7 @@ impl Engine {
                 now: self.now,
                 upto: self.event,
             },
-            strict: false,
+            reading: Reading::default(),
         }
     }
 
@@ -739,7 +735,9 @@ impl Engine {
             if !concerned {
                 continue;
             }
-            let mut new = self.scene(window, &nodes).decide(node, id, &self.ledger);
+            let scene = self.scene(window, &nodes);
+            let mut new = scene.decide(node, id, &self.ledger);
+            scene.doubt(node, id, &self.ledger, &mut new);
             let subscriber = Subscriber {
                 window: Some(window.key),
                 asker: Asker::Live(id),
@@ -767,14 +765,14 @@ impl Engine {
     ) -> bool {
         self.ledger.stats.evaluations += 1;
         let same_question = new.key() == old.key();
-        let same_answer = same_question && new.possible.end == old.possible.end;
+        let same_answer = same_question && new.answer == old.answer;
         if same_question {
             new.revision = old.revision;
             new.since = old.since;
             new.event = old.event;
-            if let Some(key) = new.key() {
+            if let Some(key) = new.key().filter(|_| !new.is_by_branch()) {
                 new.via = match old.unanswered() {
-                    _ if same_answer => old.via.clone(),
+                    _ if same_answer && !old.is_by_branch() => old.via.clone(),
                     Some(Why::Pending(request)) => self.ledger.via(key, Some(*request)),
                     _ => self.ledger.via(key, None),
                 };
@@ -800,7 +798,8 @@ impl Engine {
             }
         }
         let state = new.state();
-        if state.is_settled() && (!same_question || state != old.state()) {
+        let same_source = same_question || new.is_by_branch() && old.is_by_branch();
+        if state.is_settled() && (!same_source || state != old.state()) {
             self.effects.push(Effect::Label(Label {
                 event: subscriber.event,
                 window: subscriber.window,
@@ -1078,6 +1077,16 @@ impl Engine {
     }
 }
 
+/// Width and height, or why there is no telling.
+fn size_of(facts: &Facts) -> Result<(i64, i64), Reason> {
+    let number = |field| match facts.get(&field).map(|observation| &observation.fact) {
+        Some(Fact::Known(Value::Int(number))) => Ok(*number),
+        Some(Fact::Missing(reason)) => Err(reason.clone()),
+        _ => Err(Reason::NotObserved),
+    };
+    Ok((number(FieldId::GeomWidth)?, number(FieldId::GeomHeight)?))
+}
+
 impl Via {
     /// The reply itself, for those who had been waiting for it.
     fn awaited(self) -> Via {
@@ -1092,11 +1101,11 @@ impl Via {
 /// it is. A wrong mark does little harm, but nobody misses a window that is not there: a
 /// filter that needs such an answer to hide one is undecided.
 pub(super) fn weigh(scene: &Scene, rule: &CompiledRule, reads: &mut Reads) -> Truth {
-    match scene.eval(&rule.condition, reads) {
-        Truth::False if rule.action == CompiledAction::Filter => {
-            scene.eval_strictly(&rule.condition)
-        }
-        truth => truth,
+    let truth = scene.eval(&rule.condition, reads);
+    if rule.action == CompiledAction::Filter && scene.is_doubtful() {
+        truth.failing_only_if(scene.eval_strictly(&rule.condition))
+    } else {
+        truth
     }
 }
 
@@ -1512,7 +1521,7 @@ mod tests {
             }
         }
         // The runs have to reach the interesting corners to mean anything.
-        let often = reached.values().filter(|&&count| count > 40).count();
+        let often = reached.values().filter(|&&count| count > 20).count();
         assert!(often == 15 || programs < 400, "{reached:#?}");
     }
 

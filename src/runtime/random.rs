@@ -52,6 +52,9 @@ pub struct Shape {
     /// Numbers about recent events.
     pub measures: bool,
     pub blocks: bool,
+    /// Decisions that are used in several places, also by other questions. Without this no two
+    /// things that are unknown have to do with each other.
+    pub repeats: bool,
 }
 
 impl Shape {
@@ -59,6 +62,7 @@ impl Shape {
         clocks: true,
         measures: true,
         blocks: true,
+        repeats: true,
     };
 }
 
@@ -94,6 +98,8 @@ struct Writer<'a> {
     shape: Shape,
     /// What conditions can name by now, besides fields.
     names: Vec<(String, Kind)>,
+    /// How many things have been given a number.
+    numbered: u32,
     /// The event of the block at hand.
     on: Option<&'static str>,
     text: String,
@@ -110,6 +116,11 @@ const EVENTS: [&str; 7] = [
 ];
 
 impl Writer<'_> {
+    fn number(&mut self) -> u32 {
+        self.numbered += 1;
+        self.numbered - 1
+    }
+
     fn test(&mut self) -> String {
         let r = &mut *self.random;
         let same = r.one(&["=", "<>"]);
@@ -173,8 +184,10 @@ impl Writer<'_> {
         }
         // Half of what there is to compare should be decisions, once there are some.
         let fields = tests.len();
+        let mut used = Vec::new();
         while !self.names.is_empty() && tests.len() < 2 * fields {
             let (name, kind) = r.one(&self.names);
+            used.push(name.clone());
             tests.push(match kind {
                 Kind::Bool if r.chance(50) => name,
                 Kind::Bool => format!("{name}{same}{}", r.one(kind.values())),
@@ -185,7 +198,13 @@ impl Writer<'_> {
                 Kind::Color => format!("{name}{same}{}", r.one(kind.values())),
             });
         }
-        r.one(&tests)
+        let number = r.below(tests.len() as u64) as usize;
+        if let Some(name) = number.checked_sub(fields).map(|number| &used[number])
+            && !self.shape.repeats
+        {
+            self.names.retain(|(other, _)| other != name);
+        }
+        tests.swap_remove(number)
     }
 
     fn condition(&mut self, depth: u32) -> String {
@@ -213,8 +232,10 @@ impl Writer<'_> {
         ]
         .map(str::to_string)
         .into();
-        known.extend(self.names.iter().map(|(name, _)| name.clone()));
-        known.extend(self.names.last().map(|(name, _)| name.clone()));
+        if self.shape.repeats {
+            known.extend(self.names.iter().map(|(name, _)| name.clone()));
+            known.extend(self.names.last().map(|(name, _)| name.clone()));
+        }
         if let Some(event) = self.on {
             known.extend(["window".into(), "events.of(window).last(500ms)".into()]);
             if event == "active_window_changed" {
@@ -224,22 +245,25 @@ impl Writer<'_> {
         let inputs: Vec<String> = (0..1 + self.random.below(3))
             .filter_map(|_| self.random.take(&mut known))
             .collect();
-        // Two decisions may well ask the same.
-        let prompt = format!("q{}", self.random.below(4));
+        let number = match self.shape.repeats {
+            // Two decisions may well ask the same.
+            true => self.random.below(4) as u32,
+            false => self.number(),
+        };
         let (ask, options) = match kind {
             Kind::Bool => ("decide", ""),
             Kind::Score => ("score", ""),
             Kind::Color => ("choose", ", options=Color"),
         };
         format!(
-            "{ask}(\"{prompt}\", inputs=[{}]{options})",
+            "{ask}(\"q{number}\", inputs=[{}]{options})",
             inputs.join(", ")
         )
     }
 
     fn decision(&mut self) {
         let kind = self.random.one(&[Kind::Bool, Kind::Score, Kind::Color]);
-        let name = format!("d{}", self.names.len());
+        let name = format!("d{}", self.number());
         let requires = match self.random.below(10) {
             0 => " requires context.project",
             1 => " requires context.project.name",
@@ -302,7 +326,7 @@ impl Writer<'_> {
                 // Answers belong to the whole block.
                 0 if depth == 1 => {
                     let kind = self.random.one(&[Kind::Bool, Kind::Score, Kind::Color]);
-                    let name = format!("a{}", self.names.len());
+                    let name = format!("a{}", self.number());
                     let question = self.question(kind);
                     writeln!(self.text, "{indent}let {name} = {question};").unwrap();
                     self.names.push((name, kind));
@@ -332,6 +356,7 @@ pub fn program(random: &mut Random, shape: Shape) -> (String, Arc<Compiled>) {
         random,
         shape,
         names: Vec::new(),
+        numbered: 0,
         on: None,
         text: "version 2;\nenum Color { red, green, blue }\n".to_string(),
     };
@@ -508,6 +533,35 @@ impl World {
         }
     }
 
+    /// One window and what surrounds it, all there from the beginning.
+    pub fn alone(&mut self, random: &mut Random) -> Vec<Input> {
+        use EventKind::{Create, Destroy, Present};
+        let mut inputs = vec![Input::Observing, self.new_window(random, 0)];
+        let only = self.windows.clone();
+        while inputs.len() < 6 {
+            match self.next(random, 0) {
+                Input::Event(WindowEvent {
+                    kind: Create | Present | Destroy,
+                    ..
+                }) => self.windows = only.clone(),
+                input => inputs.push(input),
+            }
+        }
+        inputs
+    }
+
+    /// What happens in so many steps, and when.
+    pub fn script(&mut self, random: &mut Random, steps: u64) -> Vec<(Micros, Vec<Input>)> {
+        let mut now = 0;
+        let mut step = |number| {
+            now += random.below(120) * MILLISECOND;
+            let mut inputs = vec![Input::Observing; usize::from(number == 0)];
+            inputs.extend((0..random.below(3)).map(|_| self.next(random, now)));
+            (now, inputs)
+        };
+        (0..steps).map(&mut step).collect()
+    }
+
     /// Remember what an engine wants to know.
     pub fn note(&mut self, effects: &[Effect]) {
         self.open
@@ -518,12 +572,39 @@ impl World {
     }
 }
 
+/// The same world, only that everything can be read.
+pub fn clear_up(random: &mut Random, inputs: &[Input]) -> Vec<Input> {
+    let mut inputs = inputs.to_vec();
+    for input in &mut inputs {
+        let Input::Event(event) = input else { continue };
+        for (field, observation) in &mut event.facts {
+            if observation.fact == Fact::Missing(Reason::SnapshotUnavailable) {
+                // It turns out to be something, or that there is no such thing.
+                observation.fact = match random.below(5) {
+                    0 => Fact::Missing(Reason::NotSet),
+                    _ => Fact::Known(random.one(&values(*field))),
+                };
+            }
+        }
+    }
+    inputs
+}
+
 // ---- answers
 
 /// An answer that depends on nothing but the question.
 pub fn answer(request: &Request, seed: u64) -> Outcome {
     let question = (&request.prompt, request.ask, &request.inputs, seed);
-    let text = serde_json::to_string(&question).unwrap();
+    reply(request, serde_json::to_string(&question).unwrap())
+}
+
+/// An answer that is the same whatever is known about the window.
+pub fn opinion(request: &Request, seed: u64) -> Outcome {
+    let question = (&request.prompt, request.ask, seed);
+    reply(request, serde_json::to_string(&question).unwrap())
+}
+
+fn reply(request: &Request, text: String) -> Outcome {
     let mut random = Random(crate::desktop::index::fnv1a(text.as_bytes()));
     let verdict = match request.ask {
         _ if random.chance(10) => Verdict::Abstain,
@@ -538,9 +619,9 @@ pub fn answer(request: &Request, seed: u64) -> Outcome {
     })
 }
 
-/// Records of the model that answers, for about half of the questions of a program.
-fn records(random: &mut Random, program: &Compiled) -> Profile {
-    let known = program.queries().filter(|_| random.chance(50));
+/// Records of the model that answers, for this share of the questions of a program.
+pub fn records(random: &mut Random, program: &Compiled, percent: u64) -> Profile {
+    let known = program.queries().filter(|_| random.chance(percent));
     let records = known.map(|query| profile::Record {
         ask: query.ask,
         question: query.prompt.clone(),
@@ -562,7 +643,7 @@ fn records(random: &mut Random, program: &Compiled) -> Profile {
 /// All a session may be started with.
 pub fn config(random: &mut Random, program: &Compiled) -> Config {
     use Sensitivity::*;
-    let profile = random.chance(60).then(|| records(random, program));
+    let profile = random.chance(60).then(|| records(random, program, 50));
     let model = ModelPolicy {
         provider: "mock".to_string(),
         model: "m".to_string(),

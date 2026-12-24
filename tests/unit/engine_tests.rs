@@ -412,6 +412,17 @@ fn a_branch_that_cannot_be_judged_hides_no_window() {
     let (row, _) = run("not(kind=other): filter;", malformed());
     assert_eq!(row.unwrap().undecided, []);
 
+    // Each comparison by itself may go either way, while all of them together cannot.
+    let (row, why) = run("any(kind=dialog, kind=work): filter;", malformed());
+    assert_eq!(row.unwrap().undecided, []);
+    assert!(why.contains("kind=dialog: may be dialog or work"), "{why}");
+    let (row, _) = run("all(kind<>dialog, kind<>work): filter;", malformed());
+    assert!(row.is_none());
+    let (row, _) = run("any(kind=dialog, kind=work): pin;", malformed());
+    assert!(row.unwrap().pinned_by.is_some());
+    let (row, _) = run("any(kind=dialog, kind=other): filter;", malformed());
+    assert_eq!(row.unwrap().undecided.len(), 1);
+
     // Without the property the window is certainly not modal.
     for modal in [None, missing(Reason::NotSet)] {
         let (row, why) = run("kind=dialog: filter;", modal);
@@ -444,38 +455,89 @@ fn the_reference_quotes_explanations_correctly() {
 #[test]
 fn doubt_carries_over_to_the_questions_that_build_on_it() {
     let rules = "enum Kind { work, overlay }
-        decision role: Kind = choose(\"what role\", inputs=[window.title], options=Kind);
-        decision kind: Kind = choose(\"what is it\", inputs=[ROLE window.title], options=Kind);
+        decision popup: Bool = decide(\"is it a popup\", inputs=[window.title]);
+        decision role: Kind = choose(\"what role\", inputs=[popup, window.title], options=Kind);
+        decision kind: Kind = choose(\"what is it\", inputs=[INPUTS], options=Kind);
         kind=work: filter;";
-    let run = |inputs: &str, names: &[&str]| {
+    let run = |inputs: &[&str], role: Verdict| {
         let mut policy = measured(Some(0.8));
         let models = &mut policy.profile.as_mut().unwrap().models;
         let record = &mut models.get_mut("known").unwrap()[0];
-        record.inputs = names.iter().map(|name| name.to_string()).collect();
+        record.inputs = inputs.iter().map(|name| name.to_string()).collect();
         let config = Config {
             model: Some(policy),
             ..Default::default()
         };
-        let mut sim = Sim::new(&rules.replace("ROLE", inputs), config);
+        let mut sim = Sim::new(&rules.replace("INPUTS", &inputs.join(", ")), config);
         let key = window(1, 1);
         sim.happens(0, EventKind::Create, key, &ordinary("tide.rs"));
-        for step in 1.. {
-            let Some(request) = sim.requests().get(step as usize - 1).cloned() else {
-                break;
+        let mut asked = Vec::new();
+        while let Some(request) = sim.requests().get(asked.len()).cloned() {
+            let verdict = match request.name.as_str() {
+                "popup" => Verdict::Bool(true),
+                "role" => role.clone(),
+                _ => Verdict::Choice("overlay".into()),
             };
             let outcome = Outcome::Answer(Answer {
-                verdict: Verdict::Choice("overlay".into()),
+                verdict,
                 confidence: Some(0.9),
                 model: Some("known".into()),
             });
-            sim.reply(step * SECOND, request.id, outcome);
+            asked.push(request.name);
+            sim.reply(request.id * SECOND, request.id, outcome);
         }
-        (sim.requests().len(), sim.row(key))
+        (asked, sim.row(key))
     };
-    assert_eq!(run("", &["window.title"]), (1, None));
-    let (asked, row) = run("role,", &["role", "window.title"]);
-    assert_eq!(asked, 2);
-    let row = row.expect("the window is still there");
+    let role = Verdict::Choice("work".into());
+    let (asked, row) = run(&["window.title"], role.clone());
+    assert_eq!((asked, row), (vec!["kind".to_string()], None));
+    // That there was no answer may be due to the doubt just as well.
+    let cases = [
+        ("popup", 2, role.clone()),
+        ("role", 3, role),
+        ("role", 3, Verdict::Abstain),
+    ];
+    for (input, questions, role) in cases {
+        let (asked, row) = run(&[input, "window.title"], role);
+        assert_eq!(asked.len(), questions);
+        let row = row.expect("the window is still there");
+        assert_eq!(row.undecided[0].causes, ["kind unproven(overlay)"]);
+    }
+}
+
+/// An answer that nothing backs may have led to the wrong branch. Then what comes after the
+/// branch matters as well.
+#[test]
+fn doubt_looks_past_the_branch_it_led_to() {
+    let rules = "enum Kind { work, overlay }
+        decision popup: Bool = decide(\"is it a popup\", inputs=[window.title]);
+        decision kind: Kind {
+            when popup => overlay;
+            otherwise choose(\"what is it\", inputs=[window.title], options=Kind);
+        }
+        kind=work: filter;";
+    let run = |kind: &str| {
+        let config = Config {
+            model: Some(measured(Some(0.8))),
+            ..Default::default()
+        };
+        let mut sim = Sim::new(rules, config);
+        let key = window(1, 1);
+        sim.happens(0, EventKind::Create, key, &ordinary("tide.rs"));
+        for (step, verdict) in [(1, Verdict::Bool(true)), (2, Verdict::Choice(kind.into()))] {
+            let outcome = Outcome::Answer(Answer {
+                verdict,
+                confidence: Some(0.9),
+                model: Some("known".into()),
+            });
+            sim.reply(step * SECOND, step, outcome);
+        }
+        let names: Vec<String> = sim.requests().into_iter().map(|it| it.name).collect();
+        assert_eq!(names, ["popup", "kind"]);
+        sim.row(key)
+    };
+    assert_eq!(run("overlay"), None);
+    let row = run("work").expect("the window is still there");
     assert_eq!(row.undecided[0].causes, ["kind unproven(overlay)"]);
 }
 

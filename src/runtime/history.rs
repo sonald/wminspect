@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::core::facts::{EventId, EventKind, Micros, Value, WindowEvent, WindowKey};
+use crate::core::facts::{EventId, EventKind, Micros, Reason, Value, WindowEvent, WindowKey};
 use crate::dsl::v2::check::{EventQuery, Measure};
 
 /// Events kept at most, whatever the rules ask for.
@@ -14,8 +14,8 @@ pub struct PastEvent {
     pub event: Arc<WindowEvent>,
     pub title: Option<Value>,
     pub app: Option<String>,
-    /// Size after the event.
-    pub size: Option<(i64, i64)>,
+    /// Size of its window after the event, if it is about one.
+    pub size: Result<Option<(i64, i64)>, Reason>,
 }
 
 #[derive(Debug, Default)]
@@ -98,38 +98,42 @@ impl History {
             .filter(move |past| !restricted || (window.is_some() && past.event.window == window))
     }
 
-    /// A number about the selected events, and when it changes if nothing else happens.
+    /// A number about the selected events, unless something about them is not known, and
+    /// when it changes if nothing else happens.
     pub fn measure(
         &self,
         measure: Measure,
         query: &EventQuery,
         window: Option<WindowKey>,
         reach: Reach,
-    ) -> (i64, Option<Micros>) {
+    ) -> (Result<i64, Reason>, Option<Micros>) {
         let mut selected = self.select(query, window, reach).peekable();
         let expires = selected.peek().map(|past| past.event.at + query.last);
         let number = match measure {
-            Measure::Count => selected.count(),
-            Measure::DistinctSizes => {
-                let mut sizes: Vec<_> = selected.filter_map(|past| past.size).collect();
+            Measure::Count => Ok(selected.count()),
+            Measure::DistinctSizes => sizes(selected).map(|mut sizes| {
                 sizes.sort_unstable();
                 sizes.dedup();
                 sizes.len()
-            }
+            }),
             Measure::SizeReversals => {
-                let mut sizes: Vec<_> = selected
-                    .filter(|past| past.event.kind == EventKind::Configure)
-                    .filter_map(|past| past.size)
-                    .collect();
-                sizes.dedup();
-                sizes
-                    .windows(3)
-                    .filter(|three| three[0] == three[2])
-                    .count()
+                let resized = selected.filter(|past| past.event.kind == EventKind::Configure);
+                sizes(resized).map(|mut sizes| {
+                    sizes.dedup();
+                    let threes = sizes.windows(3);
+                    threes.filter(|three| three[0] == three[2]).count()
+                })
             }
         };
-        (number as i64, expires)
+        (number.map(|number| number as i64), expires)
     }
+}
+
+/// The sizes windows had after these events.
+fn sizes<'a>(events: impl Iterator<Item = &'a PastEvent>) -> Result<Vec<(i64, i64)>, Reason> {
+    events
+        .filter_map(|past| past.size.clone().transpose())
+        .collect()
 }
 
 #[cfg(test)]
@@ -161,7 +165,7 @@ mod tests {
                 }),
                 title: None,
                 app: None,
-                size: Some(*size),
+                size: Ok(Some(*size)),
             });
         }
         history
@@ -185,10 +189,10 @@ mod tests {
             };
             history.measure(Measure::Count, &query(500), Some(key(1)), reach)
         };
-        assert_eq!(count(200), (2, Some(500 * MILLISECOND)));
-        assert_eq!(count(499).0, 2);
-        assert_eq!(count(500), (1, Some(600 * MILLISECOND)));
-        assert_eq!(count(600), (0, None));
+        assert_eq!(count(200), (Ok(2), Some(500 * MILLISECOND)));
+        assert_eq!(count(499).0, Ok(2));
+        assert_eq!(count(500), (Ok(1), Some(600 * MILLISECOND)));
+        assert_eq!(count(600), (Ok(0), None));
     }
 
     #[test]
@@ -199,7 +203,7 @@ mod tests {
             upto: 2,
         };
         let (count, _) = history.measure(Measure::Count, &query(500), Some(key(1)), reach);
-        assert_eq!(count, 2);
+        assert_eq!(count, Ok(2));
     }
 
     #[test]
@@ -219,10 +223,24 @@ mod tests {
         };
         let (a, b) = ((100, 100), (120, 100));
         let fight = [a, b, a, b, b, a, b];
-        assert_eq!(measure(&fight, Measure::DistinctSizes), 2);
-        assert_eq!(measure(&fight, Measure::SizeReversals), 4);
+        assert_eq!(measure(&fight, Measure::DistinctSizes), Ok(2));
+        assert_eq!(measure(&fight, Measure::SizeReversals), Ok(4));
         let drag: Vec<_> = (0..8).map(|i| (100 + i, 100)).collect();
-        assert_eq!(measure(&drag, Measure::DistinctSizes), 8);
-        assert_eq!(measure(&drag, Measure::SizeReversals), 0);
+        assert_eq!(measure(&drag, Measure::DistinctSizes), Ok(8));
+        assert_eq!(measure(&drag, Measure::SizeReversals), Ok(0));
+    }
+
+    #[test]
+    fn a_size_that_could_not_be_read_is_not_left_out_of_the_count() {
+        let mut history = history(&[(0, 1, (1, 1)), (10, 1, (2, 2)), (500, 1, (3, 3))]);
+        history.events[0].size = Err(Reason::SnapshotUnavailable);
+        let measure = |measure, ms: u64, upto| {
+            let now = ms * MILLISECOND;
+            history.measure(measure, &query(500), Some(key(1)), Reach { now, upto })
+        };
+        let (unknown, forgotten) = (Err(Reason::SnapshotUnavailable), Some(500 * MILLISECOND));
+        assert_eq!(measure(Measure::DistinctSizes, 20, 2), (unknown, forgotten));
+        assert_eq!(measure(Measure::Count, 20, 2), (Ok(2), forgotten));
+        assert_eq!(measure(Measure::DistinctSizes, 500, 3).0, Ok(2));
     }
 }

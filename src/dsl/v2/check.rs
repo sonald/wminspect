@@ -111,6 +111,24 @@ pub enum Cond {
     Test(Test),
 }
 
+impl Cond {
+    /// Its comparisons, in the order they are written.
+    pub fn tests(&self) -> Vec<&Test> {
+        fn visit<'a>(cond: &'a Cond, found: &mut Vec<&'a Test>) {
+            match cond {
+                Cond::All(items) | Cond::Any(items) => {
+                    items.iter().for_each(|item| visit(item, found));
+                }
+                Cond::Not(item) => visit(item, found),
+                Cond::Test(test) => found.push(test),
+            }
+        }
+        let mut found = Vec::new();
+        visit(self, &mut found);
+        found
+    }
+}
+
 impl Ref {
     /// The field it reads, of whichever window.
     pub fn field(&self) -> Option<FieldId> {
@@ -127,6 +145,17 @@ pub struct Test {
     pub check: Check,
     /// The source, for explanations.
     pub text: String,
+}
+
+impl Test {
+    /// What it compares.
+    pub fn sides(&self) -> impl Iterator<Item = &Ref> {
+        let right = match &self.check {
+            Check::Other { right, .. } => Some(right),
+            _ => None,
+        };
+        [&self.read].into_iter().chain(right)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -298,32 +327,23 @@ impl Compiled {
 
     /// Every comparison, in the order they are written.
     pub fn tests(&self) -> Vec<&Test> {
-        fn visit<'a>(cond: &'a Cond, found: &mut Vec<&'a Test>) {
-            match cond {
-                Cond::All(items) | Cond::Any(items) => {
-                    items.iter().for_each(|item| visit(item, found));
-                }
-                Cond::Not(item) => visit(item, found),
-                Cond::Test(test) => found.push(test),
-            }
-        }
         fn visit_body<'a>(body: &'a [CompiledStmt], found: &mut Vec<&'a Test>) {
             for stmt in body {
                 if let CompiledStmt::When {
                     condition, body, ..
                 } = stmt
                 {
-                    visit(condition, found);
+                    found.extend(condition.tests());
                     visit_body(body, found);
                 }
             }
         }
         let mut found = Vec::new();
         for branch in self.nodes.iter().flat_map(|node| &node.branches) {
-            visit(&branch.when, &mut found);
+            found.extend(branch.when.tests());
         }
         for rule in &self.rules {
-            visit(&rule.condition, &mut found);
+            found.extend(rule.condition.tests());
         }
         for block in &self.blocks {
             visit_body(&block.body, &mut found);

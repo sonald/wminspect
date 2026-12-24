@@ -19,6 +19,8 @@ mod blocks;
 pub mod engine;
 pub mod explain;
 pub mod history;
+#[cfg(test)]
+mod laws;
 pub mod ledger;
 pub mod legacy;
 pub mod logic;

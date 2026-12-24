@@ -44,7 +44,8 @@ pub struct DecisionLine {
     pub state: State,
     /// The branch that held, or the request that was answered.
     pub how: String,
-    /// Branches before that which could not be judged, with the reason.
+    /// Branches before that which could not be judged, with the reason, and why there is
+    /// nothing after them.
     pub unclear: Vec<String>,
 }
 
@@ -188,7 +189,12 @@ impl Engine {
         });
         let mut lines: Vec<_> = open.chain(skipped).collect();
         lines.sort();
-        lines.into_iter().map(|(_, line)| line).collect()
+        let otherwise = match &standing.possible.end {
+            Err(why) if !standing.possible.branches.is_empty() => Some(format!("otherwise {why}")),
+            _ => None,
+        };
+        let lines = lines.into_iter().map(|(_, line)| line);
+        lines.chain(otherwise).collect()
     }
 
     fn describe_request(&self, standing: &Standing) -> String {
@@ -253,8 +259,10 @@ fn deciding(scene: &Scene, cond: &Cond, lines: &mut Vec<String>) {
         Cond::Not(item) => deciding(scene, item, lines),
         Cond::Test(test) => {
             let line = match truth(cond) {
+                Truth::True => test.text.clone(),
                 Truth::False => format!("{} is false: {}", test.text, scene.show(&test.read)),
-                _ => test.text.clone(),
+                // It is settled only together with others.
+                Truth::Unknown(_) => format!("{}: {}", test.text, scene.show(&test.read)),
             };
             if !lines.contains(&line) {
                 lines.push(line);
