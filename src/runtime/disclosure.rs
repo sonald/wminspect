@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{ViewOptions, in_words};
 use crate::core::facts::{FieldId, Sensitivity};
 use crate::dsl::v2::check::{
-    Basis, Compiled, CompiledAction, CompiledBlock, CompiledQuery, CompiledStmt, NodeId,
+    Basis, Compiled, CompiledAction, CompiledQuery, CompiledStmt, LetDef, NodeId, Ref, Test,
 };
 
 /// What to tell the user before the first question, one line for all that give away the same.
@@ -45,56 +45,28 @@ pub fn occasions(
     allowed: &BTreeSet<Sensitivity>,
 ) -> BTreeMap<String, Vec<&'static str>> {
     let mut survey = Survey {
+        program,
         allowed,
-        needed: BTreeMap::new(),
-        asked: BTreeMap::new(),
+        places: Vec::new(),
+        lets: Vec::new(),
     };
-    // Which windows are listed comes first. Then filters work together, and of the rules that
-    // pin a window, or highlight it, one is enough. Evidence is gathered whatever else the
-    // rules say.
-    let mut filters = basis(program, |action| *action == CompiledAction::Filter);
-    let mut pins = basis(program, |action| matches!(action, CompiledAction::Pin(_)));
-    let mut highlights = basis(program, |action| {
-        matches!(action, CompiledAction::Highlight(_))
-    });
-    filters.extend(listing(view));
-    pins.extend(&filters);
-    highlights.extend(&filters);
-    for rule in &program.rules {
-        let occasion = match rule.action {
-            CompiledAction::Filter => &filters,
-            CompiledAction::Pin(_) => &pins,
-            CompiledAction::Highlight(_) => &highlights,
-            CompiledAction::Capture { .. } | CompiledAction::SaveTrace => &rule.uses.basis,
-        };
-        survey.need(rule.uses.nodes.iter().copied(), occasion);
-    }
+    survey.rules(view);
     // An event sets a block off, unless it is about a frame that nobody wants to see.
     let mut event = Basis::from([("events", Sensitivity::Basic)]);
     event.extend(listing(&ViewOptions {
         include_frames: view.include_frames,
         ..ViewOptions::default()
     }));
+    let outside = Place {
+        basis: event,
+        ..Place::default()
+    };
     for block in &program.blocks {
-        survey.body(block, &block.body, &event);
+        let first = program.nodes.len() + survey.lets.len();
+        survey.lets.extend(&block.lets);
+        survey.body(first, &block.body, &outside);
     }
-    // Decisions come after the ones they use, so going backwards every occasion is known.
-    // What a decision looks at itself is part of it: rules, branches and blocks count that as
-    // their own, and a question that would pass it on to someone who may not see it does not.
-    for (id, node) in program.nodes.iter().enumerate().rev() {
-        let Some(occasion) = survey.needed.remove(&id) else {
-            continue;
-        };
-        survey.need(node.nodes.iter().copied(), &occasion);
-        if let Some(query) = &node.otherwise {
-            survey.ask(&node.name, query, &occasion);
-        }
-    }
-    let asked = survey.asked.into_iter().map(|(name, occasion)| {
-        let hidden = occasion.into_iter().filter(|(_, it)| !allowed.contains(it));
-        (name, hidden.map(|(field, _)| field).collect())
-    });
-    asked.collect()
+    survey.finish()
 }
 
 /// What `Engine::left_out` looks at to find the windows to list.
@@ -114,56 +86,184 @@ fn listing(view: &ViewOptions) -> Basis {
         .collect()
 }
 
-/// What rules with such actions look at.
-fn basis(program: &Compiled, wanted: impl Fn(&CompiledAction) -> bool) -> Basis {
-    let rules = program.rules.iter().filter(|rule| wanted(&rule.action));
-    let bases = rules.flat_map(|rule| &rule.uses.basis);
-    bases.map(|(name, group)| (*name, *group)).collect()
+/// Somewhere in the rules where questions can be needed.
+#[derive(Default)]
+struct Place {
+    /// Fields that decide whether they are.
+    basis: Basis,
+    /// Decisions that are looked at there, and all they build on.
+    wants: BTreeSet<usize>,
+    /// Decisions and answers it also depends on, and that are settled before.
+    after: BTreeSet<usize>,
 }
 
 struct Survey<'a> {
+    program: &'a Compiled,
     allowed: &'a BTreeSet<Sensitivity>,
-    /// Decisions that something else depends on, and what decides whether it does.
-    needed: BTreeMap<NodeId, Basis>,
-    asked: BTreeMap<String, Basis>,
+    places: Vec<Place>,
+    /// Questions of event blocks. They are numbered after the decisions.
+    lets: Vec<&'a LetDef>,
 }
 
-impl Survey<'_> {
-    fn need(&mut self, nodes: impl Iterator<Item = NodeId>, occasion: &Basis) {
-        for id in nodes {
-            self.needed.entry(id).or_default().extend(occasion);
+impl<'a> Survey<'a> {
+    /// Which windows are listed comes first. Then filters work together, and of the rules that
+    /// pin a window, or highlight it, one is enough. Evidence is gathered whatever else the
+    /// rules say.
+    fn rules(&mut self, view: &ViewOptions) {
+        let place = |wanted: &dyn Fn(&CompiledAction) -> bool| {
+            let rules = self.program.rules.iter();
+            let rules = rules.filter(|rule| wanted(&rule.action));
+            let mut place = Place::default();
+            for rule in rules {
+                place.basis.extend(&rule.uses.basis);
+                place.wants.extend(self.behind(&rule.uses.nodes));
+            }
+            place
+        };
+        let mut filters = place(&|action| *action == CompiledAction::Filter);
+        filters.basis.extend(listing(view));
+        let mut pins = place(&|action| matches!(action, CompiledAction::Pin(_)));
+        let mut highlights = place(&|action| matches!(action, CompiledAction::Highlight(_)));
+        for place in [&mut pins, &mut highlights] {
+            place.basis.extend(&filters.basis);
+            place.after.extend(&filters.wants);
         }
+        let gathers = |action: &CompiledAction| {
+            matches!(
+                action,
+                CompiledAction::Capture { .. } | CompiledAction::SaveTrace
+            )
+        };
+        let evidence = self.program.rules.iter();
+        let evidence = evidence.filter(|rule| gathers(&rule.action));
+        let evidence = evidence.map(|rule| Place {
+            basis: rule.uses.basis.clone(),
+            wants: self.behind(&rule.uses.nodes),
+            after: BTreeSet::new(),
+        });
+        let evidence: Vec<Place> = evidence.collect();
+        self.places.extend([filters, pins, highlights]);
+        self.places.extend(evidence);
     }
 
-    fn ask(&mut self, name: &str, query: &CompiledQuery, occasion: &Basis) {
-        let may_see = |groups: &BTreeSet<Sensitivity>| groups.is_subset(self.allowed);
-        // With nothing to go by, no question is put.
-        if !query.inputs.iter().any(|input| may_see(&input.groups)) {
-            return;
-        }
-        let asked = self.asked.entry(name.to_string()).or_default();
-        asked.extend(occasion);
-        // What is kept back is not asked for either.
-        let shown = query.decisions().filter(|(_, groups)| may_see(groups));
-        self.need(shown.map(|(id, _)| id), occasion);
-    }
-
-    fn body(&mut self, block: &CompiledBlock, body: &[CompiledStmt], outer: &Basis) {
+    /// The questions of the block are numbered from `first`.
+    fn body(&mut self, first: usize, body: &[CompiledStmt], outer: &Place) {
         for stmt in body {
+            let mut place = Place {
+                basis: outer.basis.clone(),
+                wants: BTreeSet::new(),
+                after: outer.after.union(&outer.wants).copied().collect(),
+            };
             match stmt {
                 CompiledStmt::Let(number) => {
-                    let def = &block.lets[*number];
-                    self.ask(&def.name, &def.query, outer);
+                    let id = first + number;
+                    let def = self.lets[id - self.program.nodes.len()];
+                    place.wants = self.behind(&self.shown(&def.query));
+                    place.wants.insert(id);
                 }
-                CompiledStmt::When { body, uses, .. } => {
-                    let mut occasion = outer.clone();
-                    occasion.extend(&uses.basis);
-                    self.need(uses.nodes.iter().copied(), &occasion);
-                    self.body(block, body, &occasion);
+                CompiledStmt::When {
+                    condition,
+                    body,
+                    uses,
+                    ..
+                } => {
+                    place.basis.extend(&uses.basis);
+                    place.wants = self.behind(&uses.nodes);
+                    let sides = condition.tests().into_iter().flat_map(Test::sides);
+                    place.after.extend(sides.filter_map(|side| match side {
+                        Ref::Let(number) => Some(first + number),
+                        _ => None,
+                    }));
+                    self.body(first, body, &place);
                 }
                 CompiledStmt::Act(_) => {}
             }
+            self.places.push(place);
         }
+    }
+
+    fn may_see(&self, groups: &BTreeSet<Sensitivity>) -> bool {
+        groups.is_subset(self.allowed)
+    }
+
+    /// Decisions a question passes on. What is kept back is not asked for either.
+    fn shown(&self, query: &CompiledQuery) -> BTreeSet<NodeId> {
+        let shown = query.decisions().filter(|(_, groups)| self.may_see(groups));
+        shown.map(|(id, _)| id).collect()
+    }
+
+    /// These decisions and all they build on.
+    fn behind(&self, nodes: &BTreeSet<NodeId>) -> BTreeSet<usize> {
+        let mut found = BTreeSet::new();
+        let mut open: Vec<NodeId> = nodes.iter().copied().collect();
+        while let Some(id) = open.pop() {
+            if found.insert(id) {
+                let node = &self.program.nodes[id];
+                open.extend(&node.nodes);
+                open.extend(node.otherwise.iter().flat_map(|query| self.shown(query)));
+            }
+        }
+        found
+    }
+
+    /// Whether a question is needed also depends on what has been answered before, and so on
+    /// whether that was needed somewhere else: of `any(a, b)` nothing is asked about `a` once
+    /// `b` is known to hold.
+    fn finish(self) -> BTreeMap<String, Vec<&'static str>> {
+        let nodes = self.program.nodes.iter();
+        let nodes = nodes.map(|node| (&node.name, node.otherwise.as_ref()));
+        let lets = self.lets.iter().map(|def| (&def.name, Some(&def.query)));
+        let questions: Vec<_> = nodes.chain(lets).collect();
+        let mut occasions = vec![Basis::new(); questions.len()];
+        loop {
+            let before = occasions.clone();
+            for place in &self.places {
+                let mut occasion = place.basis.clone();
+                for &id in place.wants.iter().chain(&place.after) {
+                    occasion.extend(&occasions[id]);
+                }
+                for &id in &place.wants {
+                    occasions[id].extend(&occasion);
+                }
+            }
+            // Those that ask the same share the answer.
+            for (a, (_, query)) in questions.iter().enumerate() {
+                for (b, (_, other)) in questions[..a].iter().enumerate() {
+                    if let (Some(query), Some(other)) = (query, other)
+                        && query.fingerprint == other.fingerprint
+                    {
+                        let both = [&occasions[a], &occasions[b]].into_iter().flatten();
+                        let both: Basis = both.map(|(field, it)| (*field, *it)).collect();
+                        (occasions[a], occasions[b]) = (both.clone(), both);
+                    }
+                }
+            }
+            if occasions == before {
+                break;
+            }
+        }
+        let needed: BTreeSet<usize> = self
+            .places
+            .iter()
+            .flat_map(|it| &it.wants)
+            .copied()
+            .collect();
+        let mut hidden: BTreeMap<String, Basis> = BTreeMap::new();
+        for id in needed {
+            let (name, query) = questions[id];
+            // With nothing to go by, no question is put.
+            let is_put =
+                query.is_some_and(|it| it.inputs.iter().any(|it| self.may_see(&it.groups)));
+            if is_put {
+                let fields = occasions[id].iter().map(|(field, it)| (*field, *it));
+                let fields = fields.filter(|(_, it)| !self.allowed.contains(it));
+                hidden.entry(name.clone()).or_default().extend(fields);
+            }
+        }
+        let hidden = hidden.into_iter();
+        hidden
+            .map(|(name, fields)| (name, fields.into_keys().collect()))
+            .collect()
     }
 }
 
@@ -224,6 +324,19 @@ mod tests {
                      when window.title=\"a\" { let why = decide(\"Why?\", inputs=[window.id]);
                          when why { pin; } } }",
                 "why",
+            ),
+            // Once `kept` holds, there is no need to ask, and the title decides who asks for it.
+            (
+                "decision kept: Bool = decide(\"Kept?\", inputs=[wm.type]);
+                 any(wanted, kept): pin; any(window.title=\"a\", kept): save_trace;",
+                "kept and wanted",
+            ),
+            (
+                "decision kept: Bool = decide(\"Kept?\", inputs=[wm.type]);
+                 on map { let same = decide(\"Kept?\", inputs=[wm.type]);
+                     when any(wanted, same) { pin; } }
+                 any(window.title=\"a\", kept): save_trace;",
+                "kept, same and wanted",
             ),
             // What is kept back is not asked for, so nobody hears of `wanted` here.
             (
@@ -300,12 +413,13 @@ mod tests {
         assert_eq!(
             told(rules, &[Basic, Project]),
             [
-                "whether the model is asked about wanted can depend on window.title, wm.host and wm.pid, which it may not see",
-                "whether the model is asked about about_it can depend on window.title and wm.pid, which it may not see",
+                "whether the model is asked about about_it and wanted can depend on window.title, wm.host and wm.pid, which it may not see",
             ]
         );
         let all = told(rules, &[Basic]).join("\n");
-        assert!(all.contains("context.project, window.mentions_project, window.title and wm.pid"));
+        assert!(all.contains(
+            "context.project, window.mentions_project, window.title, wm.host and wm.pid"
+        ));
     }
 
     #[test]
