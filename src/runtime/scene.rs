@@ -84,11 +84,12 @@ pub struct Standing {
     pub question: Option<Question>,
     /// The answer to that, or why there is none.
     pub answer: Result<Value, Why>,
-    /// Whether that counts when it comes to hiding windows.
+    /// Whether that may hide windows, going by the record of whoever gave it.
     pub backed: bool,
-    /// Whether every question behind it would be the same without the answers that nothing
-    /// backs. Then it would come to the same without them, or to less, but to nothing else.
-    pub firm: bool,
+    /// How to find out that every question behind it would be the same without the answers
+    /// that nothing backs. Then it would come to the same without them, or to less, but to
+    /// nothing else.
+    pub firm: Next,
     /// When a failed question may be put again.
     pub retry: Option<Micros>,
     /// Branches that are about something the window does not have, counted from 1.
@@ -114,7 +115,7 @@ impl Default for Standing {
             question: None,
             answer: Err(Why::Missing(Reason::NoBranch)),
             backed: true,
-            firm: true,
+            firm: Next::Done,
             retry: None,
             skipped: Vec::new(),
             revision: 0,
@@ -154,12 +155,14 @@ impl Standing {
         self.result = self.possible.single();
     }
 
-    /// Whether a question that passes this on might be another one without the answers that
-    /// nothing backs. It would then have no value, or one that comes from other questions.
-    pub(super) fn is_doubtful(&self) -> bool {
-        match self.result {
-            Ok(_) => self.strict.is_some(),
-            Err(_) => !self.firm,
+    /// How to find out that a question which passes this on would be the same without the
+    /// answers that nothing backs.
+    pub(super) fn to_be_sure(&self) -> Next {
+        match (&self.result, &self.strict) {
+            (Ok(_), None) => Next::Done,
+            (Ok(_), Some(strict)) => strict.to_one(),
+            // Other questions might have led to a value.
+            (Err(_), _) => self.firm.clone(),
         }
     }
 }
@@ -171,8 +174,8 @@ struct Inputs {
     any: bool,
     /// Whether something was kept back.
     withheld: bool,
-    /// Whether they would be the same without the answers that nothing backs.
-    firm: bool,
+    /// How to find out that they would be the same without the answers that nothing backs.
+    firm: Next,
     /// What has to be settled before the question can be put.
     open: Option<Why>,
 }
@@ -527,7 +530,7 @@ impl Scene<'_> {
     pub fn doubt(&self, node: &Node, id: NodeId, ledger: &Ledger, result: &mut Standing) {
         let is_sure = |id: &NodeId| {
             let node = &self.nodes[*id];
-            node.strict.is_none() && !node.is_doubtful()
+            node.strict.is_none() && node.to_be_sure() == Next::Done
         };
         if result.backed && result.reads.nodes.iter().all(is_sure) {
             return;
@@ -542,18 +545,28 @@ impl Scene<'_> {
         }
         let end = match (held, &result.answer) {
             (Some((_, value)), _) => Ok(value),
-            (None, Ok(value)) if !result.backed => Err(unproven(value)),
+            (None, Ok(value)) => match &result.firm {
+                Next::Done if result.backed => Ok(value.clone()),
+                // It may still turn out to be the answer to the right question.
+                firm => Err(match firm.why() {
+                    Some(why) if result.backed => why,
+                    _ => unproven(value),
+                }),
+            },
             // To another question there might have been an answer.
-            (None, Err(Why::Missing(_) | Why::Failed(_))) if !result.firm => {
+            (None, Err(Why::Missing(_) | Why::Failed(_))) if result.firm != Next::Done => {
                 Err(Why::Missing(Reason::Upstream("unproven".into())))
             }
             (None, answer) => answer.clone(),
         };
         let strict = Possible { branches, end };
-        let same = strict == result.possible || strict.single().is_ok();
+        let same_value = result.result.is_ok() && strict.single() == result.result;
+        let same = strict == result.possible || same_value;
         result.strict = (!same).then_some(strict);
-        let mut nodes = result.reads.nodes.iter().map(|id| &self.nodes[*id]);
-        result.firm &= nodes.all(|node| node.firm || !node.is_doubtful());
+        for id in &result.reads.nodes {
+            let node = &self.nodes[*id];
+            result.firm = result.firm.and(&node.firm.or(&node.to_be_sure()));
+        }
     }
 
     /// The branches that may hold, down to the first one that does.
@@ -607,7 +620,7 @@ impl Scene<'_> {
             (Some(model), None) => {
                 let question = Question::new(query, inputs.shown, model);
                 let (state, retry) = ledger.state(&question.key, self.clock);
-                result.backed = inputs.firm && ledger.is_proven(&question.key);
+                result.backed = ledger.is_proven(&question.key);
                 result.firm = inputs.firm;
                 result.via = ledger.via(&question.key, None);
                 result.retry = retry;
@@ -645,7 +658,7 @@ impl Scene<'_> {
             shown: Vec::new(),
             any: false,
             withheld: false,
-            firm: true,
+            firm: Next::Done,
             open: None,
         };
         let (mut waiting, mut wants) = (None, Vec::new());
@@ -658,7 +671,7 @@ impl Scene<'_> {
                 }
                 InputSource::Value(what) => {
                     if let Ref::Node(id) = what {
-                        inputs.firm &= !self.nodes[*id].is_doubtful();
+                        inputs.firm = inputs.firm.and(&self.nodes[*id].to_be_sure());
                     }
                     let is_decision = matches!(what, Ref::Node(_) | Ref::Let(_));
                     Content::Fact(match self.read(what, reads) {

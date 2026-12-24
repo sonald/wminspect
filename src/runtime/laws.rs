@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use super::engine::{Engine, weigh};
 use super::ledger::{Ledger, Question};
-use super::logic::{Truth, Why};
+use super::logic::{Next, Truth, Why};
+use super::possible::Possible;
 use super::random::{self, Random, Shape, World};
 use super::scene::{Reads, Standing};
 use super::*;
@@ -325,12 +326,33 @@ fn what_is_not_asked_would_change_nothing() {
             desk.step(at, inputs);
             now = at;
         }
-        let (looks, asked) = (desk.looks(), desk.asked.len());
+        // Where nothing is left to ask, a decision has no value, with all answers or with those
+        // that count when it comes to hiding a window.
+        let gave_up = |desk: &Desk| -> Vec<[bool; 2]> {
+            let nodes = desk.engine.windows.values().flat_map(|it| &it.nodes);
+            let given_up = |possible: &Possible| {
+                matches!(possible.single(), Err(Why::Missing(_) | Why::Failed(_)))
+            };
+            nodes
+                .map(|node| {
+                    let strict = node.strict.as_ref().unwrap_or(&node.possible);
+                    [given_up(&node.possible), given_up(strict)]
+                })
+                .collect()
+        };
+        let (looks, given_up, asked) = (desk.looks(), gave_up(&desk), desk.asked.len());
         desk.ask_everything(now);
         let all = desk.asked.len();
         seen.note("a question that was not put", all > asked);
         seen.note("a question that was", asked > 0);
         assert_eq!(desk.looks(), looks, "seed {seed}: {asked} of {all}\n{text}");
+        for (number, (before, after)) in given_up.iter().zip(gave_up(&desk)).enumerate() {
+            seen.note("a decision that was given up", before[1]);
+            assert!(
+                before[0] <= after[0] && before[1] <= after[1],
+                "seed {seed}: decision {number} {before:?} {after:?}\n{text}"
+            );
+        }
     }
     seen.at_least(20);
 }
@@ -648,10 +670,11 @@ fn answers_that_nothing_backs_hide_no_window() {
                     let (Some(shown), Some(other)) = (shown(node), shown(other)) else {
                         continue;
                     };
-                    seen.note("passed on without a doubt", !node.is_doubtful());
-                    seen.note("passed on with a doubt", node.is_doubtful());
+                    let is_sure = node.to_be_sure() == Next::Done;
+                    seen.note("passed on without a doubt", is_sure);
+                    seen.note("passed on with a doubt", !is_sure);
                     assert!(
-                        node.is_doubtful() || shown == other,
+                        !is_sure || shown == other,
                         "seed {seed} step {step} {key} decision {number}: {shown:?} {other:?}\n{text}"
                     );
                 }

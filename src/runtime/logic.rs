@@ -99,6 +99,15 @@ impl Next {
         }
     }
 
+    /// The other way round: why something is open that takes this step.
+    pub fn why(&self) -> Option<Why> {
+        match self {
+            Next::Wait(request) => Some(Why::Pending(*request)),
+            Next::Ask(wants) => Some(Why::Idle(wants.clone())),
+            Next::Done | Next::Stuck => None,
+        }
+    }
+
     pub fn is_possible(&self) -> bool {
         *self != Next::Stuck
     }

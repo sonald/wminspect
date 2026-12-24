@@ -635,6 +635,60 @@ fn doubt_carries_over_by_way_of_what_cannot_be_decided() {
     assert_eq!(run("vague", Verdict::Abstain), None);
 }
 
+/// The branch may be the wrong one, but another question can show that it leads to the right
+/// value. Then what was asked with that value was the right question, too.
+#[test]
+fn a_doubt_that_another_answer_can_lift_is_worth_the_question() {
+    let rules = "enum Kind { work, overlay }
+        decision popup: Bool = decide(\"is it a popup\", inputs=[window.title]);
+        decision role: Kind {
+            when popup => work;
+            otherwise choose(\"what role\", inputs=[window.title], options=Kind);
+        }
+        decision kind: Kind = choose(\"what is it\", inputs=[role, window.title], options=Kind);
+        kind=work: filter;";
+    for (role, open) in [("work", None), ("overlay", Some(false))] {
+        let mut policy = measured(Some(0.8));
+        let records = policy
+            .profile
+            .as_mut()
+            .unwrap()
+            .models
+            .get_mut("known")
+            .unwrap();
+        records.push(profile::Record {
+            question: "what role".into(),
+            ..records[0].clone()
+        });
+        records[0].inputs = ["role", "window.title"].map(String::from).into();
+        let config = Config {
+            model: Some(policy),
+            ..Default::default()
+        };
+        let mut sim = Sim::new(rules, config);
+        let key = window(1, 1);
+        sim.happens(0, EventKind::Create, key, &ordinary("tide.rs"));
+        let verdicts = [
+            ("popup", Verdict::Bool(true)),
+            ("kind", Verdict::Choice("overlay".into())),
+            ("role", Verdict::Choice(role.into())),
+        ];
+        for (number, (name, verdict)) in verdicts.into_iter().enumerate() {
+            assert!(sim.row(key).unwrap().undecided[0].open);
+            let request = sim.requests()[number].clone();
+            assert_eq!(request.name, name);
+            let outcome = Outcome::Answer(Answer {
+                verdict,
+                confidence: Some(0.9),
+                model: Some("known".into()),
+            });
+            sim.reply(request.id * SECOND, request.id, outcome);
+        }
+        let row = sim.row(key);
+        assert_eq!(row.map(|row| row.undecided[0].open), open, "{role}");
+    }
+}
+
 /// An answer that nothing backs may have led to the wrong branch. Then what comes after the
 /// branch matters as well.
 #[test]

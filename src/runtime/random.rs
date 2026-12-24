@@ -254,7 +254,8 @@ impl Writer<'_> {
                 known.extend(["previous".into(), "events.last(1s)".into()]);
             }
         }
-        let inputs: Vec<String> = (0..1 + self.random.below(3))
+        let most = if self.shape.deep { 2 } else { 3 };
+        let inputs: Vec<String> = (0..1 + self.random.below(most))
             .filter_map(|_| self.random.take(&mut known))
             .collect();
         if !self.shape.repeats {
@@ -285,9 +286,10 @@ impl Writer<'_> {
             _ => "",
         };
         writeln!(self.text, "decision {name}: {}{requires} {{", kind.name()).unwrap();
-        let branches = self.random.below(4);
+        let (most, depth) = if self.shape.deep { (2, 1) } else { (3, 2) };
+        let branches = self.random.below(most + 1);
         for _ in 0..branches {
-            let when = self.condition(2);
+            let when = self.condition(depth);
             let value = self.random.one(kind.values());
             writeln!(self.text, "    when {when} => {value};").unwrap();
         }
@@ -723,7 +725,8 @@ pub fn records(random: &mut Random, program: &Compiled, percent: u64) -> Profile
 /// All a session may be started with.
 pub fn config(random: &mut Random, program: &Compiled) -> Config {
     use Sensitivity::*;
-    let profile = random.chance(60).then(|| records(random, program, 50));
+    let share = random.one(&[50, 100]);
+    let profile = random.chance(60).then(|| records(random, program, share));
     let model = ModelPolicy {
         provider: "mock".to_string(),
         model: "m".to_string(),

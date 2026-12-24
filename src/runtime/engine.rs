@@ -1452,8 +1452,9 @@ mod tests {
             let nodes = engine.windows.values().flat_map(|window| &window.nodes);
             nodes
                 .map(|node| {
-                    let possible = (node.possible.clone(), node.strict.clone(), node.firm);
-                    (possible, node.via.clone(), node.skipped.clone())
+                    let possible = (node.possible.clone(), node.strict.clone());
+                    let how = (node.firm.clone(), node.via.clone());
+                    (possible, how, node.skipped.clone())
                 })
                 .collect()
         };

@@ -54,11 +54,12 @@ impl Possible {
 
     /// The value if there is only one, and otherwise why not.
     pub fn single(&self) -> Result<Value, Why> {
-        match self.to_one() {
-            Next::Done => return self.end.clone(),
-            Next::Wait(request) => return Err(Why::Pending(request)),
-            Next::Ask(wants) => return Err(Why::Idle(wants)),
-            Next::Stuck => {}
+        let next = self.to_one();
+        if next == Next::Done {
+            return self.end.clone();
+        }
+        if let Some(why) = next.why() {
+            return Err(why);
         }
         // What a recording leaves out was known at the time, so there is no telling.
         let lost = self.branches.iter().find_map(|branch| branch.when.lost());
@@ -71,7 +72,7 @@ impl Possible {
     }
 
     /// How to get down to a single value.
-    fn to_one(&self) -> Next {
+    pub fn to_one(&self) -> Next {
         let end = match &self.end {
             Ok(_) => Next::Done,
             Err(why) => Next::of(why),
