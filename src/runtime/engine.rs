@@ -1491,16 +1491,25 @@ mod tests {
                     };
                     *reached.entry(what).or_default() += 1;
                 }
+                let place = || {
+                    let inputs = serde_json::to_string(&inputs).unwrap();
+                    format!("seed {seed} step {step}\n{text}\n{inputs}")
+                };
+                // What is known about the active window is kept twice.
+                if engine
+                    .active
+                    .is_some_and(|key| engine.windows.contains_key(&key))
+                {
+                    let copies = engine.session.clone();
+                    engine.describe_active(now);
+                    assert_eq!(engine.session, copies, "{}", place());
+                }
                 let before = standings(&engine);
                 for window in engine.windows.values_mut().filter(|window| !window.asleep) {
                     window.redo = true;
                 }
                 engine.runs.values_mut().for_each(Run::revisit);
                 let more = engine.step(now, Vec::new());
-                let place = || {
-                    let inputs = serde_json::to_string(&inputs).unwrap();
-                    format!("seed {seed} step {step}\n{text}\n{inputs}")
-                };
                 assert_eq!(more, [], "{}", place());
                 assert_eq!(standings(&engine), before, "{}", place());
                 let next = engine.next_wake();
