@@ -6,16 +6,19 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use super::checkup::{Checkup, Problem};
 use super::engine::{Engine, weigh};
 use super::ledger::{Ledger, Question};
 use super::logic::{Next, Truth, Why};
 use super::possible::Possible;
 use super::random::{self, Random, Shape, World};
 use super::scene::{Reads, Standing};
+use super::worlds::with_all_behind;
 use super::*;
 use crate::core::facts::*;
+use crate::dsl::v2::ast::OnUnknown;
 use crate::dsl::v2::check::{
-    Compiled, CompiledAction, CompiledQuery, CompiledRule, InputDef, InputSource, Ref,
+    Compiled, CompiledAction, CompiledQuery, CompiledRule, InputDef, InputSource, NodeId, Ref,
 };
 
 /// What there is to see of a window.
@@ -41,6 +44,8 @@ struct Desk<'a> {
     engine: Engine,
     answer: Box<dyn Fn(&Request) -> Outcome + 'a>,
     asked: Vec<Request>,
+    /// What rules and event blocks have done.
+    acts: BTreeSet<String>,
 }
 
 impl<'a> Desk<'a> {
@@ -53,6 +58,7 @@ impl<'a> Desk<'a> {
             engine: Engine::new(program.clone(), config.clone()),
             answer: Box::new(answer),
             asked: Vec::new(),
+            acts: BTreeSet::new(),
         }
     }
 
@@ -61,9 +67,15 @@ impl<'a> Desk<'a> {
             let effects = self.engine.step(at, inputs);
             inputs = Vec::new();
             for effect in effects {
-                if let Effect::Ask(request) = effect {
-                    inputs.push(receipt(&request, (self.answer)(&request)));
-                    self.asked.push(request);
+                match effect {
+                    Effect::Ask(request) => {
+                        inputs.push(receipt(&request, (self.answer)(&request)));
+                        self.asked.push(request);
+                    }
+                    Effect::Act(action) => {
+                        self.acts.insert(action.id);
+                    }
+                    _ => {}
                 }
             }
             if inputs.is_empty() {
@@ -130,6 +142,12 @@ impl<'a> Desk<'a> {
         rules
             .filter(|(rule, _)| rule.action == CompiledAction::Filter)
             .any(|(_, truth)| truth == Some(false))
+    }
+
+    /// What the decisions come to for a window, where that is clear.
+    fn values(&self, key: WindowKey) -> Vec<Option<Value>> {
+        let nodes = self.engine.windows[&key].nodes.iter();
+        nodes.map(|node| node.possible.single().ok()).collect()
     }
 
     /// What the rules make of a window, one by one.
@@ -303,6 +321,180 @@ fn nothing_certain_is_taken_back_when_more_is_known() {
                         );
                     }
                 }
+            }
+        }
+    }
+    seen.at_least(20);
+}
+
+/// Whatever windows there are and whatever is known about them.
+#[test]
+fn what_the_checkup_says_never_happens_does_not() {
+    let mut seen = Seen::default();
+    for seed in 0..random::runs(700) {
+        let mut random = Random(seed);
+        let shape = Shape {
+            deep: random.chance(30),
+            ..Shape::EVERYTHING
+        };
+        let (text, program) = random::program(&mut random, shape);
+        let problems = Checkup::of(&program).problems;
+        let mut config = patient(random::config(&mut random, &program));
+        if let Some(model) = &mut config.model {
+            model.profile = None;
+        }
+        let script = World::default().script(&mut random, 25);
+        let mut vague = Desk::new(&program, &config, |request| random::answer(request, seed));
+        let mut clear = Desk::new(&program, &config, |request| random::opinion(request, seed));
+        for (step, (at, inputs)) in script.into_iter().enumerate() {
+            clear.step(at, random::clear_up(&mut random, &inputs));
+            clear.ask_everything(at);
+            vague.step(at, inputs);
+            for desk in [&vague, &clear] {
+                for (key, window) in &desk.engine.windows {
+                    let holds = |rule: &usize| desk.truths(*key)[*rule] == Some(true);
+                    for problem in &problems {
+                        let happens = match problem {
+                            Problem::Rule(number) => holds(number),
+                            Problem::Filters(rules) => rules.iter().all(holds),
+                            Problem::Branch { node, number, .. } => {
+                                let node = &window.nodes[*node];
+                                let is_certain = node.possible.branches.is_empty();
+                                is_certain && node.via == Via::Branch(*number)
+                            }
+                            Problem::When { .. } | Problem::Question(_) => false,
+                        };
+                        assert!(
+                            !happens,
+                            "seed {seed} step {step} {key} {problem:?}\n{text}"
+                        );
+                    }
+                }
+            }
+        }
+        for problem in &problems {
+            if let Problem::When { block, path, .. } = problem {
+                let path: Vec<String> = path.iter().map(usize::to_string).collect();
+                let inside = format!("on{block}.{}.", path.join("."));
+                let mut acts = vague.acts.iter().chain(&clear.acts);
+                let happens = acts.any(|act| act.starts_with(&inside));
+                assert!(!happens, "seed {seed} {problem:?}\n{text}");
+            }
+            seen.note("rule", matches!(problem, Problem::Rule(_)));
+            seen.note("branch", matches!(problem, Problem::Branch { .. }));
+            seen.note("when", matches!(problem, Problem::When { .. }));
+            seen.note("filters", matches!(problem, Problem::Filters(_)));
+        }
+    }
+    seen.at_least(5);
+}
+
+/// An answer that the checkup says makes no difference makes none, as long as the other
+/// decisions have a value. Otherwise it may be enough to see what comes out with any value,
+/// but never that something else does.
+#[test]
+fn answers_that_the_checkup_calls_useless_change_nothing() {
+    let mut seen = Seen::default();
+    for seed in 0..random::runs(400) {
+        let mut random = Random(seed);
+        let shape = Shape {
+            deep: random.chance(30),
+            moot: true,
+            ..Shape::EVERYTHING
+        };
+        let (text, program) = random::program(&mut random, shape);
+        let problems = Checkup::of(&program).problems.into_iter();
+        let useless = problems.filter_map(|problem| match problem {
+            Problem::Question(id) => Some(id),
+            _ => None,
+        });
+        let useless: BTreeSet<NodeId> = useless.collect();
+        // What can act, and the decisions that it depends on.
+        let rules = program.rules.iter().enumerate();
+        let rules = rules.map(|(number, rule)| (format!("rule{number}/"), &rule.uses.nodes));
+        let blocks = program.blocks.iter().enumerate();
+        let blocks = blocks.map(|(number, block)| (format!("on{number}."), &block.nodes));
+        let actors = rules.chain(blocks);
+        let actors = actors.map(|(name, nodes)| (name, with_all_behind(&program, nodes.clone())));
+        let actors: Vec<(String, BTreeSet<NodeId>)> = actors.collect();
+        if actors
+            .iter()
+            .all(|(_, behind)| behind.is_disjoint(&useless))
+        {
+            continue;
+        }
+        let mut config = patient(random::config(&mut random, &program));
+        if let Some(model) = &mut config.model {
+            model.profile = None;
+            model.min_confidence = 0.0;
+        }
+        // Another answer every second time, and never none.
+        let answer = |request: &Request, first: u64| {
+            let is_this =
+                |it: &CompiledQuery| (it.ask, &it.prompt) == (request.ask, &request.prompt);
+            let useless = useless
+                .iter()
+                .filter_map(|id| program.nodes[*id].otherwise.as_ref());
+            // Others may ask the same and make something of the answer.
+            let same = program.queries().filter(|it| is_this(it)).count();
+            let is_useless = useless.filter(|it| is_this(it)).count() == same;
+            let first = seed + if is_useless { first } else { 0 };
+            let mut answers = (first..).step_by(2).map(|it| random::opinion(request, it));
+            let is_real =
+                |it: &Outcome| !matches!(it, Outcome::Answer(it) if it.verdict == Verdict::Abstain);
+            answers.find(is_real).unwrap()
+        };
+        let mut desks =
+            [0, 1].map(|first| Desk::new(&program, &config, move |request| answer(request, first)));
+        // Decisions mostly have a value then.
+        let is_full = random.chance(70);
+        // Those that have had one all the time.
+        let all = 0..program.nodes.len();
+        let mut settled: BTreeSet<NodeId> = all.clone().collect();
+        let script = World::default().script(&mut random, 25);
+        for (step, (at, inputs)) in script.into_iter().enumerate() {
+            let inputs = match is_full {
+                true => random::fill_in(&mut random, &inputs),
+                false => random::clear_up(&mut random, &inputs),
+            };
+            for desk in &mut desks {
+                desk.step(at, inputs.clone());
+                desk.ask_everything(at);
+            }
+            let place = || format!("seed {seed} step {step} {useless:?}\n{text}");
+            for key in desks[0].engine.keys() {
+                let values = desks.each_ref().map(|desk| desk.values(key));
+                let is_clear = |id: &NodeId| values.iter().all(|values| values[*id].is_some());
+                let is_changed = |id: &NodeId| is_clear(id) && values[0][*id] != values[1][*id];
+                settled.retain(is_clear);
+                let truths = desks.each_ref().map(|desk| desk.truths(key));
+                for (number, rule) in program.rules.iter().enumerate() {
+                    let [one, two] = [truths[0][number], truths[1][number]];
+                    // Only a filter that marks windows makes something of a condition that
+                    // neither holds nor fails.
+                    let marks =
+                        rule.action == CompiledAction::Filter && rule.on_unknown == OnUnknown::Show;
+                    let is_same = one == two || !marks && one.max(two) != Some(true);
+                    let behind = &actors[number].1;
+                    let is_settled = behind.iter().all(is_clear);
+                    let is_open = !is_settled && (one.is_none() || two.is_none());
+                    let name = &rule.name;
+                    assert!(
+                        is_same || is_open,
+                        "{key} {name} {one:?} {two:?} {}",
+                        place()
+                    );
+                    seen.note("rule", is_settled && behind.iter().any(is_changed));
+                }
+            }
+            // Something to see here only comes up once in a hundred programs.
+            for (name, behind) in &actors {
+                let acts = desks.each_ref().map(|desk| {
+                    let acts = desk.acts.iter().filter(|act| act.starts_with(name));
+                    acts.collect::<Vec<_>>()
+                });
+                let is_same = acts[0] == acts[1] || !behind.is_subset(&settled);
+                assert!(is_same, "{acts:?} {}", place());
             }
         }
     }

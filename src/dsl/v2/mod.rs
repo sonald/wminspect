@@ -80,7 +80,7 @@ mod tests {
             .map(str::trim_start)
             .filter(|block| block.starts_with("version 2;"))
             .collect();
-        assert_eq!(examples.len(), 4);
+        assert_eq!(examples.len(), 5);
         for example in examples {
             let program = parse(example).unwrap_or_else(|errors| panic!("{example}\n{errors:?}"));
             compile(&program).unwrap_or_else(|errors| panic!("{example}\n{errors:?}"));

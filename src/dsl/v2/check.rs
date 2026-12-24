@@ -36,7 +36,7 @@ pub enum ValueType {
 }
 
 impl ValueType {
-    fn of(field: FieldId) -> Self {
+    pub(crate) fn of(field: FieldId) -> Self {
         match field.field_type() {
             FieldType::Bool => ValueType::Bool,
             FieldType::Int => ValueType::Int,
@@ -92,7 +92,7 @@ pub struct EventQuery {
 }
 
 /// Anything with a value.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ref {
     Field(FieldId),
     Node(NodeId),
@@ -185,6 +185,7 @@ pub struct CompiledBranch {
     pub when: Cond,
     pub value: Value,
     pub text: String,
+    pub at: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -264,6 +265,7 @@ pub struct Node {
     pub nodes: BTreeSet<NodeId>,
     /// What its value gives something away of, whichever branch it comes from.
     pub basis: Basis,
+    pub at: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -283,6 +285,7 @@ pub struct CompiledRule {
     pub on_unknown: OnUnknown,
     pub action: CompiledAction,
     pub uses: Uses,
+    pub at: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -301,6 +304,7 @@ pub enum CompiledStmt {
         /// If it looks at recent events, it holds for a whole burst of them, of which only
         /// the first one acts.
         uses: Box<Uses>,
+        at: Span,
     },
     Act(CompiledAction),
 }
@@ -1263,6 +1267,7 @@ impl Checker {
                     when,
                     value,
                     text: branch.when.to_string(),
+                    at: branch.at,
                 });
             }
         }
@@ -1305,6 +1310,7 @@ impl Checker {
             otherwise: otherwise.map(Arc::new),
             nodes: uses.nodes,
             basis: uses.basis,
+            at: decision.at,
         })
     }
 
@@ -1375,6 +1381,7 @@ impl Checker {
             on_unknown: rule.on_unknown.unwrap_or_default(),
             action: action?,
             uses,
+            at: rule.at,
         })
     }
 
@@ -1445,7 +1452,7 @@ impl Checker {
                 Stmt::When {
                     condition,
                     body: inner,
-                    ..
+                    at,
                 } => {
                     let cond = self.condition(condition, Some(scope), &mut uses);
                     let inner = self.body(inner, scope);
@@ -1455,6 +1462,7 @@ impl Checker {
                             text: condition.to_string(),
                             body: inner,
                             uses: Box::new(uses.clone()),
+                            at: *at,
                         });
                     }
                 }

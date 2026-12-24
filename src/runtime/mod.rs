@@ -16,6 +16,7 @@ use crate::core::facts::{
 use crate::dsl::v2::ast::Ask;
 
 mod blocks;
+pub mod checkup;
 pub mod disclosure;
 pub mod engine;
 pub mod explain;
@@ -37,6 +38,7 @@ pub mod replay;
 pub mod scene;
 pub mod session;
 pub mod table;
+mod worlds;
 
 pub use engine::Engine;
 pub use profile::Profile;

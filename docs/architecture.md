@@ -67,6 +67,7 @@ graph LR
 - **runtime/table**: What the comparisons of decisions and rules came to for each window: yes, no or open. After a change only those that read what has changed are made again, and only where one comes out differently there is more to do. Most changes end there.
 - **runtime/possible**: What a decision can come to while something it depends on is not known: every value of a branch that may hold, and of what comes after it. A filter drops a window only if none of them would keep it.
 - **runtime/disclosure**: Which fields decide whether a question is put. Being asked tells a service something about them, so wminspect names those it may not see.
+- **runtime/checkup**, **runtime/worlds**: What is wrong with rules whatever there is on the screen, for `sheet --check`. In a world every field has a value or is not there, and every question has an answer. Rules can only tell so many worlds apart, and the search goes through these for one in which a condition holds, a branch decides, a window passes all filters, or another answer makes a difference. If there is none, that is a mistake.
 - **runtime/ledger**: Which questions are under way and which answers are known. An answer only reaches a window through the question that window has now, so a late one ends up in the history.
 - **runtime/profile**: What was measured about models, by name and question: what their numbers mean, and when an answer may hide a window. Recordings keep the raw answers and the records.
 - **providers**: Whoever answers: a script for tests, or a decision service. They have a bounded queue and never block the engine.
@@ -83,6 +84,7 @@ Whatever the rules are, the following holds. The tests in `runtime/laws` try it 
 7. One burst of events is reported once.
 8. Being asked tells a model nothing it may not see, unless the user was warned.
 9. An answer about a title that a window no longer has, or about a window that is gone, never shows, in whatever order things happen.
+10. What `sheet --check` says never happens does not, and an answer that it says makes no difference makes none once everything else is known.
 
 What the rules mean is also written down in Lean 4, in `formal/`, function by function as the engine works it out. This much is proven about that model, for all rules, windows and answers:
 
@@ -102,7 +104,7 @@ The proofs do not cover everything:
 - That nothing changes before the engine looks again is proven for rules that compare what can be compared and pass neither clocks nor numbers of events on to a question. The checker lets no others through. That is not proven either, but looked at in each of the random cases.
 - The model remembers every event, the engine 50,000 at most. What becomes of numbers and questions about events that had to be dropped is only covered by tests.
 - Of event blocks there is only how a condition about recent events deals with bursts.
-- The laws 3 and 8 are only tested.
+- The laws 3, 8 and 10 are only tested. The search of `sheet --check` is compared with going through all worlds of small random programs.
 
 ## Diagrams
 

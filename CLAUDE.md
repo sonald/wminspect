@@ -76,6 +76,7 @@ cargo bench
 
 # Rule management
 ./target/debug/wminspect sheet --compile rules.rule compiled.json
+./target/debug/wminspect sheet --check rules.rule
 ./target/debug/wminspect --rules rules.rule
 ```
 
@@ -101,8 +102,8 @@ src/
 ├── runtime/        # Version 2: engine (no threads, clock or network), requests,
 │                   # history, explanations, recording and replay, records of models,
 │                   # what decisions can still be, what comparisons came to, what being
-│                   # asked gives away; laws that hold for every program, tried with
-│                   # random ones
+│                   # asked gives away; mistakes that show in the rules alone; laws
+│                   # that hold for every program, tried with random ones
 ├── providers/      # Who answers questions: scripted replies, System One services
 ├── driver.rs       # Threads of a version 2 run
 ├── terminal.rs     # Output of version 2 runs
@@ -196,6 +197,7 @@ The project uses a layered error handling approach:
 - DSL modifications require updating both parser (`filter.rs`) and grammar documentation
 - Version 2 syntax changes also go into `dsl/v2/grammar.ebnf` and docs/dsl.md, which tests compare; a new field is a line in the table of `core/facts.rs`, whatever fills it, and a row in docs/dsl.md
 - New built-in sheets need a file in `sheets/` and an entry in `dsl/presets.rs`
+- `sheet --check` knows of every comparison which values it tells apart (`runtime/worlds.rs`): a new kind of comparison or type needs its cases there, and in the test that goes through all worlds
 - What a model may get to see is settled by the checker (`InputDef::groups`, `Basis` in `dsl/v2/check.rs`), never at run time: anything new that rules can read needs its group in `Checker::note`
 - No model is the standard: numbers of a model (scores, confidence) mean something only through its record (`runtime/profile.rs`, written by `evals/cases.py profile`). Built-in sheets name kinds instead of comparing scores, and nothing is tuned to the model at hand
 - Answers of a model that turn out wrong go into a dataset: `evals/cases.py add`, for the made-up desktop of `evals/desk.py` into `evals/made-up.jsonl`, for real applications (`evals/apps.py`) into `evals/apps.jsonl`. Cases of a real desktop hold window titles and never go into the repository or to a hosted service

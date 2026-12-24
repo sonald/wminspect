@@ -16,6 +16,10 @@
 *   A decision is passed on to other questions if the model may see all that its `requires` and its branches look at, whichever branch holds. `window.mentions_project` needs both `title` and `project`. A decision without a value is passed on as `undecided`, without the reason
 *   When rules can make a question depend on something the service may not see, wminspect says so before it asks: being asked tells it something, too
 
+#### Checking Rules
+
+*   `wminspect sheet --check` looks for mistakes that rules have whatever there is on the screen: conditions that never hold, branches that never decide, filters that no window can pass together, and questions whose answers make no difference. With `--allow-remote` it also finds questions that tell a service more than it may see
+
 #### Explanations
 
 *   `--explain` shows which values a decision can still have, which branches may give them, and what keeps the question after them from having an answer

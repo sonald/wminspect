@@ -233,7 +233,7 @@ fn is_wild_string(pattern: &str) -> bool {
     pattern.chars().any(|c| c == '?' || c == '*')
 }
 
-fn parse_id(id_str: &str) -> Option<u32> {
+pub(crate) fn parse_id(id_str: &str) -> Option<u32> {
     let id_str = id_str.to_lowercase();
     match id_str.strip_prefix("0x") {
         Some(hex) => u32::from_str_radix(hex, 16).ok(),

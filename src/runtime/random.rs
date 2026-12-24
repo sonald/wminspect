@@ -59,6 +59,9 @@ pub struct Shape {
     pub repeats: bool,
     /// Many decisions, that mostly look at others.
     pub deep: bool,
+    /// Every decision has a question, and conditions about every second one come to the same
+    /// with any value of it.
+    pub moot: bool,
 }
 
 impl Shape {
@@ -69,6 +72,7 @@ impl Shape {
         chains: true,
         repeats: true,
         deep: false,
+        moot: false,
     };
 }
 
@@ -198,6 +202,14 @@ impl Writer<'_> {
             let (name, kind) = r.one(&self.names);
             used.push(name.clone());
             tests.push(match kind {
+                _ if self.shape.moot && name.ends_with(['1', '3', '5', '7', '9']) => {
+                    let this = match kind {
+                        Kind::Bool => name,
+                        Kind::Score => format!("{name}>0.3"),
+                        Kind::Color => format!("{name}=red"),
+                    };
+                    format!("any({this}, not({this}))")
+                }
                 Kind::Bool if r.chance(50) => name,
                 Kind::Bool => format!("{name}{same}{}", r.one(kind.values())),
                 // Two comparisons that belong together: some values pass, and some do not.
@@ -304,7 +316,7 @@ impl Writer<'_> {
             let value = self.random.one(kind.values());
             writeln!(self.text, "    when {when} => {value};").unwrap();
         }
-        if branches == 0 || self.random.chance(60) {
+        if branches == 0 || self.shape.moot || self.random.chance(60) {
             let question = self.question(kind);
             writeln!(self.text, "    otherwise {question};").unwrap();
         }
@@ -637,6 +649,24 @@ pub fn clear_up(random: &mut Random, inputs: &[Input]) -> Vec<Input> {
                     0 => Fact::Missing(Reason::NotSet),
                     _ => Fact::Known(random.one(&values(*field))),
                 };
+            }
+        }
+    }
+    inputs
+}
+
+/// The same world, only that no window lacks anything.
+pub fn fill_in(random: &mut Random, inputs: &[Input]) -> Vec<Input> {
+    let mut inputs = inputs.to_vec();
+    for input in &mut inputs {
+        let Input::Event(event) = input else { continue };
+        let is_new = matches!(event.kind, EventKind::Create | EventKind::Present);
+        for field in PROPERTIES {
+            let fact = event.facts.get(&field).map(|it| &it.fact);
+            if matches!(fact, Some(Fact::Missing(_))) || is_new && fact.is_none() {
+                let value = random.one(&values(field));
+                let observation = Observation::known(value, "test", event.at);
+                event.facts.insert(field, observation);
             }
         }
     }

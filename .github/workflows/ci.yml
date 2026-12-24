@@ -79,8 +79,8 @@ jobs:
       env:
         WMINSPECT_PROGRAMS: 5000
     
-    - name: Try the laws with many programs and in every order
-      run: cargo test --release --lib laws
+    - name: Try the laws, and the search for mistakes, with many programs and in every order
+      run: cargo test --release --lib -- runtime::laws runtime::worlds
       env:
         WMINSPECT_PROGRAMS: 10000
         WMINSPECT_TURNS: 9

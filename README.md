@@ -115,6 +115,9 @@ wminspect sheet verify ./sheets
 
 # Emit a detailed JSON verification report
 wminspect sheet verify ./sheets --json
+
+# Look for rules that can never do anything
+wminspect sheet --check rules.rule
 ```
 
 Built-in presets are also stored as editable `.rule` files under [`sheets/`](sheets).
@@ -246,6 +249,8 @@ wminspect --rules ./sheets/clean-monitor.rule
 - `--detail` prints expanded plain-text diagnostics for each verified file.
 - `--json` emits a machine-readable detailed report to stdout.
 - Exit code is `0` only when every discovered supported sheet is valid. Missing paths, unsupported direct file targets, empty directories with no supported sheets, or any invalid sheet return `1`.
+
+`wminspect sheet --check <path>...` looks for mistakes in sheets that are valid: conditions that never hold, branches that never decide, filters that no window can pass together, and questions whose answers make no difference. See [Looking for Mistakes](docs/dsl.md#looking-for-mistakes).
 
 ## Architecture Overview
 

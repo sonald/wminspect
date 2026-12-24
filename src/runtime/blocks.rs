@@ -224,6 +224,7 @@ impl Engine {
                     text,
                     body,
                     uses,
+                    ..
                 } => loop {
                     let truth = run.scene(self).eval(condition, &mut Reads::default());
                     match truth {

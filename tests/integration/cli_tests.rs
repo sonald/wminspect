@@ -368,6 +368,72 @@ mod cli_integration_tests {
         assert!(!out.exists());
     }
 
+    /// The exit code of `sheet --check`, and what it prints.
+    fn check(args: &[&str]) -> (Option<i32>, String) {
+        let output = wminspect().args(["sheet", "--check"]).args(args).output();
+        let output = output.unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        (output.status.code(), String::from_utf8(text).unwrap())
+    }
+
+    #[test]
+    fn test_mistakes_in_sheets_are_found() {
+        let dir = tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let small = file("small.rule", "version 2;\ngeom.width<100: filter;\n");
+        let large = file("large.rule", "version 2;\n\ngeom.width>100: filter;\n");
+        let never = file("never.rule", "version 2;\n  not(clients=clients): pin;\n");
+        let clean = (Some(0), "no problems found\n".to_string());
+        assert_eq!(check(&[&small]), clean);
+        assert_eq!(check(&[&large]), clean);
+        let text = "line 2:3: `not(clients=clients)` never holds\n";
+        assert_eq!(check(&[&never]), (Some(1), text.to_string()));
+        // Together they are used together. Which line it is says little without the file.
+        let text =
+            "`geom.width<100` and `geom.width>100` never hold together, so no window passes\n";
+        assert_eq!(check(&[&small, &large]), (Some(1), text.to_string()));
+
+        let (code, text) = check(&[&file("bad.rule", "version 2;\nwidth>1: pin;\n")]);
+        assert_eq!(code, Some(2));
+        assert!(text.contains("line 2:1: "), "{text}");
+        let (code, text) = check(&["./no-such.rule"]);
+        assert_eq!(code, Some(2));
+        assert!(text.contains("no-such.rule"), "{text}");
+    }
+
+    #[test]
+    fn test_builtin_sheets_have_no_mistakes() {
+        for file in fs::read_dir("./sheets").unwrap() {
+            let file = file.unwrap().path();
+            let (code, text) = check(&[file.to_str().unwrap()]);
+            assert_eq!(code, Some(0), "{file:?}: {text}");
+            assert!(text.starts_with("no problems found\n"), "{file:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn test_what_being_asked_gives_away_is_a_mistake_if_it_is_not_allowed() {
+        let sheet = "./sheets/project-windows.rule";
+        let given_away = "whether the model is asked about purpose, related and role";
+        let (code, text) = check(&[sheet]);
+        assert_eq!(code, Some(0));
+        let note = format!("note: with --allow-remote basic,title, {given_away}");
+        assert!(text.contains(&note), "{text}");
+        let (code, text) = check(&[sheet, "--allow-remote", "basic,title"]);
+        assert_eq!(code, Some(1));
+        assert!(text.starts_with(given_away), "{text}");
+        let everything = [sheet, "--allow-remote", "basic,title,project"];
+        let clean = (Some(0), "no problems found\n".to_string());
+        assert_eq!(check(&everything), clean);
+        let (code, text) = check(&[sheet, "--allow-remote", "basic,local"]);
+        assert_eq!(code, Some(2));
+        assert!(text.contains("never leaves the machine"), "{text}");
+    }
+
     #[test]
     fn test_complex_filter_expression() {
         let Some(display) = TestDisplay::start() else {

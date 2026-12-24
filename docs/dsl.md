@@ -313,6 +313,8 @@ wminspect sheet verify ./rules --json
 
 `sheet verify` supports `.rule`, `.json`, and `.bin` sheets. It exits with `0` only when every discovered supported sheet is valid. It exits with `1` if any sheet is invalid, the path is missing, a direct file target has an unsupported extension, or a directory contains no supported sheet files.
 
+A valid sheet can still have rules that never do anything. See [Looking for Mistakes](#looking-for-mistakes).
+
 ## Advanced Features
 
 ### String Literals
@@ -659,6 +661,50 @@ python3 evals/cases.py profile evals/made-up.jsonl ~/.local/share/wminspect/case
 ```
 
 A record belongs to one question in its exact words, with its options and inputs. It needs ten answers. To hide windows, a model needs so many right ones that more than one mistake in ten is unlikely, which takes 22 without a mistake or 38 with one; `--wrong` and `--certainty` change that. Cases of your own desktop count for more than made-up ones: a model can be good at the windows of `evals/` and bad at yours.
+
+### Looking for Mistakes
+
+```bash
+wminspect sheet --check my.rule
+wminspect sheet --check my.rule ./sheets/semantic-clean.rule
+wminspect sheet --check my.rule --allow-remote basic,title
+```
+
+`sheet --check` goes by the rules alone, without a display or a model, and finds what is wrong with them whatever there is on the screen:
+
+| What it finds | For example |
+|---|---|
+| A condition that never holds, by itself or inside the `when` around it | `all(wm.type=DOCK, wm.type=NORMAL)` |
+| A branch that never decides, because it never holds or others before it do whenever it could | `when geom.width<50 => ...;` after `when geom.width<100 => ...;` |
+| Filters that no window can pass together | `geom.width<100: filter;` and `geom.width>200: filter;` |
+| A question that nothing uses, or whose answer makes no difference | `any(kind=work, kind=chat): pin;` if these are all the answers there are |
+| With `--allow-remote`: a question that tells a service [more than it may see](#asking-a-model) | `all(window.title="*salary*", wanted): pin;` for one that may only see `basic` |
+
+For these rules
+
+```
+version 2;
+decision small: Bool {
+    when geom.width<100 => true;
+    when geom.width<50 => false;
+    when geom.width>=100 => false;
+}
+small: filter;
+all(clients, geom.width>300): filter;
+```
+
+it prints
+
+```
+line 4:5: this branch of `small` never decides: whenever `geom.width<50` holds, branch 1 does
+line 8:1: `small` and `all(clients, geom.width>300)` never hold together, so no window passes
+```
+
+The exit status is `0` if there is nothing to say about the rules, `1` if there is, and `2` if they cannot be used. Sheets that are used together have to be checked together, because each of them can be fine by itself; then there are no line numbers. Rules of version 1 are only compared with each other.
+
+What it says is so for every window. The other way round it does not see every mistake, because it takes things to be independent of each other that are not. It does not know that a dialog in `wm.type` is one in `wm.types`, too, or that no width is below 0. What `window.title=session.active.title` says about the two is not carried over to other comparisons of either. And patterns for one text are compared in pairs: a text may well match any two of three patterns and never all of them. If it takes too long to find something out, it says so.
+
+If an answer makes no difference, the rules come to the same whatever it is, so they can be written without the question. Only as long as something else is not known, one answer can show earlier than another what comes out.
 
 ### Sheet Files
 

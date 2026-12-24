@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use clap::{Arg, Command};
@@ -8,6 +9,8 @@ use wminspect::core::output::emit;
 use wminspect::core::tracing::init_tracing;
 use wminspect::desktop::{DesktopEntry, DesktopIndex};
 use wminspect::dsl;
+use wminspect::runtime::checkup::Checkup;
+use wminspect::runtime::{ViewOptions, disclosure, legacy, session};
 
 /// Stop on rules that cannot be used. Carrying on would list every window and look like a
 /// filter that matched everything.
@@ -18,6 +21,60 @@ fn or_exit<T>(what: &str, result: Result<T, dsl::SheetDecodeError>) -> T {
         }
         std::process::exit(2);
     })
+}
+
+/// Look for mistakes that rules have wherever they are used. Returns whether there are none.
+/// `allowed` is what a model on another machine may see, if somebody has said so.
+fn check_sheets(
+    files: &[&String],
+    allowed: Option<BTreeSet<Sensitivity>>,
+) -> Result<bool, dsl::SheetDecodeError> {
+    let mut rules = dsl::RuleSet::default();
+    for file in files {
+        or_exit(file, rules.add_file(file));
+    }
+    let program = session::compile(&rules)?;
+    // Rules of both versions are not compared with each other: where version 2 finds no title,
+    // version 1 has an empty one.
+    let old = legacy::as_program(&rules.legacy);
+    let lines = [&old, &program].into_iter();
+    let lines = lines.flat_map(|program| Checkup::of(program).report(program));
+    let mut lines: Vec<dsl::v2::Diagnostic> = lines.collect();
+    if files.len() > 1 {
+        // The lines are counted in each file.
+        lines
+            .iter_mut()
+            .for_each(|line| line.at = Default::default());
+    }
+    let mut lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
+    let mut notes = Vec::new();
+    let given_away =
+        |groups: &BTreeSet<_>| disclosure::warnings(&program, &ViewOptions::default(), groups);
+    match &allowed {
+        Some(groups) => lines.extend(given_away(groups)),
+        // Whether that is a mistake depends on what will be allowed.
+        None => {
+            use Sensitivity::*;
+            for groups in [
+                &[Basic][..],
+                &[Basic, Title],
+                &[Basic, Project],
+                &[Basic, Title, Project],
+            ] {
+                let names: Vec<&str> = groups.iter().map(|group| group.name()).collect();
+                let names = names.join(",");
+                let lines = given_away(&groups.iter().copied().collect());
+                let lines = lines.iter();
+                notes.extend(lines.map(|it| format!("note: with --allow-remote {names}, {it}")));
+            }
+        }
+    }
+    let is_clean = lines.is_empty();
+    if is_clean {
+        lines.push("no problems found".to_string());
+    }
+    lines.iter().chain(&notes).for_each(emit);
+    Ok(is_clean)
 }
 
 fn list_apps(json: bool) {
@@ -880,7 +937,18 @@ pub fn main() {
                     Arg::new("compile").long("compile").value_names(["INPUT", "OUTPUT"])
                         .help("Compile .rule file into .bin or .json format")
                         .long_help("Compile a human-readable .rule file into a binary (.bin) or JSON (.json) format\nfor faster loading and processing.")
-                        .conflicts_with("load").num_args(2)
+                        .conflicts_with("load").num_args(2),
+                    Arg::new("check").long("check").value_name("SHEET_PATH")
+                        .help("Look for conditions that never hold, branches that never decide,\nfilters that no window can pass together, and useless questions")
+                        .long_help("Look for mistakes in rule sheets without running them: conditions that never hold,\nbranches that never decide, filters that no window can pass together, and questions\nwhose answers make no difference. Several sheets are looked at together, the way\nthey work together with --rules.")
+                        .conflicts_with_all(["load", "compile"]).num_args(1..),
+                    Arg::new("allow-remote").long("allow-remote").value_name("GROUPS")
+                        .help("With --check, count it as a problem if being asked tells a service more than\nit may see, which is this: basic,title,project")
+                        .requires("check").value_delimiter(',')
+                        .value_parser(|text: &str| match parse_group(text) {
+                            Ok(Sensitivity::Local) => Err("this never leaves the machine".to_string()),
+                            group => group,
+                        }),
                 ])
                 .subcommand(
                     Command::new("verify")
@@ -999,6 +1067,16 @@ pub fn main() {
             }
 
             if report.has_failures() {
+                std::process::exit(1);
+            }
+            return;
+        }
+
+        if let Some(files) = sub.get_many::<String>("check") {
+            let files: Vec<&String> = files.collect();
+            let allowed = sub.get_many::<Sensitivity>("allow-remote");
+            let allowed = allowed.map(|groups| groups.copied().collect());
+            if !or_exit("invalid rules", check_sheets(&files, allowed)) {
                 std::process::exit(1);
             }
             return;

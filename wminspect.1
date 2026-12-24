@@ -158,6 +158,9 @@ Load filter rules from a sheet file. The same as \fB\-\-rules\fR.
 \fB\-\-compile\fR \fIINPUT\fR \fIOUTPUT\fR
 Compile a human-readable .rule file into binary (.bin) or JSON (.json) format for faster loading.
 .TP
+\fB\-\-check\fR \fIPATH\fR... [\fB\-\-allow\-remote\fR \fIGROUPS\fR]
+Look for mistakes in sheets without running them: conditions that never hold, branches that never decide, filters that no window can pass together, and questions whose answers make no difference. Several sheets are looked at together. With \fB\-\-allow\-remote\fR, questions that tell a service more than it may see count as well. The exit status is 1 if there is something to say about the rules.
+.TP
 \fBverify\fR \fIPATH\fR [\fB\-\-detail\fR | \fB\-\-json\fR]
 Verify one supported sheet file or all supported sheets under a directory recursively.
 .RS
@@ -279,6 +282,11 @@ Print one built-in preset as raw .rule text:
 Compile rules file:
 .RS
 .B wminspect sheet \-\-compile rules.rule rules.bin
+.RE
+.PP
+Look for rules that can never do anything:
+.RS
+.B wminspect sheet \-\-check rules.rule
 .RE
 .SH FILES
 .TP

@@ -861,15 +861,19 @@ pub(super) fn holds(check: &Check, left: &Value) -> Option<bool> {
     }
 }
 
-/// `None` when a recording left out what would be needed to tell.
-pub(super) fn compare(left: &Value, op: CmpOp, right: &Value) -> Option<bool> {
-    let number = |value: &Value| match value {
+/// What a value counts as in a comparison with another number.
+pub(super) fn number(value: &Value) -> Option<f64> {
+    match value {
         Value::Int(value) => Some(*value as f64),
         Value::Num(value) => Some(*value),
         Value::Id(value) => Some(f64::from(*value)),
         Value::Duration(value) => Some(*value as f64),
         _ => None,
-    };
+    }
+}
+
+/// `None` when a recording left out what would be needed to tell.
+pub(super) fn compare(left: &Value, op: CmpOp, right: &Value) -> Option<bool> {
     if let (Value::Redacted(a), Value::Redacted(b)) = (left, right) {
         return Some((a.token == b.token) == (op == CmpOp::Eq));
     }
