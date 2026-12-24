@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 wminspect is a powerful X11 window manager inspector and monitoring tool with a rich DSL for filtering and tracking window events. It provides real-time monitoring, window filtering, rule serialization, and flexible highlighting capabilities.
 
-**Current Version**: 0.4.0  
+**Current Version**: 0.5.0  
 **Rust Edition**: 2024 (upgraded from 2021)  
 **Key Recent Updates**: 
 - Modernized dependencies (2025 latest versions)

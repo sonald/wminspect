@@ -1,4 +1,4 @@
-##  Unreleased
+##  0.5.0 (2026-12-24)
 
 #### Version 2 of the Rule Language
 
