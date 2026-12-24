@@ -21,8 +21,8 @@ pub struct PastEvent {
 #[derive(Debug, Default)]
 pub struct History {
     events: VecDeque<PastEvent>,
-    /// Ids up to this one were dropped to stay within the limit.
-    dropped_to: EventId,
+    /// When the last one happened that was dropped to stay within the limit.
+    dropped: Option<Micros>,
 }
 
 /// Which part of the past a question is about.
@@ -39,7 +39,7 @@ impl History {
         self.events.push_back(event);
         while self.events.len() > MAX_EVENTS {
             let dropped = self.events.pop_front().unwrap();
-            self.dropped_to = dropped.event.id;
+            self.dropped = Some(dropped.event.at);
         }
     }
 
@@ -74,8 +74,7 @@ impl History {
             .filter(|past| (from..=to).contains(&past.event.at))
             .map(|past| past.event.clone())
             .collect();
-        let first_kept = self.events.front().map_or(0, |past| past.event.at);
-        (events, self.dropped_to > 0 && first_kept > from)
+        (events, self.dropped.is_some_and(|at| at >= from))
     }
 
     /// The events a query selects, oldest first. An event leaves the window exactly
@@ -98,8 +97,8 @@ impl History {
             .filter(move |past| !restricted || (window.is_some() && past.event.window == window))
     }
 
-    /// A number about the selected events, unless something about them is not known, and
-    /// when it changes if nothing else happens.
+    /// A number about the selected events, unless something about them is not known or one of
+    /// them may have been dropped, and when it changes if nothing else happens.
     pub fn measure(
         &self,
         measure: Measure,
@@ -107,6 +106,9 @@ impl History {
         window: Option<WindowKey>,
         reach: Reach,
     ) -> (Result<i64, Reason>, Option<Micros>) {
+        if let Some(at) = self.dropped.filter(|at| at + query.last > reach.now) {
+            return (Err(Reason::TooManyEvents), Some(at + query.last));
+        }
         let mut selected = self.select(query, window, reach).peekable();
         let expires = selected.peek().map(|past| past.event.at + query.last);
         let number = match measure {
@@ -228,6 +230,26 @@ mod tests {
         let drag: Vec<_> = (0..8).map(|i| (100 + i, 100)).collect();
         assert_eq!(measure(&drag, Measure::DistinctSizes), Ok(8));
         assert_eq!(measure(&drag, Measure::SizeReversals), Ok(0));
+    }
+
+    #[test]
+    fn events_that_had_to_be_dropped_are_not_left_out_of_the_count() {
+        let events: Vec<_> = (0..MAX_EVENTS as u64 + 2)
+            .map(|i| (i / 100, 1, (1, 1)))
+            .collect();
+        let history = history(&events);
+        let count = |ms: u64| {
+            let reach = Reach {
+                now: ms * MILLISECOND,
+                upto: EventId::MAX,
+            };
+            history.measure(Measure::Count, &query(600), Some(key(1)), reach)
+        };
+        let (unknown, forgotten) = (Err(Reason::TooManyEvents), Some(600 * MILLISECOND));
+        assert_eq!(count(500), (unknown, forgotten));
+        assert_eq!(count(600).0, Ok(events.len() as i64 - 100));
+        let is_cut = |from| history.between(from, 500 * MILLISECOND).1;
+        assert!(is_cut(0) && !is_cut(1));
     }
 
     #[test]

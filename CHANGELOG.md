@@ -7,6 +7,7 @@
 *   An answer to a question that would have been another one without some answer that has no record hides no window either, however many decisions lie between the two
 *   What is not there is told from what nobody could read or see. A property of the wrong kind, or a window that was active before wminspect started, no longer counts as absent
 *   A `when` about recent events acts once per burst. It no longer repeats itself when a number goes back and forth around its limit, and with `events.of(window)` every window has bursts of its own
+*   Numbers about recent events are unknown if more has happened in that time than wminspect remembers, which is 50,000 events. They used to be too small
 
 #### Questions to a Model
 

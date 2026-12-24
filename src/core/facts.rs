@@ -336,6 +336,8 @@ pub enum Reason {
     SnapshotUnavailable,
     /// It happened before wminspect was watching.
     NotObserved,
+    /// So much has happened that not all of it is remembered.
+    TooManyEvents,
     /// The window's relation to the window manager could not be established.
     Unconfirmed,
     /// No single application was found; the status says how it went.
@@ -392,6 +394,7 @@ impl Reason {
             Reason::Unreadable(_) => "unreadable",
             Reason::SnapshotUnavailable => "snapshot_unavailable",
             Reason::NotObserved => "not_observed",
+            Reason::TooManyEvents => "too_many_events",
             Reason::Unconfirmed => "unconfirmed",
             Reason::App(_) => "app",
             Reason::MissingContext(_) => "missing_context",
