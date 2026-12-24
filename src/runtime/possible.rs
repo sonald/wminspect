@@ -4,6 +4,7 @@
 //! that does not hold is passed over. One that cannot be judged is not passed over: its value
 //! stays possible, and so does what comes after it.
 
+use super::in_words;
 use super::logic::{Next, Truth, Unknown, Why};
 use crate::core::facts::{Reason, Value};
 
@@ -105,12 +106,7 @@ impl Possible {
                 names.push(name);
             }
         }
-        let last = names.pop().unwrap_or_default();
-        if names.is_empty() {
-            last
-        } else {
-            format!("{} or {last}", names.join(", "))
-        }
+        in_words(&names, "or")
     }
 }
 

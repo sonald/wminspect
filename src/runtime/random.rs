@@ -142,6 +142,8 @@ impl Writer<'_> {
             format!("window.title{same}session.active.title"),
             format!("window.title{same}session.previous_active.title"),
             format!("window.id{same}session.active.id"),
+            "window.mentions_project".to_string(),
+            format!("wm.pid{same}1"),
         ];
         if self.shape.clocks {
             let clock = r.one(&["session.mapped_for", "session.observed_for"]);
@@ -232,6 +234,7 @@ impl Writer<'_> {
             "app.categories",
             "context.project",
             "session.previous_active.title",
+            "window.mentions_project",
         ]
         .map(str::to_string)
         .into();
@@ -402,6 +405,7 @@ fn values(field: FieldId) -> Vec<Value> {
         FieldId::WmClass => texts(&["Calc", "Vim"]),
         FieldId::WmType => ["DIALOG", "NORMAL", "DOCK"].map(Value::sym).into(),
         FieldId::GeomWidth => [1, 100, 150, 300].map(Value::Int).into(),
+        FieldId::WmPid => [1, 2].map(Value::Int).into(),
         FieldId::AppCategories => ["Game", "Office"]
             .map(|name| Value::Set(vec![name.to_string()]))
             .into(),
@@ -411,8 +415,10 @@ fn values(field: FieldId) -> Vec<Value> {
 }
 
 /// What may be known about a window.
-const PROPERTIES: [FieldId; 8] = [
+const PROPERTIES: [FieldId; 10] = [
     FieldId::WindowTitle,
+    FieldId::MentionsProject,
+    FieldId::WmPid,
     FieldId::WmClass,
     FieldId::WmType,
     FieldId::WmModal,
@@ -421,6 +427,21 @@ const PROPERTIES: [FieldId; 8] = [
     FieldId::GeomWidth,
     FieldId::AppCategories,
 ];
+
+/// What the user says about their task.
+fn project(random: &mut Random, at: Micros) -> Facts {
+    match random.one(&["p", "q", ""]) {
+        "" => Facts::new(),
+        name => {
+            let name = Observation::known(Value::str(name), "test", at);
+            Facts::from([(FieldId::ProjectName, name)])
+        }
+    }
+}
+
+fn binding(random: &mut Random) -> Option<Value> {
+    random.chance(60).then(|| Value::str("p"))
+}
 
 /// Known, not there, or impossible to read.
 fn observe(random: &mut Random, field: FieldId, at: Micros) -> Observation {
@@ -525,16 +546,10 @@ impl World {
                 }
                 self.event(EventKind::ActiveWindowChanged, key, facts, at)
             }
-            12 => {
-                let project = random.one(&["p", "q", ""]);
-                Input::Context(match project {
-                    "" => Facts::new(),
-                    name => Facts::from([known(FieldId::ProjectName, Value::str(name))]),
-                })
-            }
+            12 => Input::Context(project(random, at)),
             _ => Input::Bind {
                 window: key,
-                project: random.chance(60).then(|| Value::str("p")),
+                project: binding(random),
             },
         }
     }
@@ -591,6 +606,39 @@ pub fn clear_up(random: &mut Random, inputs: &[Input]) -> Vec<Input> {
                     _ => Fact::Known(random.one(&values(*field))),
                 };
             }
+        }
+    }
+    inputs
+}
+
+/// The same happens in another world, which is different where a model may not look.
+pub fn disguise(
+    random: &mut Random,
+    at: Micros,
+    inputs: &[Input],
+    allowed: &BTreeSet<Sensitivity>,
+) -> Vec<Input> {
+    let hidden = |field: FieldId| {
+        !allowed.contains(&field.sensitivity())
+            || field == FieldId::MentionsProject && !allowed.contains(&Sensitivity::Title)
+    };
+    let mut inputs = inputs.to_vec();
+    for input in &mut inputs {
+        match input {
+            Input::Event(event) => {
+                let is_new = matches!(event.kind, EventKind::Create | EventKind::Present);
+                for field in PROPERTIES.into_iter().filter(|&field| hidden(field)) {
+                    let known = event.facts.remove(&field).is_some();
+                    if known && !is_new || is_new && random.chance(90) {
+                        event.facts.insert(field, observe(random, field, at));
+                    }
+                }
+            }
+            Input::Context(facts) if hidden(FieldId::ProjectName) => *facts = project(random, at),
+            Input::Bind { project, .. } if hidden(FieldId::BindingProject) => {
+                *project = binding(random);
+            }
+            _ => {}
         }
     }
     inputs
@@ -654,7 +702,12 @@ pub fn config(random: &mut Random, program: &Compiled) -> Config {
         provider: "mock".to_string(),
         model: "m".to_string(),
         allowed: random
-            .one(&[vec![Basic, Title, Project], vec![Basic, Title], vec![Basic]])
+            .one(&[
+                vec![Basic, Title, Project],
+                vec![Basic, Title],
+                vec![Basic, Project],
+                vec![Basic],
+            ])
             .into_iter()
             .collect(),
         min_confidence: random.one(&[0.0, 0.5]),

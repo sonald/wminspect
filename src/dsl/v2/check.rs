@@ -212,10 +212,10 @@ pub struct CompiledQuery {
 }
 
 impl CompiledQuery {
-    /// Decisions it passes on.
-    pub fn decisions(&self) -> impl Iterator<Item = NodeId> {
+    /// Decisions it passes on, with the groups of data each gives something away of.
+    pub fn decisions(&self) -> impl Iterator<Item = (NodeId, &BTreeSet<Sensitivity>)> {
         self.inputs.iter().filter_map(|input| match input.source {
-            InputSource::Value(Ref::Node(id)) => Some(id),
+            InputSource::Value(Ref::Node(id)) => Some((id, &input.groups)),
             _ => None,
         })
     }
@@ -434,8 +434,8 @@ pub fn compile(program: &Program) -> Result<Compiled, Vec<Diagnostic>> {
             if block.nodes.contains(&id) {
                 let node = &compiled.nodes[id];
                 block.nodes.extend(&node.nodes);
-                let question = node.otherwise.iter();
-                block.nodes.extend(question.flat_map(|it| it.decisions()));
+                let passed_on = node.otherwise.iter().flat_map(|it| it.decisions());
+                block.nodes.extend(passed_on.map(|(id, _)| id));
             }
         }
     }
@@ -1428,7 +1428,8 @@ impl Checker {
                                 Ask::Score => ValueType::Num,
                             };
                             let number = scope.lets.len();
-                            scope.nodes.extend(query.decisions());
+                            let passed_on = query.decisions().map(|(id, _)| id);
+                            scope.nodes.extend(passed_on);
                             scope.lets.push(LetDef {
                                 name: name.clone(),
                                 query: Arc::new(query),
@@ -1526,7 +1527,8 @@ mod tests {
         assert_eq!(names, ["role", "b", "a"]);
         assert_eq!(compiled.nodes[2].nodes, BTreeSet::from([1]));
         let question = compiled.nodes[1].otherwise.as_ref().unwrap();
-        assert_eq!(question.decisions().collect::<Vec<_>>(), [0]);
+        let passed_on: Vec<NodeId> = question.decisions().map(|(id, _)| id).collect();
+        assert_eq!(passed_on, [0]);
         assert_eq!(compiled.rules[0].uses.nodes, BTreeSet::from([2]));
         assert_eq!(compiled.blocks[0].nodes, BTreeSet::from([0, 1, 2]));
     }

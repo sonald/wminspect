@@ -16,6 +16,7 @@ use crate::core::facts::{
 use crate::dsl::v2::ast::Ask;
 
 mod blocks;
+pub mod disclosure;
 pub mod engine;
 pub mod explain;
 pub mod history;
@@ -434,4 +435,14 @@ pub struct Stats {
     pub most_open: u64,
     /// Decisions that were worked out again.
     pub evaluations: u64,
+}
+
+/// Several names as text: `red, green or blue`.
+fn in_words<T: AsRef<str>>(names: &[T], word: &str) -> String {
+    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    match names.split_last() {
+        Some((last, [])) => last.to_string(),
+        Some((last, names)) => format!("{} {word} {last}", names.join(", ")),
+        None => String::new(),
+    }
 }

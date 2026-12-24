@@ -25,7 +25,9 @@ use crate::platform::x11::XServer;
 use crate::providers::mock::{MockProvider, Script};
 use crate::providers::{DecisionProvider, Deliver};
 use crate::runtime::record::{FORMAT, Header, Recorder, Redactor, Traces, create_private};
-use crate::runtime::{ActionKind, Completion, Config, Effect, Input, News, Session, session};
+use crate::runtime::{
+    ActionKind, Completion, Config, Effect, Input, News, Session, disclosure, session,
+};
 use crate::terminal::Printer;
 
 /// Who answers questions.
@@ -137,6 +139,11 @@ pub fn run(mut options: Options) -> Result<(), String> {
     let clock = Clock(collector.started());
     let by_hand = by_hand(&snapshot, &options.binds, &options.pins)?;
     let program = state.engine.program().clone();
+    if let Some(model) = &options.config.model {
+        for line in disclosure::warnings(&program, &model.allowed) {
+            eprintln!("{line}");
+        }
+    }
     let header = Header {
         format: FORMAT,
         program: env!("CARGO_PKG_VERSION").to_string(),

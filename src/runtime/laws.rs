@@ -637,6 +637,105 @@ fn answers_that_nothing_backs_hide_no_window() {
     seen.at_least(20);
 }
 
+/// Being asked can tell a model something that no question contains. Then the user has been
+/// warned. Any other question is put just the same in a world that only differs in what the
+/// model may not see.
+#[test]
+fn being_asked_gives_away_nothing_without_a_warning() {
+    let mut seen = Seen::default();
+    for seed in 0..random::runs(1500) {
+        let mut random = Random(seed);
+        let (text, program) = random::program(&mut random, Shape::EVERYTHING);
+        let config = random::config(&mut random, &program);
+        let Some(model) = &config.model else { continue };
+        let script = World::default().script(&mut random, 25);
+        let script = script.into_iter().map(|(at, inputs)| {
+            let others = random::disguise(&mut random, at, &inputs, &model.allowed);
+            (at, inputs, others)
+        });
+        let script: Vec<_> = script.collect();
+        let occasions = disclosure::occasions(&program, &model.allowed);
+        let is_hidden = |group| !model.allowed.contains(group);
+        let telling = occasions.iter();
+        let telling = telling.filter(|(_, occasion)| occasion.values().any(is_hidden));
+        // Two decisions may well ask the same, so go by what the questions say.
+        let telling: BTreeSet<&str> = telling
+            .flat_map(|(name, _)| prompts(&program, name))
+            .collect();
+        let answer = |request: &Request| random::answer(request, seed);
+        let differs = script.iter().any(|(_, inputs, others)| inputs != others);
+        if telling.is_empty() {
+            // Everything the model hears is the same, also when it is slow or fails.
+            let engine = || Engine::new(program.clone(), config.clone());
+            let (mut here, mut there) = (engine(), engine());
+            let mut open: Vec<Request> = Vec::new();
+            for (step, (at, mut inputs, mut others)) in script.into_iter().enumerate() {
+                if random.chance(30)
+                    && let Some(request) = random.take(&mut open)
+                {
+                    let refused = ProviderError::Refused("no".into());
+                    let outcome = match random.below(10) {
+                        0 => Outcome::Failed(ProviderError::Timeout),
+                        1 => Outcome::Failed(refused),
+                        _ => answer(&request),
+                    };
+                    others.push(receipt(&request, outcome.clone()));
+                    inputs.push(receipt(&request, outcome));
+                }
+                let effects = [here.step(at, inputs), there.step(at, others)];
+                let [heard, elsewhere] = effects.each_ref().map(|effects| {
+                    let heard = |it: &&Effect| matches!(it, Effect::Ask(_) | Effect::Cancel(_));
+                    effects.iter().filter(heard).collect::<Vec<_>>()
+                });
+                assert_eq!(heard, elsewhere, "seed {seed} step {step}\n{text}");
+                let cancelled = heard.iter().any(|it| matches!(it, Effect::Cancel(_)));
+                seen.note("no warning, and a question", differs && !heard.is_empty());
+                seen.note("no warning, and one given up", differs && cancelled);
+                open.extend(requests(&effects[0]).cloned());
+            }
+            continue;
+        }
+        let config = patient(config.clone());
+        let desk = || Desk::new(&program, &config, answer);
+        let (mut here, mut there) = (desk(), desk());
+        for (step, (at, inputs, others)) in script.into_iter().enumerate() {
+            here.step(at, inputs);
+            there.step(at, others);
+            let asked = |desk: &Desk, is_telling: bool| -> BTreeSet<String> {
+                let asked = desk.asked.iter();
+                let asked = asked.filter(|it| telling.contains(&*it.prompt) == is_telling);
+                let asked = asked.map(|it| (&it.prompt, it.ask, &it.options, &it.inputs));
+                asked
+                    .map(|it| serde_json::to_string(&it).unwrap())
+                    .collect()
+            };
+            let quiet = asked(&here, false);
+            assert_eq!(
+                quiet,
+                asked(&there, false),
+                "seed {seed} step {step}\n{text}"
+            );
+            let comes_true = asked(&here, true) != asked(&there, true);
+            seen.note("a warning that comes true", comes_true);
+            seen.note(
+                "a question without a warning next to it",
+                comes_true && !quiet.is_empty(),
+            );
+        }
+    }
+    seen.at_least(20);
+}
+
+/// What the questions of that name say.
+fn prompts<'a>(program: &'a Compiled, name: &str) -> Vec<&'a str> {
+    let nodes = program.nodes.iter();
+    let nodes = nodes.filter_map(|node| Some((&node.name, node.otherwise.as_ref()?)));
+    let lets = program.blocks.iter().flat_map(|block| &block.lets);
+    let queries = nodes.chain(lets.map(|def| (&def.name, &def.query)));
+    let queries = queries.filter(|(other, _)| *other == name);
+    queries.map(|(_, query)| query.prompt.as_str()).collect()
+}
+
 /// Whether an answer gives a value, but not one that may hide windows.
 fn counts_without_a_record(
     program: &Compiled,

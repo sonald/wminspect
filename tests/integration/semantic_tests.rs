@@ -282,6 +282,33 @@ fn nothing_leaves_the_machine_without_permission() {
     assert!(!ok && errors.contains("needs --provider"), "{errors}");
 }
 
+/// Nobody is asked about a window whose title does not match, so this address is not contacted
+/// either.
+#[cfg(feature = "models")]
+#[test]
+fn the_user_hears_what_being_asked_can_tell() {
+    let Some(display) = TestDisplay::start() else {
+        return;
+    };
+    display.client.open(&dialog("tide.rs"));
+    let files = Files::new();
+    let rules = files.write(
+        "wages.rule",
+        "version 2; decision wanted: Bool = decide(\"wanted?\", inputs=[wm.class]);
+         all(window.title=\"*wages*\", wanted): pin;",
+    );
+    for (groups, warned) in [("basic", true), ("basic,title", false)] {
+        let mut args = vec!["-r", &rules, "--provider", "local"];
+        args.extend(["--provider-url", "https://model.invalid/v1"]);
+        args.extend(["--allow-remote", groups]);
+        let ran = run(&display, &files, &args);
+        let line = "asked about wanted can depend on window.title, which it may not see";
+        assert_eq!(ran.errors.contains(line), warned, "{}", ran.errors);
+        // There would be a summary otherwise.
+        assert!(!ran.errors.contains("questions asked"), "{}", ran.errors);
+    }
+}
+
 /// A decision service that is very sure that everything is an overlay. Returns its address.
 #[cfg(feature = "models")]
 fn sure_of_overlays() -> String {
