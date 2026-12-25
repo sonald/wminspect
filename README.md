@@ -28,7 +28,7 @@ wminspect is designed to provide deep insights into X11 window manager behavior 
 ### Building from Source
 
 ```bash
-git clone https://github.com/your-username/wminspect.git
+git clone https://github.com/sonald/wminspect.git
 cd wminspect
 cargo build --release
 ```
@@ -38,7 +38,7 @@ cargo build --release
 ```bash
 cargo install --path .
 # or
-cargo install --git https://github.com/your-username/wminspect.git
+cargo install --git https://github.com/sonald/wminspect.git
 ```
 
 ## Quick Start
@@ -274,12 +274,12 @@ wminspect --show-grammar
 
 ## Contributing
 
-We welcome contributions! Please see our [contribution guidelines](CONTRIBUTING.md) for details.
+We welcome contributions!
 
 ### Development Setup
 
 ```bash
-git clone https://github.com/your-username/wminspect.git
+git clone https://github.com/sonald/wminspect.git
 cd wminspect
 cargo build
 cargo test
