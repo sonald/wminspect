@@ -1,4 +1,5 @@
 target
+/release
 .vim-undo
 .zcache
 *.swp
