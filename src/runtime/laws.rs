@@ -64,12 +64,11 @@ impl<'a> Desk<'a> {
 
     fn step(&mut self, at: Micros, mut inputs: Vec<Input>) {
         loop {
-            let effects = self.engine.step(at, inputs);
-            inputs = Vec::new();
-            for effect in effects {
+            let mut receipts = Vec::new();
+            for effect in self.engine.step(at, inputs) {
                 match effect {
                     Effect::Ask(request) => {
-                        inputs.push(receipt(&request, (self.answer)(&request)));
+                        receipts.push(receipt(&request, (self.answer)(&request)));
                         self.asked.push(request);
                     }
                     Effect::Act(action) => {
@@ -78,9 +77,10 @@ impl<'a> Desk<'a> {
                     _ => {}
                 }
             }
-            if inputs.is_empty() {
+            if receipts.is_empty() {
                 break;
             }
+            inputs = receipts;
         }
     }
 
